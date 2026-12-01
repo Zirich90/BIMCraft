@@ -278,7 +278,7 @@ pub(super) fn draw(m: &Model, diagram: &Diagram, paper: DiagramPaper) -> Result<
                         outputs.sort_by(|a, b| natural_label(&a.1, &b.1));
                         let name = outputs.into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(", ");
                         let size = fit(&d, &name, end - 54.0, 1.8);
-                        text(&mut d, &name, 52.0, head_y + 1.1, size, color);
+                        text(&mut d, &name, 52.0, head_y - 6.5, size, color);
                     }
                     head_y += head_pitch;
                 }
