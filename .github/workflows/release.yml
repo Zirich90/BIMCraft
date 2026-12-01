@@ -95,7 +95,7 @@ jobs:
           # The desktop app's updater takes this exact name from the release (`Target::asset_name` in crates/update), and installs it
           # only if it matches the SHA-256 digest GitHub gives the uploaded asset: rename it there too, or updates stop installing.
           $msi = "bimcraft-$version-windows-x64.msi"
-          & $wix build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d BinDir=target\x86_64-pc-windows-msvc\release -o $msi
+          & $wix build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d "BinDir=$PWD\target\x86_64-pc-windows-msvc\release" -o $msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "MSI=$msi"
 
@@ -106,7 +106,7 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $rebuilt = "$env:RUNNER_TEMP\rebuilt.msi"
-          & "$env:USERPROFILE\.dotnet\tools\wix.exe" build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d BinDir=target\x86_64-pc-windows-msvc\release -o $rebuilt
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d "BinDir=$PWD\target\x86_64-pc-windows-msvc\release" -o $rebuilt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           packaging/windows/check-install.ps1 -Msi $env:MSI -Upgrade $rebuilt
 

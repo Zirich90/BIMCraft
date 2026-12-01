@@ -55,6 +55,12 @@ try {
   Run-Msiexec "/i `"$msiPath`" INSTALLFOLDER=`"$dir`""
   Expect (Test-Path "$dir\bimcraft.exe") 'bimcraft.exe in the folder that was chosen'
   Expect (Test-Path "$dir\bimcraft-cli.exe") 'bimcraft-cli.exe in the folder that was chosen'
+  Expect (Test-Path "$dir\Install-SMP.cmd") 'per-user SMP installer'
+  foreach ($plugin in Get-ChildItem "$PSScriptRoot\..\..\smp\scripts" -Directory) {
+    $folder = "$dir\smp\smp-$($plugin.Name)"
+    $manifest = Get-Content "$folder\plugin.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    Expect (Test-Path "$folder\$($manifest.module)") "installed module $($manifest.id)"
+  }
   # The notice and the fonts' licence (the OFL asks for it with every copy of the fonts bimcraft.exe holds).
   foreach ($file in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'fonts\ibm-plex-sans\OFL.txt', 'fonts\ibm-plex-mono\OFL.txt') {
     Expect (Test-Path "$dir\$file") "$file in the folder that was chosen"
