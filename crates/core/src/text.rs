@@ -155,7 +155,7 @@ pub fn known(name: &str) -> Option<String> {
 
 pub fn known_in(index: &system::Index, name: &str) -> Option<String> {
     let name = name.trim();
-    if let Some(b) = BUNDLED.iter().find(|b| b.eq_ignore_ascii_case(name)) {
+    if let Some(b) = BUNDLED.iter().chain([&ISOCPEUR]).find(|b| b.eq_ignore_ascii_case(name)) {
         return Some(b.to_string());
     }
     if let Some(f) = index.family(name).and_then(|f| f.first()) {
@@ -164,10 +164,9 @@ pub fn known_in(index: &system::Index, name: &str) -> Option<String> {
     system::substitutes(name).iter().find(|s| s.eq_ignore_ascii_case(name)).map(|s| s.to_string())
 }
 
-/// Every font a text type can name here, by name: Arial, ours and the system's.
+/// The font menu includes families that have a bundled stand-in.
 pub fn families() -> Vec<String> {
-    let mut out: Vec<String> =
-        std::iter::once(ARIAL.to_string()).chain(BUNDLED.iter().map(|b| b.to_string())).chain(system::index().names()).collect();
+    let mut out: Vec<String> = [ARIAL, ISOCPEUR].into_iter().chain(BUNDLED).map(str::to_owned).chain(system::index().names()).collect();
     out.sort_by_key(|n| n.to_lowercase());
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     out
@@ -854,6 +853,13 @@ mod tests {
         assert_eq!(known_in(&index, "arial").as_deref(), Some("Arial"));
         assert_eq!(known_in(&index, "liberation SANS").as_deref(), Some("Liberation Sans"));
         assert_eq!(known_in(&system::Index::default(), "Futura"), None);
+    }
+
+    #[test]
+    fn isocpeur_can_be_selected_without_a_system_font() {
+        let index = system::Index::default();
+        assert_eq!(known_in(&index, "isocpeur").as_deref(), Some(ISOCPEUR));
+        assert_eq!(resolve_in(&index, ISOCPEUR, false, false).source, Source::Lettering);
     }
 
     #[test]
