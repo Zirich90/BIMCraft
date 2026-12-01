@@ -1,0 +1,31 @@
+{
+  "id": "smp-overview",
+  "abi": 1,
+  "name": "Структурная схема А4",
+  "version": "0.1.0",
+  "description": "Выпустить общую структурную схему в PDF",
+  "permissions": [
+    "files"
+  ],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Структурная схема А4",
+      "description": "Выпустить общую структурную схему в PDF",
+      "params": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Путь к PDF",
+            "format": "save-path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "panel": "Выпуск"
+    }
+  ]
+}

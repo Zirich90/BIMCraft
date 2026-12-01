@@ -214,6 +214,7 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 mount: None,
                 detector_space: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             }
         }
         Some(Given::Face(element, face)) => {
@@ -241,6 +242,7 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 mount: None,
                 detector_space: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             }
         }
         given => {
@@ -267,6 +269,7 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 mount: None,
                 detector_space: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             };
             comp.offset = match offset {
                 Some(o) => o,

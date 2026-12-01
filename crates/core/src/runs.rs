@@ -1103,6 +1103,7 @@ mod tests {
             carrier: None,
             route: None,
             local_offset: 0.0,
+            plan_color: None,
             size_locked: false,
             compartments: Default::default(),
             compartment: String::new(),

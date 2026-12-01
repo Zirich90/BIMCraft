@@ -74,6 +74,7 @@ pub fn system_of(m: &Model, e: &Element) -> Option<System> {
         Element::Cable(_) | Element::DownConductor(_) | Element::GroundConductor(_) => Some(System::Electrical),
         Element::CableCarrier(c) => system_of_text(&c.system).or(Some(System::Electrical)),
         Element::Wire(w) => system_of_text(&w.system).or(Some(System::LowVoltage)),
+        Element::Component(c) if !c.systems.is_empty() => Some(System::LowVoltage),
         Element::Component(c) => m.families.get(&c.family).and_then(|f| system_of_category(f.category)),
         _ => None,
     }

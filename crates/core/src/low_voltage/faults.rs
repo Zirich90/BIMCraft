@@ -11,26 +11,6 @@ const MAX_CABLES: usize = 512;
 pub(crate) const MAX_PLACEMENT_CABLES: usize = 128;
 const MAX_PAIR_CANDIDATES: usize = 24;
 
-/// Voltage at each load on a radial DC line, from round-trip resistance and local current.
-pub(crate) fn radial_voltage(source_v: f64, segments: &[(f64, f64)]) -> Vec<f64> {
-    let mut current = 0.0;
-    let mut voltages: Vec<_> = segments
-        .iter()
-        .rev()
-        .map(|&(resistance, load)| {
-            current += load;
-            resistance * current
-        })
-        .collect();
-    voltages.reverse();
-    let mut voltage = source_v;
-    for drop in &mut voltages {
-        voltage -= *drop;
-        *drop = voltage;
-    }
-    voltages
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Node {
     device: Guid,

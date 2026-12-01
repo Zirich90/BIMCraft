@@ -1990,8 +1990,8 @@ impl ElectricalLine {
         (to == self.source || earlier.contains(&to)).then_some((from, to))
     }
 
-    pub(crate) fn structural_color(&self) -> Option<[u8; 3]> {
-        self.diagram_color.or_else(|| self.system_profile().and_then(super::systems::System::ugo_color))
+    pub(crate) fn structural_color(&self, model: &Model) -> Option<[u8; 3]> {
+        self.diagram_color.or_else(|| self.system_profile().map(|system| system.color(model)))
     }
 
     pub fn system_profile(&self) -> Option<super::systems::System> {

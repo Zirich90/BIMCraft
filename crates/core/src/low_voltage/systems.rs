@@ -13,10 +13,39 @@ pub enum System {
     Ots,
     Mgn,
     Sks,
+    Suppression,
+    Lan,
+    Intercom,
 }
 
 impl System {
-    pub const ALL: [Self; 8] = [Self::Sps, Self::SoueLight, Self::SoueSound, Self::SoueVoice, Self::Sot, Self::Skud, Self::Ots, Self::Mgn];
+    pub const ALL: [Self; 11] = [
+        Self::Sps,
+        Self::SoueLight,
+        Self::SoueSound,
+        Self::SoueVoice,
+        Self::Sot,
+        Self::Skud,
+        Self::Ots,
+        Self::Mgn,
+        Self::Suppression,
+        Self::Lan,
+        Self::Intercom,
+    ];
+    pub const GRAPHIC_SYSTEMS: [Self; 12] = [
+        Self::Sps,
+        Self::SoueLight,
+        Self::SoueSound,
+        Self::SoueVoice,
+        Self::Sot,
+        Self::Skud,
+        Self::Ots,
+        Self::Mgn,
+        Self::Sks,
+        Self::Suppression,
+        Self::Lan,
+        Self::Intercom,
+    ];
 
     pub const fn code(self) -> &'static str {
         match self {
@@ -28,6 +57,9 @@ impl System {
             Self::Skud => "skud",
             Self::Ots => "ots",
             Self::Mgn => "mgn",
+            Self::Suppression => "suppression",
+            Self::Lan => "lan",
+            Self::Intercom => "intercom",
             Self::Sks => "sks",
         }
     }
@@ -49,17 +81,30 @@ impl System {
             Self::Skud => "SKUD-",
             Self::Ots => "OTS-",
             Self::Mgn => "MGN-",
+            Self::Suppression => "AUP-",
+            Self::Lan => "LAN-",
+            Self::Intercom => "DS-",
             Self::Sks => "SKS-",
         }
     }
 
-    pub(crate) const fn ugo_color(self) -> Option<[u8; 3]> {
+    pub const fn default_color(self) -> [u8; 3] {
         match self {
-            Self::Sps => Some([196, 25, 34]),
-            Self::SoueVoice => Some([130, 58, 126]),
-            Self::SoueLight | Self::SoueSound => Some([0, 119, 62]),
-            _ => None,
+            Self::Sps => [196, 25, 34],
+            Self::SoueVoice => [130, 58, 126],
+            Self::SoueLight | Self::SoueSound => [0, 119, 62],
+            Self::Ots => [25, 73, 166],
+            Self::Skud => [160, 77, 0],
+            Self::Sot => [64, 130, 109],
+            Self::Mgn => [0, 77, 41],
+            Self::Sks | Self::Lan => [0, 145, 149],
+            Self::Suppression => [255, 113, 0],
+            Self::Intercom => [81, 23, 80],
         }
+    }
+
+    pub fn color(self, model: &crate::model::Model) -> [u8; 3] {
+        model.low_voltage_graphics.colors.get(&self).copied().unwrap_or_else(|| self.default_color())
     }
 
     pub const fn requires_okl(self) -> bool {
@@ -77,14 +122,115 @@ impl System {
             "ots" | "отс" => Some(Self::Ots),
             "mgn" | "мгн" => Some(Self::Mgn),
             "sks" | "скс" => Some(Self::Sks),
+            "suppression" | "пожаротушение" | "ауп" => Some(Self::Suppression),
+            "lan" | "lvs" | "лвс" => Some(Self::Lan),
+            "intercom" | "двусторонняя связь" | "двухсторонняя связь" => Some(Self::Intercom),
             _ => None,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagramPaper {
+    A4,
+    #[default]
+    A3,
+}
+
+impl DiagramPaper {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A4 => "A4",
+            Self::A3 => "A3",
+        }
+    }
+
+    pub const fn size(self) -> crate::geom::P2 {
+        match self {
+            Self::A4 => crate::geom::P2(210.0, 297.0),
+            Self::A3 => crate::geom::P2(420.0, 297.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Graphics {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub colors: std::collections::BTreeMap<System, [u8; 3]>,
+    pub paper: DiagramPaper,
+}
+
+impl Graphics {
+    pub(crate) fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+pub(crate) const GRAPHICS: crate::engine::Command = crate::commands::edit(
+    "low_voltage_graphics",
+    "Low Voltage Graphics",
+    &[],
+    "{paper?:a4|a3, colors?:{system:[r,g,b]|null}} configure overview paper and project system colors. Null resets a color to its default.",
+    graphics,
+);
+
+fn graphics(s: &mut crate::engine::Session, p: &serde_json::Value) -> crate::commands::R {
+    use crate::commands::{bad, only};
+    let c = "low_voltage_graphics";
+    only(c, p, &["paper", "colors"])?;
+    let mut graphics = s.model.low_voltage_graphics.clone();
+    if let Some(paper) = p.get("paper") {
+        graphics.paper = serde_json::from_value(paper.clone()).map_err(|_| bad(c, "paper must be a4 or a3"))?;
+    }
+    if let Some(colors) = p.get("colors") {
+        let colors = colors
+            .as_object()
+            .filter(|items| items.len() <= System::GRAPHIC_SYSTEMS.len())
+            .ok_or_else(|| bad(c, "colors must map system names to RGB values or null"))?;
+        for (name, value) in colors {
+            let system = System::named(name).ok_or_else(|| bad(c, format!("unknown system {name}")))?;
+            if value.is_null() {
+                graphics.colors.remove(&system);
+            } else {
+                let rgb = serde_json::from_value(value.clone()).map_err(|_| bad(c, "a color must contain three bytes"))?;
+                graphics.colors.insert(system, rgb);
+            }
+        }
+    }
+    if graphics != s.model.low_voltage_graphics {
+        s.model_mut().low_voltage_graphics = graphics.clone();
+    }
+    Ok(serde_json::json!(graphics))
+}
+
+pub(crate) fn run_color(m: &crate::model::Model, run: &crate::model::Run, inherited: Option<System>) -> Option<crate::render::Rgb> {
+    let head = run.route.and_then(|guid| m.elements.get(guid)).and_then(crate::model::Element::run);
+    let [r, g, b] = run.plan_color.or_else(|| head.and_then(|head| head.plan_color)).or_else(|| {
+        System::named(&run.system).or_else(|| head.and_then(|head| System::named(&head.system))).or(inherited).map(|system| system.color(m))
+    })?;
+    Some(crate::render::Rgb(r, g, b))
+}
+
+pub(crate) fn wire_profiles(m: &crate::model::Model) -> std::collections::BTreeMap<crate::ids::Guid, System> {
+    let mut profiles = std::collections::BTreeMap::new();
+    for element in m.elements.values() {
+        if let crate::model::Element::ElectricalLine(line) = element
+            && let Some(profile) = line.system_profile()
+        {
+            for &wire in &line.segments {
+                profiles.entry(wire).or_insert(profile);
+            }
+        }
+    }
+    profiles
+}
+
 pub(super) fn param(value: &serde_json::Value) -> Result<Option<System>, String> {
-    serde_json::from_value(value.clone())
-        .map_err(|_| "profile must be sps, soue_light, soue_sound, soue_voice, sot, skud, ots, mgn, sks or null".into())
+    serde_json::from_value(value.clone()).map_err(|_| {
+        "profile must be sps, soue_light, soue_sound, soue_voice, sot, skud, ots, mgn, sks, lan, suppression, intercom or null".into()
+    })
 }
 
 pub(crate) fn allows_compartment(systems: &[String], wire: &str, profile: Option<System>) -> bool {
@@ -99,6 +245,10 @@ pub(crate) fn allows_compartment(systems: &[String], wire: &str, profile: Option
                     || System::named(wire).is_some_and(|profile| allows_compartment(systems, wire, Some(profile)))
             }
         }
+}
+
+pub(super) fn matches_name(system: System, name: &str) -> bool {
+    System::named(name).map_or_else(|| section_for_name(name) == system.section(), |other| other == system)
 }
 
 pub(super) fn section_for_name(name: &str) -> &str {
@@ -118,7 +268,7 @@ pub(crate) fn plan_ugo_colors(m: &crate::model::Model) -> std::collections::BTre
     for element in m.elements.values() {
         let Element::ElectricalLine(line) = element else { continue };
         let profile = line.system_profile();
-        let Some([r, g, b]) = line.ugo_color.or_else(|| profile.and_then(System::ugo_color)) else { continue };
+        let Some([r, g, b]) = line.ugo_color.or_else(|| profile.map(|system| system.color(m))) else { continue };
         let profile_order = match profile {
             Some(System::Sps) => 0,
             Some(System::SoueVoice) => 1,
@@ -136,15 +286,18 @@ pub(crate) fn plan_ugo_colors(m: &crate::model::Model) -> std::collections::BTre
     assigned.into_iter().map(|(id, (_, color))| (id, color)).collect()
 }
 
-pub(crate) fn unassigned_ugo_color(category: crate::family::Category) -> Option<crate::render::Rgb> {
+pub(crate) fn unassigned_ugo_color(m: &crate::model::Model, category: crate::family::Category) -> Option<crate::render::Rgb> {
     use crate::{family::Category, render::Rgb};
     let profile = match category {
         Category::AlarmPanel | Category::SmokeDetector | Category::HeatDetector | Category::CallPoint => System::Sps,
         Category::Speaker => System::SoueVoice,
         Category::Sounder | Category::ExitSign => System::SoueSound,
+        Category::MotionDetector => System::Ots,
+        Category::Camera => System::Sot,
         _ => return None,
     };
-    profile.ugo_color().map(|[r, g, b]| Rgb(r, g, b))
+    let [r, g, b] = profile.color(m);
+    Some(Rgb(r, g, b))
 }
 
 #[cfg(test)]
@@ -181,7 +334,7 @@ mod plan_ugo_tests {
                     .iter()
                     .zip(&drawing.owners)
                     .find_map(|(prim, owner)| match prim {
-                        Prim::Fill { color, .. } if *owner == Some(id) => Some(*color),
+                        Prim::Fill { color, .. } if *owner == Some(id) && *color != crate::render::PAPER => Some(*color),
                         _ => None,
                     })
                     .unwrap()
@@ -190,5 +343,51 @@ mod plan_ugo_tests {
         assert_eq!(colors(&s), [Rgb(196, 25, 34), Rgb(130, 58, 126), Rgb(0, 119, 62)]);
         s.execute("electrical_line_edit", &json!({"id":r[6]["id"],"ugo_color":[10,20,30]})).unwrap();
         assert_eq!(colors(&s)[2], Rgb(10, 20, 30));
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use crate::{
+        engine::Session,
+        render::{self, Prim, Rgb},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn secondary_equipment_is_drawn_but_counts_only_in_its_primary_system() {
+        let mut s = Session::new();
+        let r = s
+            .script(
+                r#"
+            family {"name":"Panel Symbol","category":"equipment","types":{"A":{}},"symbols":[{"dot":{"centre":[0,0],"radius":100}}]}
+            @device = component {"family":"Panel Symbol","at":[1000,1000]}
+            modify {"id":"@device","systems":["sps","ots"]}
+            low_voltage_graphics {"paper":"a4","colors":{"ots":[20,50,160]}}
+            modify {"id":100000,"graphics":{"low_voltage_system":"ots"}}
+        "#,
+            )
+            .unwrap();
+        let id = r[1]["id"].as_u64().unwrap();
+        let drawing = render::plan(&s.model, 100000, 600, 400);
+        assert!(
+            drawing
+                .owners
+                .iter()
+                .zip(&drawing.prims)
+                .any(|(o, p)| *o == Some(id) && matches!(p, Prim::Fill { color: Rgb(20, 50, 160), .. }))
+        );
+        assert!(
+            drawing.owners.iter().zip(&drawing.prims).any(|(o, p)| *o == Some(id) && matches!(p, Prim::Fill { color: render::PAPER, .. }))
+        );
+        let primary = s.execute("electrical_specification", &json!({"system":"sps"})).unwrap();
+        let secondary = s.execute("electrical_specification", &json!({"system":"ots"})).unwrap();
+        assert_eq!(primary["rows"].as_array().unwrap().len(), 1);
+        assert!(secondary["rows"].as_array().unwrap().is_empty());
+        let page = s.execute("electrical_line_diagram", &json!({"system":"ots"})).unwrap();
+        assert_eq!(page["paper_mm"], json!([210.0, 297.0]));
+        assert_eq!(page["pages"], 1);
+        let reopened = crate::model::Model::from_json(&s.model.to_json().unwrap()).unwrap();
+        assert_eq!(reopened.low_voltage_graphics, s.model.low_voltage_graphics);
     }
 }

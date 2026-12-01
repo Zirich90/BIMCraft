@@ -1,0 +1,20 @@
+{
+  "id": "smp-kns",
+  "abi": 1,
+  "name": "Совместная прокладка",
+  "version": "0.1.0",
+  "description": "Участки разных кабелей в одной КНС",
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Совместная прокладка",
+      "description": "Участки разных кабелей в одной КНС",
+      "params": {
+        "type": "object",
+        "properties": {}
+      },
+      "panel": "Кабели"
+    }
+  ]
+}

@@ -19,6 +19,8 @@ const ROWS: usize = 7;
 const MAX_ROWS: usize = 64 * ROWS;
 const INK: Rgb = Rgb(25, 25, 25);
 const NODE_COLOR: Rgb = Rgb(196, 25, 34);
+const COMPACT_LEFT: f32 = 28.0;
+const COMPACT_TOP: f32 = 20.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +29,8 @@ pub struct ElectricalNode {
     pub devices: Vec<Guid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<NodePlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<NodeDetail>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,11 +40,19 @@ pub struct NodePlacement {
     pub at: P2,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDetail {
+    pub sheet: Guid,
+    /// Upper-left corner of the diagram in paper millimetres, measured from the sheet's lower-left.
+    pub at: P2,
+}
+
 pub(crate) const ELECTRICAL_NODE: Command = edit(
     "electrical_node",
     "Electrical Equipment Node",
     &[],
-    "{id?:node id|GUID, name?:string, devices?:[component id|GUID,…], view?:plan id|GUID|null, at?:[x,y]} create or edit a named equipment node. Creation requires name and devices. Supply view and at together to place or relocate the plan symbol; view:null removes the placement. Members and their wiring remain separate model elements",
+    "{id?:node id|GUID, name?:string, devices?:[component id|GUID,…], view?:plan id|GUID|null, at?:[x,y], detail_sheet?:sheet id|GUID|null, detail_at?:[x,y]} create or edit a named equipment node. Supply view and at together for the plan symbol, or detail_sheet and detail_at for the live wiring diagram on a sheet (top-left corner in paper mm, Y up). Use null to clear either placement. Members and wiring remain separate",
     node_command,
 );
 
@@ -53,7 +65,7 @@ pub(crate) const ELECTRICAL_NODE_DIAGRAM: Command = crate::commands::other(
 
 fn node_command(s: &mut Session, p: &Value) -> R {
     let c = "electrical_node";
-    only(c, p, &["id", "name", "devices", "view", "at"])?;
+    only(c, p, &["id", "name", "devices", "view", "at", "detail_sheet", "detail_at"])?;
     let m = &s.model;
     let mut id = None;
     let mut node = if let Some(value) = p.get("id") {
@@ -62,7 +74,7 @@ fn node_command(s: &mut Session, p: &Value) -> R {
         id = Some(key);
         node.clone()
     } else {
-        ElectricalNode { name: String::new(), devices: Vec::new(), placement: None }
+        ElectricalNode { name: String::new(), devices: Vec::new(), placement: None, detail: None }
     };
     if let Some(name) = string(c, p, "name")? {
         node.name = name.trim().to_owned();
@@ -82,7 +94,24 @@ fn node_command(s: &mut Session, p: &Value) -> R {
     } else if p.get("at").is_some() {
         return Err(bad(c, "at needs a plan view"));
     }
+    if let Some(sheet) = p.get("detail_sheet") {
+        node.detail = if sheet.is_null() {
+            if p.get("detail_at").is_some() {
+                return Err(bad(c, "detail_at needs a sheet"));
+            }
+            None
+        } else {
+            Some(NodeDetail { sheet: m.guid(element_id(c, m, sheet)?), at: point_req(c, p, "detail_at")? })
+        };
+    } else if p.get("detail_at").is_some() {
+        return Err(bad(c, "detail_at needs a sheet"));
+    }
     check(m, c, &node)?;
+    if p.get("detail_sheet").is_some()
+        && let Some(detail) = &node.detail
+    {
+        detail_drawing(m, &node, detail).map_err(|error| bad(c, error))?;
+    }
     let m = s.model_mut();
     let element = Element::ElectricalNode(node);
     let id = if let Some(id) = id {
@@ -110,6 +139,14 @@ pub(crate) fn check(m: &Model, who: &str, node: &ElectricalNode) -> Result<(), S
     {
         return Err(format!("{who}: the node symbol needs a valid plan and coordinate"));
     }
+    if let Some(detail) = &node.detail
+        && m.sheet(detail.sheet).and_then(|sheet| crate::model::paper(&sheet.size)).is_none_or(|P2(w, h)| {
+            let P2(x, y) = detail.at;
+            !detail.at.is_finite() || x < 0.0 || y < 0.0 || x >= w || y > h
+        })
+    {
+        return Err(format!("{who}: the node diagram needs a point on an existing sheet"));
+    }
     Ok(())
 }
 
@@ -119,6 +156,9 @@ impl ElectricalNode {
         node.devices.retain(|g| !gone.contains(g));
         if node.placement.as_ref().is_some_and(|p| gone.contains(&p.view)) {
             node.placement = None;
+        }
+        if node.detail.as_ref().is_some_and(|p| gone.contains(&p.sheet)) {
+            node.detail = None;
         }
         node
     }
@@ -142,17 +182,23 @@ pub(crate) fn plan_members(m: &Model, key: Guid, visible: impl Fn(Id) -> bool) -
 
 pub(crate) fn plan_symbol(d: &mut Drawing, m: &Model, node: &ElectricalNode, at: P2, scale: f32) {
     let (x, y) = d.view.px(at);
-    let xh = 4.5 * scale;
-    let yh = 2.5 * scale;
-    let [left, right, top, bottom] = [x - xh, x + xh, y - yh, y + yh];
-    d.stroke(vec![(left, top), (right, top), (right, bottom), (left, bottom)], Pen::PROJECTION, NODE_COLOR, None, true);
-    d.stroke(vec![(left, top), (right, bottom)], Pen::PROJECTION, NODE_COLOR, None, false);
-    d.stroke(vec![(left, bottom), (right, top)], Pen::PROJECTION, NODE_COLOR, None, false);
+    cabinet_symbol(d, (x, y), scale);
+    let right = x + 4.5 * scale;
     let height = 2.5 * scale;
     let previous = d.text_override.replace(super::spds::text_type(m));
     let half = d.text_width(&node.name, height) / 2.0;
     d.text(&node.name, (right + 2.0 * scale + half, y), height, NODE_COLOR);
     d.text_override = previous;
+}
+
+pub(super) fn cabinet_symbol(d: &mut Drawing, (x, y): (f32, f32), scale: f32) {
+    let (xh, yh) = (4.5 * scale, 2.5 * scale);
+    let (left, right, top, bottom) = (x - xh, x + xh, y - yh, y + yh);
+    let ring = vec![(left, top), (right, top), (right, bottom), (left, bottom)];
+    d.push(crate::render::Prim::Fill { rings: vec![ring.clone()], color: crate::render::PAPER });
+    d.stroke(ring, Pen::PROJECTION, NODE_COLOR, None, true);
+    d.stroke(vec![(left, top), (right, bottom)], Pen::PROJECTION, NODE_COLOR, None, false);
+    d.stroke(vec![(left, bottom), (right, top)], Pen::PROJECTION, NODE_COLOR, None, false);
 }
 
 pub(super) fn device_name(m: &Model, id: Id) -> &str {
@@ -311,7 +357,7 @@ fn diagram_command(s: &mut Session, p: &Value) -> R {
 pub fn preview(m: &Model, id: Id) -> Result<Vec<Drawing>, String> {
     let node = get(m, id)?;
     let (devices, connections) = connections(m, node)?;
-    if devices.len() <= 8 && connections.len() <= 12 {
+    if fits_compact(&devices, &connections) {
         return compact_preview(m, node, &devices, &connections);
     }
     const PER_PAGE: usize = 8;
@@ -433,6 +479,50 @@ fn compact_preview(m: &Model, node: &ElectricalNode, devices: &[End], edges: &[C
     Ok(vec![d])
 }
 
+fn fits_compact(devices: &[End], edges: &[Connection]) -> bool {
+    devices.len() <= 8 && edges.len() <= 12
+}
+
+fn detail_drawing(m: &Model, node: &ElectricalNode, detail: &NodeDetail) -> Result<Drawing, String> {
+    let (devices, edges) = connections(m, node)?;
+    if !fits_compact(&devices, &edges) {
+        return Err("The sheet detail supports up to 8 devices and 12 connections".into());
+    }
+    let paper = m.sheet(detail.sheet).and_then(|sheet| crate::model::paper(&sheet.size)).ok_or("Select a sheet for the node diagram")?;
+    let mut drawing = Drawing::new(crate::sheet::page(paper));
+    drawing.text_override = Some(super::spds::text_type(m));
+    compact_node(&mut drawing, m, &node.name, &devices, &edges, &mut 0, true)?;
+    super::diagram_layout::foreground_symbols(&mut drawing, m);
+    let origin = drawing.view.px(detail.at);
+    let offset = (origin.0 - COMPACT_LEFT * 5.0, origin.1 - COMPACT_TOP * 5.0);
+    if drawing.prims.iter().flat_map(crate::render::Prim::points).any(|(x, y)| {
+        let (x, y) = (x + offset.0, y + offset.1);
+        x < 0.0 || y < 0.0 || x > drawing.view.width as f32 || y > drawing.view.height as f32
+    }) {
+        return Err("The node diagram extends beyond the sheet. Choose a different point.".into());
+    }
+    drawing.prims = drawing.prims.into_iter().map(|prim| prim.moved(offset.0, offset.1)).collect();
+    Ok(drawing)
+}
+
+pub(crate) fn draw_sheet(d: &mut Drawing, m: &Model, node: &ElectricalNode, detail: &NodeDetail) {
+    match detail_drawing(m, node, detail) {
+        Ok(drawing) => {
+            for prim in drawing.prims {
+                d.push(prim);
+            }
+            d.notes.extend(drawing.notes);
+        }
+        Err(error) => {
+            let previous = d.text_override.replace(super::spds::text_type(m));
+            let (x, y) = d.view.px(detail.at);
+            text(d, &format!("{} · Схема недоступна", node.name), x / 5.0, y / 5.0 + 3.0, 2.5, NODE_COLOR);
+            d.text_override = previous;
+            d.notes.push(error);
+        }
+    }
+}
+
 fn compact_node(
     d: &mut Drawing,
     m: &Model,
@@ -446,7 +536,7 @@ fn compact_node(
     const RIGHT: f32 = 142.0;
     let rows = devices.len().div_ceil(2);
     let bottom = 51.0 + 16.0 * rows as f32;
-    rectangle(d, 28.0, 20.0, 170.0, bottom - 20.0);
+    rectangle(d, COMPACT_LEFT, COMPACT_TOP, 170.0, bottom - COMPACT_TOP);
     caption(d, name, 32.0, 26.0, 160.0, 3.5, INK);
     let positions: BTreeMap<_, _> = devices
         .iter()
@@ -568,41 +658,18 @@ fn compact_node(
     Ok(exits)
 }
 
-/// Place the same cabinet diagram in the source column and return its external line ports.
-pub(super) fn compact_overview(
-    d: &mut Drawing,
-    m: &Model,
-    node_id: Id,
-    members: &[Id],
-    top: f32,
-    work: &mut usize,
-) -> Result<Option<Vec<(Id, f32)>>, String> {
-    let node = get(m, node_id)?;
-    if members.len() != node.devices.len() || members.len() > 8 {
-        return Ok(None);
-    }
-    let (devices, edges) = connections(m, node)?;
-    if edges.len() > 12 || edges.iter().filter(|e| e.from.outside || e.to.outside).count() > 6 {
-        return Ok(None);
-    }
-    let mut cabinet = Drawing::new(d.view);
-    cabinet.text_override.clone_from(&d.text_override);
-    let exits = compact_node(&mut cabinet, m, &node.name, &devices, &edges, work, false)?;
-    let point = |(x, y): (f32, f32)| (190.0 + (x - 140.0) * 0.42, top * 5.0 + (y - 100.0) * 0.42);
-    for ((mut prim, owner), part) in cabinet.prims.into_iter().zip(cabinet.owners).zip(cabinet.parts) {
-        match &mut prim {
-            crate::render::Prim::Line { pts, .. } => pts.iter_mut().for_each(|p| *p = point(*p)),
-            crate::render::Prim::Fill { rings, .. } => rings.iter_mut().flatten().for_each(|p| *p = point(*p)),
-            crate::render::Prim::Image { .. } => continue,
-        }
-        d.own(owner);
-        d.part(part);
-        d.push(prim);
-    }
-    d.notes.extend(cabinet.notes);
-    d.own(None);
-    d.part(crate::render::Part::Projection);
-    Ok(Some(exits.into_iter().map(|(line, y)| (line, top + (y - 20.0) * 0.42)).collect()))
+/// Explicit connections between members already drawn in an overview's equipment column.
+pub(super) fn overview_links(m: &Model, node: Id, positions: &BTreeMap<Id, f32>) -> Result<Vec<(f32, f32, Rgb)>, String> {
+    let (_, edges) = connections(m, get(m, node)?)?;
+    Ok(edges
+        .iter()
+        .filter_map(|edge| {
+            let from = *positions.get(&edge.from.id)?;
+            let to = *positions.get(&edge.to.id)?;
+            // The overview omits the ring return; the node and model retain it.
+            (from != to && !edge.ring).then(|| (from, to, wire_color(m, edge)))
+        })
+        .collect())
 }
 
 fn line_cable(m: &Model, id: Id) -> Option<&str> {

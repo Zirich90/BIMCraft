@@ -39,6 +39,7 @@
         <!-- The fonts' licence, where NOTICE says it is: fonts\ibm-plex-sans\OFL.txt and fonts\ibm-plex-mono\OFL.txt.
              Not "FontsFolder": that Id is Windows Installer's own for the system Fonts folder, and a directory of that name
              is taken for it, so the licences did not land in the folder that was chosen. -->
+        <Directory Id="SmpFolder" Name="smp" />
         <Directory Id="LicenceFontsFolder" Name="fonts">
           <Directory Id="PlexSansFolder" Name="ibm-plex-sans" />
           <Directory Id="PlexMonoFolder" Name="ibm-plex-mono" />
@@ -103,6 +104,10 @@
         <RegistryValue Root="HKLM" Key="Software\Classes\.ifc\OpenWithProgids" Name="BIMCraft.Ifc" Value="" Type="string" />
         <RegistryValue Root="HKLM" Key="Software\Classes\BIMCraft.Ifc\shell\open\command" Value="&quot;[#BimcraftExe]&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKLM" Key="Software\BIMCraft" Name="InstallFolder" Value="[INSTALLFOLDER]" Type="string" />
+      </Component>
+      <Files Directory="SmpFolder" Include="$(var.BinDir)\smp\**" />
+      <Component Id="InstallSmp" Directory="INSTALLFOLDER">
+        <File Source="packaging\windows\Install-SMP.cmd" KeyPath="yes" />
       </Component>
       <Component Id="Cli" Directory="INSTALLFOLDER">
         <File Id="BimcraftCliExe" Source="$(var.BinDir)\bimcraft-cli.exe" KeyPath="yes" />

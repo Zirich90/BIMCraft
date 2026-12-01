@@ -1,0 +1,30 @@
+{
+  "id": "smp-sound",
+  "abi": 1,
+  "name": "Уровень оповещения",
+  "version": "0.1.0",
+  "description": "Уровень оповещения",
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Уровень оповещения",
+      "description": "Уровень оповещения",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "room": "other",
+            "points": [
+              {
+                "noise_dba": 50,
+                "signal_dba": 75
+              }
+            ]
+          }
+        ]
+      },
+      "panel": "Расчёты"
+    }
+  ]
+}

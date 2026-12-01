@@ -1,0 +1,67 @@
+{
+  "id": "smp-documents",
+  "name": "Текстовая часть",
+  "description": "Текстовая часть",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [
+    "files"
+  ],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Текстовая часть по шаблону ODT",
+      "description": "Текстовая часть по шаблону ODT",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "template": "",
+            "fields": {},
+            "project_variable": "",
+            "equipment_variable": "",
+            "cable_variable": "",
+            "carrier_variable": ""
+          }
+        ]
+      },
+      "panel": "Текстовая часть"
+    },
+    {
+      "id": "journal",
+      "label": "Кабельный журнал XLSX",
+      "description": "Кабельный журнал XLSX",
+      "panel": "Выпуск",
+      "params": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "format": "save-path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "id": "spec",
+      "label": "Спецификация XLSX",
+      "description": "Спецификация XLSX",
+      "panel": "Выпуск",
+      "params": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "format": "save-path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "id": "smp-journal",
+  "abi": 1,
+  "name": "Кабельный журнал",
+  "version": "0.1.0",
+  "description": "Длины линий по системам в метрах",
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Кабельный журнал",
+      "description": "Длины линий по системам в метрах",
+      "params": {
+        "type": "object",
+        "properties": {}
+      },
+      "panel": "Кабели"
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+exclude = ["smp"]
 
 [workspace.package]
 version = "0.12.0"

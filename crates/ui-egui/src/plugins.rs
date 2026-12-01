@@ -43,6 +43,13 @@ pub(crate) struct PluginReport {
     copied: bool,
 }
 
+pub(crate) struct PluginInput {
+    preview: bool,
+    id: String,
+    label: String,
+    text: String,
+}
+
 impl BimApp {
     /// Reads the plugin folder at `folder` on a thread of its own. The window comes up at once; the plugins are put in the
     /// session's registry in a frame or two. None: no folder, no plugins.
@@ -179,7 +186,7 @@ impl BimApp {
     /// A function that needs a file needs the permission too, so the check comes before the dialog: a plugin without it
     /// says what to do in the status bar and the system's dialog never opens.
     pub(crate) fn run_plugin_function(&mut self, id: &str, label: String, ctx: &Context) {
-        if let Some(field) = self.missing_path(id) {
+        if let Some((field, save)) = self.missing_path(id) {
             if let Some(name) = self.plugin_without_files(id) {
                 let text = self.file_access_ask(&name);
                 self.status = crate::Status { text, error: true };
@@ -187,12 +194,39 @@ impl BimApp {
             }
             let dialog = rfd::AsyncFileDialog::new().set_title(label.clone());
             self.plugin_pick = Some((id.to_string(), serde_json::Map::new()));
-            self.ask_file(ctx, dialog, false, move |app, path| {
+            self.ask_file(ctx, dialog, save, move |app, path| {
                 let Some((command, mut params)) = app.plugin_pick.take() else { return };
                 params.insert(field, serde_json::Value::String(path.to_string_lossy().into_owned()));
                 app.finish_plugin_function(&command, label, params);
             });
             return;
+        }
+        let schema = self
+            .plugins
+            .plugins
+            .iter()
+            .flat_map(|p| p.manifest.functions.iter().map(move |f| (p, f)))
+            .find(|(p, f)| id == format!("plugin:{}:{}", p.manifest.id, f.id))
+            .map(|(_, f)| &f.params);
+        if let Some(schema) = schema
+            && let Some(mut example) = schema["examples"].get(0).filter(|v| v.is_object()).cloned()
+        {
+            if let Some(field) = schema["x-bimcraft-selection"].as_str() {
+                example[field] = serde_json::json!(self.selection);
+            }
+            if let Some(field) = schema["x-bimcraft-view"].as_str()
+                && let Some(id) = self.grid_view().or_else(|| self.active_3d())
+            {
+                example[field] = serde_json::json!([id]);
+            }
+            let preview = example["apply"] == false;
+            if preview && let Some(fields) = example.as_object_mut() {
+                fields.remove("apply");
+            }
+            if let Ok(text) = serde_json::to_string_pretty(&example) {
+                self.plugin_input = Some(PluginInput { id: id.to_string(), label, text, preview });
+                return;
+            }
         }
         self.finish_plugin_function(id, label, serde_json::Map::new());
     }
@@ -215,12 +249,13 @@ impl BimApp {
 
     /// Whether the function's manifest needs a file it wasn't given: a required `path` (or `file`) that a click on its
     /// button has no way to fill. It answers with that parameter's name.
-    fn missing_path(&self, id: &str) -> Option<String> {
+    pub(crate) fn missing_path(&self, id: &str) -> Option<(String, bool)> {
         let (plugin, function) = id.strip_prefix("plugin:")?.split_once(':')?;
         let p = self.plugins.plugins.iter().find(|p| p.manifest.id == plugin && p.status.is_loaded())?;
         let f = p.manifest.functions.iter().find(|f| f.id == function)?;
         let required = f.params.get("required")?.as_array()?;
-        ["path", "file"].into_iter().find(|key| required.iter().any(|r| r.as_str() == Some(key))).map(str::to_string)
+        let key = ["path", "file"].into_iter().find(|key| required.iter().any(|r| r.as_str() == Some(key)))?;
+        Some((key.to_string(), f.params["properties"][key]["format"].as_str() == Some("save-path")))
     }
 
     /// Runs the function with `params` and opens its `report`, as the button says what it found.
@@ -266,6 +301,49 @@ impl BimApp {
         }
         if close || r.should_close() {
             self.plugin_report = None;
+        }
+    }
+
+    /// A manifest can supply an editable JSON example for a calculation. Submit explicitly.
+    pub(crate) fn plugin_input_window(&mut self, ctx: &Context) {
+        if self.plugin_report.is_some() {
+            return;
+        }
+        let Some(input) = self.plugin_input.as_mut() else { return };
+        let mut submit = None;
+        let mut cancel = false;
+        let window = Modal::new(UiId::new("plugin-input"), input.label.clone()).width(560.0).show(ctx, |ui| {
+            crate::popup::body(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut input.text).code_editor().desired_rows(12).desired_width(f32::INFINITY));
+            });
+            let params = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&input.text);
+            if let Err(err) = &params {
+                ui.label(err.to_string());
+            }
+            crate::popup::footer(ui, |ui| {
+                cancel = ui.button(t("Cancel")).clicked();
+                let preview = input.preview && ui.add_enabled(params.is_ok(), egui::Button::new(t("Preview"))).clicked();
+                let apply =
+                    ui.add_enabled(params.is_ok(), egui::Button::new(t(if input.preview { msg!("Apply") } else { msg!("OK") }))).clicked();
+                if (preview || apply)
+                    && let Ok(mut params) = params
+                {
+                    if input.preview {
+                        params.insert("apply".into(), apply.into());
+                    }
+                    submit = Some((params, preview));
+                }
+            });
+        });
+        if let Some((params, preview)) = submit {
+            let id = input.id.clone();
+            let label = input.label.clone();
+            self.finish_plugin_function(&id, label, params);
+            if !preview && !self.status.error {
+                self.plugin_input = None;
+            }
+        } else if cancel || window.should_close() {
+            self.plugin_input = None;
         }
     }
 

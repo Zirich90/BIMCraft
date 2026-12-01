@@ -185,6 +185,7 @@ pub static ALL: &[Command] = &[
     ),
     low_voltage::lines::CABLE_CARRIER_CANDIDATES,
     low_voltage::lines::ATTACH_CARRIER_WIRES,
+    low_voltage::systems::GRAPHICS,
     low_voltage::lines::CARRIER_SECTION,
     low_voltage::lines::CABLE_CARRIER_CHECK,
     low_voltage::ods::CATALOGUE_PENDING,
@@ -1079,6 +1080,9 @@ other_files(
     low_voltage::fire_design::SOUE_SOUND_CHECK,
     low_voltage::fire_design::FIRE_CARRIER_PARTS,
     low_voltage::fire_design::FIRE_OKL_CHECK,
+    low_voltage::ods::TABLE_XLSX,
+    crate::cad::CAD_AXES,
+    low_voltage::equipment::OPENING_CONTEXT,
     low_voltage::calc::FIRE_VOLTAGE_DROP,
     low_voltage::calc::FIRE_LINE_LOAD,
     low_voltage::calc::FIRE_BATTERY,
@@ -1973,7 +1977,7 @@ other_files(
          every face; else it stands out along the face's normal (hanging from an underside), and on a wall's side `angle` \
          turns it from the face's level direction, so it turns with the wall. An \
          adaptive family's component is placed by its points (`adaptive`, else the family's test placement) and takes no `host` \
-         plane. `provision` records billable quantities and a system: planned and nonspatial positions need no `at` and have no geometry or snaps; placed positions require `at` and quantity 1; an optional host is another component or run. `connection_sides` restricts free cable entries in equipment-local directions; omitted/empty permits any side",
+         plane. `provision` records billable quantities and a system: planned and nonspatial positions need no `at` and have no geometry or snaps; placed positions require `at` and quantity 1; an optional host is another component, door, window or run. `connection_sides` restricts free cable entries in equipment-local directions; omitted/empty permits any side",
         work_plane::component,
     )
     .menu("Architecture > Component"),
@@ -3085,7 +3089,7 @@ other_files(
     other(
         "elements",
         ui_msg!("Elements"),
-        "{category?, level?, field?, value?, limit?, offset?} elements with their `id` (six digits, what commands take) and `guid` (made once, \
+        "{ids?:[id|GUID,…], fields?:[JSON key,…], category?, level?, field?, value?, limit?, offset?} elements with their `id` (six digits, what commands take) and `guid` (made once, \
          never changed), fields and derived values (length, height, area_m2…; a component's `room`, the GUID of the room \
          its family's room calculation point, else its insertion point, is in); what an element points at (its level, host, \
          view…) it holds by GUID. Wherever a command takes an element, its id or its GUID will do. `field` is one its category's \
@@ -3704,6 +3708,7 @@ pub fn element_json_with(m: &Model, id: Id, rooms: &crate::rooms::Rooms) -> Valu
             if !cs.is_empty() {
                 extra.insert("connectors".into(), Value::Array(cs.iter().map(connector_json).collect()));
             }
+            extra.insert("mount_height_mm".into(), json!(cp.offset + m.component_contact_height(cp, "interior")));
             let base = m.elevation(cp.level) + cp.offset;
             let top = m.component_pieces(cp).iter().map(|p| p.top).fold(base, f64::max);
             extra.insert("height".into(), json!(hundredth(top - base)));
@@ -8880,6 +8885,7 @@ fn import_mesh(s: &mut Session, p: &Value) -> R {
             mount: None,
             detector_space: None,
             connection_sides: Vec::new(),
+            systems: Vec::new(),
         }));
         families.push(name);
         components.push(id);
@@ -12627,6 +12633,7 @@ pub fn runs_of(m: &Model, p: &Value, category: &str) -> Result<Vec<Element>, Str
                     carrier,
                     route: None,
                     local_offset,
+                    plan_color: None,
                     size_locked,
                     compartments: compartments.clone(),
                     compartment: compartment.clone(),
@@ -21036,6 +21043,18 @@ fn holds(kind: schedule::Kind, held: &Value, wanted: &Value) -> bool {
 fn elements(s: &mut Session, p: &Value) -> R {
     let c = "elements";
     let m = &s.model;
+    let selected = p.get("ids").map(|_| ids_param(c, m, p).map(|ids| ids.into_iter().collect::<BTreeSet<_>>())).transpose()?;
+    let keys = p
+        .get("fields")
+        .map(|v| {
+            v.as_array()
+                .filter(|a| a.len() <= 256)
+                .ok_or_else(|| bad(c, "fields must contain up to 256 names"))?
+                .iter()
+                .map(|v| v.as_str().ok_or_else(|| bad(c, "field names must be strings")))
+                .collect::<Result<BTreeSet<_>, _>>()
+        })
+        .transpose()?;
     let cat = string(c, p, "category")?.map(|k| category(&k));
     let level = if absent(p.get("level")) { None } else { Some(level_param(c, m, p, "level")?) };
     let (limit, offset) = (count_opt(c, p, "limit", 500)?, count_opt(c, p, "offset", 0)?);
@@ -21085,6 +21104,7 @@ fn elements(s: &mut Session, p: &Value) -> R {
     let hits: Vec<Id> = m
         .elements
         .iter()
+        .filter(|(id, _)| selected.as_ref().is_none_or(|ids| ids.contains(id)))
         .filter(|(_, e)| cat.as_deref().is_none_or(|k| e.category() == k))
         .filter(|(_, e)| level.is_none_or(|l| m.level_of(e) == Some(l)))
         .filter(|(id, e)| match &kinds {
@@ -21103,7 +21123,18 @@ fn elements(s: &mut Session, p: &Value) -> R {
         })
         .map(|(id, _)| *id)
         .collect();
-    let page: Vec<Value> = hits.iter().skip(offset).take(limit).map(|id| element_json_with(m, *id, &rooms)).collect();
+    let page: Vec<_> = hits
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|id| {
+            let mut row = element_json_with(m, *id, &rooms);
+            if let (Some(keys), Some(map)) = (&keys, row.as_object_mut()) {
+                map.retain(|k, _| keys.contains(k.as_str()));
+            }
+            row
+        })
+        .collect();
     Ok(json!({"count": hits.len(), "returned": page.len(), "elements": page}))
 }
 

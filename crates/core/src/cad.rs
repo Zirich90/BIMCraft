@@ -339,3 +339,53 @@ pub(crate) fn deserialize_cads<'de, D: serde::Deserializer<'de>>(d: D) -> Result
     }
     d.deserialize_map(Cads)
 }
+
+/// Straight axes from a named CAD layer in the placed import's project coordinates.
+pub(crate) const CAD_AXES: crate::engine::Command = crate::commands::other(
+    "cad_axes",
+    "CAD Layer Axes",
+    "{id:CAD import id|GUID, layer:string} straight lines and polyline segments from one axis layer in project mm; returns level and skipped entity count",
+    cad_axes,
+);
+fn cad_axes(s: &mut crate::engine::Session, p: &serde_json::Value) -> crate::commands::R {
+    use crate::commands::{bad, element_id, only, string};
+    use crate::model::{Element, MAX_POINTS, cad_place};
+    const C: &str = "cad_axes";
+    only(C, p, &["id", "layer"])?;
+    let id = element_id(C, &s.model, &p["id"])?;
+    let Some(Element::CadImport(ci)) = s.model.elements.get(id) else {
+        return Err(bad(C, "select one placed CAD import"));
+    };
+    let layer = string(C, p, "layer")?.filter(|s| !s.is_empty()).ok_or("give the wall axis layer name")?;
+    let cad = s.model.cads.get(&ci.cad).ok_or("CAD source missing")?;
+    if cad.dxf().layer(&layer).is_none() {
+        return Err(bad(C, "layer missing from CAD source"));
+    }
+    let place = cad_place(ci);
+    let mut axes = Vec::new();
+    let mut skipped = 0;
+    let mut edge = |a: P2, b: P2| -> Result<(), String> {
+        if axes.len() >= MAX_POINTS {
+            return Err(bad(C, "too many segments in layer"));
+        }
+        if a != b {
+            axes.push([place(a), place(b)]);
+        }
+        Ok(())
+    };
+    for e in cad.dxf().entities.iter().filter(|e| e.layer.eq_ignore_ascii_case(&layer)) {
+        match &e.shape {
+            crate::dxf::Shape::Line(a, b) => edge(*a, *b)?,
+            crate::dxf::Shape::Polyline { pts, closed } => {
+                for pair in pts.windows(2) {
+                    edge(pair[0], pair[1])?;
+                }
+                if *closed && let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                    edge(*last, *first)?;
+                }
+            }
+            _ => skipped += 1,
+        }
+    }
+    Ok(serde_json::json!({"level":ci.level,"axes":axes,"skipped":skipped}))
+}

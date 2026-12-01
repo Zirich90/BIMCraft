@@ -78,6 +78,12 @@ jobs:
             if ($text.IndexOf('VCRUNTIME140', [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$exe needs the Visual C++ runtime" }
           }
 
+      - name: Build SMP modules
+        shell: pwsh
+        run: |
+          $env:BIMCRAFT_PLUGINS = "$PWD\target\x86_64-pc-windows-msvc\release\smp"
+          cargo smp install --all
+
       - name: Installer
         shell: pwsh
         run: |

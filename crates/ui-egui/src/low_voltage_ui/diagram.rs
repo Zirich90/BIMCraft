@@ -101,10 +101,34 @@ impl BimApp {
                 _ => None,
             })
             .unwrap_or_else(|| t(msg!("Electrical Line Diagram")).to_string());
+        let mut export = false;
         egui::Window::new(title).id(Id::new("electrical-line-diagram")).open(&mut open).default_size([960.0, 620.0]).show(ctx, |ui| {
+            if diagram.node.is_none() {
+                use bimcraft_core::low_voltage::systems::DiagramPaper;
+                let existing = self.session.model.low_voltage_graphics.paper;
+                let mut paper = existing;
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_label(t(msg!("Diagram Paper"))).selected_text(paper.label()).show_ui(ui, |ui| {
+                        for size in [DiagramPaper::A4, DiagramPaper::A3] {
+                            ui.selectable_value(&mut paper, size, size.label());
+                        }
+                    });
+                    export = ui.button(t(msg!("Export Diagram PDF"))).clicked();
+                });
+                if paper != existing {
+                    self.run("low_voltage_graphics", serde_json::json!({"paper":paper}));
+                    diagram.page = 0;
+                }
+            }
             diagram.refresh(&mut self.session);
             diagram.show(ui);
         });
+        if export {
+            let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("structure.pdf");
+            self.ask_file(ctx, dialog, true, |app, path| {
+                app.run("electrical_line_diagram", serde_json::json!({"path":path.to_string_lossy()}));
+            });
+        }
         if open {
             self.electrical_diagram = Some(diagram);
         }

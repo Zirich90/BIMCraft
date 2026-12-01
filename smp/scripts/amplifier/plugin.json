@@ -1,0 +1,30 @@
+{
+  "id": "smp-amplifier",
+  "abi": 1,
+  "name": "Нагрузка усилителя",
+  "version": "0.1.0",
+  "description": "Нагрузка усилителя",
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Нагрузка усилителя",
+      "description": "Нагрузка усилителя",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "rated_w": 100,
+            "reserve_percent": 20,
+            "taps_w": [
+              6,
+              6,
+              3
+            ]
+          }
+        ]
+      },
+      "panel": "Расчёты"
+    }
+  ]
+}

@@ -149,7 +149,9 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
     for (&id, element) in m.elements.iter() {
         let Element::ElectricalLine(line) = element else { continue };
         if selected.is_some_and(|selected| selected != id)
-            || system.is_some_and(|system| system != line.system)
+            || system.is_some_and(|system| {
+                system != line.system && line.system_profile().is_none_or(|profile| !super::systems::matches_name(profile, system))
+            })
             || section.is_some_and(|section| section != line.section())
         {
             continue;
@@ -172,9 +174,6 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
             placed(m, guid)?;
         }
         lines.push((id, line));
-    }
-    if lines.is_empty() {
-        return Ok(Diagram { heads: Vec::new(), bands: Vec::new(), diagnostics: Vec::new() });
     }
     lines.sort_by(|(a_id, a), (b_id, b)| {
         natural_label(&a.system, &b.system).then_with(|| natural_label(&a.mark_prefix, &b.mark_prefix)).then(a_id.cmp(b_id))
@@ -253,6 +252,49 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
                     label: if line.mark_prefix.is_empty() { id.to_string() } else { line.mark_prefix.clone() },
                     groups,
                 });
+        }
+    }
+    if selected.is_none() {
+        let listed: BTreeSet<_> =
+            bands.values().flat_map(|band| &band.rows).flat_map(|row| &row.groups).flat_map(|group| group.guids.iter().copied()).collect();
+        for (id, guid, element) in m.elements.with_guids() {
+            let Element::Component(c) = element else { continue };
+            if !c.is_placed()
+                || heads.contains_key(&guid)
+                || listed.contains(&guid)
+                || !c.systems.iter().any(|profile| {
+                    section.is_none_or(|section| profile.section() == section)
+                        && system.is_none_or(|system| super::systems::matches_name(*profile, system))
+                })
+            {
+                continue;
+            }
+            occurrences += 1;
+            if occurrences > MAX_MEMBERS {
+                return Err("Electrical diagram exceeds 10000 aggregate member occurrences".into());
+            }
+            let (_, c) = placed(m, guid)?;
+            let Some(Element::Level(level)) = m.elements.get(c.level) else { continue };
+            bands.entry(c.level).or_insert_with(|| Band {
+                level: c.level,
+                name: level.name.clone(),
+                elevation: level.elevation,
+                rows: Vec::new(),
+            });
+            let mark = ["Марка", "Mark"].iter().find_map(|key| c.params.get(*key)?.as_str()).map_or_else(|| id.to_string(), str::to_owned);
+            heads.insert(
+                guid,
+                Head {
+                    id,
+                    guid,
+                    level: c.level,
+                    mark,
+                    line_marks: BTreeMap::new(),
+                    family: c.family.clone(),
+                    type_name: c.type_name.clone(),
+                    lines: Vec::new(),
+                },
+            );
         }
     }
     let mut heads: Vec<_> = heads.into_values().collect();
@@ -374,8 +416,11 @@ fn pages(diagram: &Diagram) -> Result<Vec<Page<'_>>, String> {
             }
         }
     }
-    if lines.is_empty() || lines.len() > MAX_MEMBERS || diagram.bands.len() > MAX_PAGES {
-        return Err("Electrical diagram needs explicit lines and at most 64 floor bands".into());
+    if lines.len() > MAX_MEMBERS || diagram.bands.len() > MAX_PAGES {
+        return Err("Electrical diagram exceeds 64 floor bands or its line limit".into());
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
     }
     let mut lines: Vec<_> = lines.into_values().collect();
     lines.sort_by(|a, b| natural_label(&a.system, &b.system).then_with(|| natural_label(&a.label, &b.label)).then(a.line.cmp(&b.line)));
@@ -449,10 +494,18 @@ struct Connection {
 }
 
 pub(super) fn color_for_line(model: &Model, id: Id) -> Rgb {
-    if let Some(Element::ElectricalLine(line)) = model.elements.get(id)
-        && let Some([r, g, b]) = line.structural_color()
-    {
-        return Rgb(r, g, b);
+    if let Some(Element::ElectricalLine(line)) = model.elements.get(id) {
+        let colors = line.segments.iter().filter_map(|guid| {
+            model.elements.get(*guid).and_then(Element::run).map(|run| {
+                run.plan_color
+                    .or_else(|| run.route.and_then(|head| model.elements.get(head)).and_then(Element::run).and_then(|run| run.plan_color))
+            })
+        });
+        let mut colors = colors.peekable();
+        let uniform_override = colors.peek().copied().flatten().filter(|color| colors.all(|other| other == Some(*color)));
+        if let Some([r, g, b]) = line.diagram_color.or(uniform_override).or_else(|| line.structural_color(model)) {
+            return Rgb(r, g, b);
+        }
     }
     const PALETTE: [Rgb; 5] = [Rgb(114, 66, 151), Rgb(28, 93, 164), Rgb(35, 116, 84), Rgb(177, 66, 37), Rgb(23, 107, 122)];
     PALETTE[id as usize % PALETTE.len()]
@@ -693,7 +746,7 @@ fn dot_outline(centre: P2, radius: f64) -> impl Iterator<Item = P2> {
 }
 
 pub(super) fn foreground_symbols(d: &mut Drawing, m: &Model) {
-    d.owners_under(|owner| !owner.is_some_and(|id| matches!(m.elements.get(id), Some(Element::Component(_)))));
+    d.owners_under(|owner| !owner.is_some_and(|id| matches!(m.elements.get(id), Some(Element::Component(_) | Element::ElectricalNode(_)))));
 }
 
 fn lane_x(i: usize) -> f32 {

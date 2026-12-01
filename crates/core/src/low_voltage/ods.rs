@@ -196,7 +196,9 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
     let mut occurrences = 0;
     for element in m.elements.values() {
         if let Element::ElectricalLine(line) = element {
-            if system.is_some_and(|system| system != line.system) {
+            if system.is_some_and(|system| {
+                system != line.system && line.system_profile().is_none_or(|profile| !super::systems::matches_name(profile, system))
+            }) {
                 continue;
             }
             for guid in line.members().chain(line.isolators.iter().copied()).chain(line.segments.iter().copied()) {
@@ -204,22 +206,37 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
                 if occurrences > MAX_POINTS {
                     return Err(bad(c, "at most 10000 line member occurrences per specification; filter by system"));
                 }
+                if matches!(m.elements.get(guid), Some(Element::Component(c)) if !c.systems.is_empty()) {
+                    continue;
+                }
                 included.entry(guid).or_default().insert(line.system.clone());
                 memberships.entry(guid).or_default().insert(line.section().into());
             }
         }
     }
     for (_, guid, element) in m.elements.with_guids() {
-        if let Element::Component(component) = element
-            && let Some(provision) = &component.provision
-            && system.is_none_or(|system| system == provision.system)
+        let primary = match element {
+            Element::Component(component) => component
+                .systems
+                .first()
+                .map(|system| (system.code(), system.section()))
+                .or_else(|| component.provision.as_ref().map(|p| (p.system.as_str(), super::systems::section_for_name(&p.system)))),
+            Element::Wire(wire) if wire.feeder.is_none() && !included.contains_key(&guid) => {
+                super::systems::System::named(&wire.system).map(|profile| (profile.code(), profile.section()))
+            }
+            _ => None,
+        };
+        if let Some((name, section)) = primary
+            && system.is_none_or(|filter| {
+                filter == name || super::systems::System::named(name).is_some_and(|profile| super::systems::matches_name(profile, filter))
+            })
         {
             occurrences += 1;
             if occurrences > MAX_POINTS {
                 return Err(bad(c, "at most 10000 system memberships per specification; filter by system"));
             }
-            included.entry(guid).or_default().insert(provision.system.clone());
-            memberships.entry(guid).or_default().insert(super::systems::section_for_name(&provision.system).into());
+            included.entry(guid).or_default().insert(name.into());
+            memberships.entry(guid).or_default().insert(section.into());
         }
         if let Element::Wire(wire) = element
             && let Some(feeder) = &wire.feeder
@@ -765,3 +782,46 @@ pub(crate) const CATALOGUE_IMPORT: Command = edit_files(
     catalogue_import,
     Files::Read,
 );
+
+/// Output primitive for script-defined tabular reports. The script supplies the headings and data.
+pub(crate) const TABLE_XLSX: Command = other_files(
+    "table_xlsx",
+    "Write XLSX Table",
+    "{path:XLSX, headings:[text,…], rows:[[text|number|null,…],…], sheet?:text} write a rectangular table; preserve numeric cells",
+    table_xlsx,
+    Files::Write,
+);
+fn table_xlsx(_: &mut Session, p: &Value) -> R {
+    const C: &str = "table_xlsx";
+    only(C, p, &["path", "headings", "rows", "sheet"])?;
+    let path = string(C, p, "path")?.filter(|p| p.to_ascii_lowercase().ends_with(".xlsx")).ok_or("give an .xlsx path")?;
+    let headings: Vec<String> = serde_json::from_value(p["headings"].clone()).map_err(|_| bad(C, "give column headings"))?;
+    if headings.is_empty() || headings.len() > 256 || headings.iter().any(|h| h.chars().count() > 200 || h.chars().any(char::is_control)) {
+        return Err(bad(C, "give 1 to 256 short printable headings"));
+    }
+    let rows = p["rows"].as_array().filter(|r| r.len() <= MAX_POINTS).ok_or("too many or missing table rows")?;
+    let mut data = Vec::with_capacity(rows.len());
+    let mut size = 0;
+    for row in rows {
+        let cells = row.as_array().filter(|r| r.len() == headings.len()).ok_or("row width differs from headings")?;
+        for cell in cells {
+            if !(cell.is_string() || cell.is_number() || cell.is_null()) {
+                return Err(bad(C, "expected text, numeric or empty cell"));
+            }
+            size += cell.as_str().map_or(32, str::len);
+        }
+        if size > 16 << 20 {
+            return Err(bad(C, "table exceeds 16 MiB"));
+        }
+        data.push(cells.clone());
+    }
+    let table = schedule::Table {
+        columns: headings.into_iter().map(|heading| schedule::Column { heading, kind: schedule::Kind::Text }).collect(),
+        rows: data,
+        ids: vec![],
+        totals: None,
+    };
+    let sheet = string(C, p, "sheet")?.unwrap_or_else(|| "Report".to_string());
+    export_report_table(C, &table, &path, &sheet)?;
+    Ok(json!({"path":path,"rows":table.rows.len()}))
+}

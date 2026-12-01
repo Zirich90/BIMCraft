@@ -1,0 +1,37 @@
+{
+  "id": "smp-beam",
+  "name": "Линейные извещатели",
+  "description": "Линейные извещатели",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Разместить пару ИПДЛ",
+      "description": "Разместить пару ИПДЛ",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "level": null,
+            "transmitter": {
+              "family": "",
+              "at": null,
+              "offset_mm": null
+            },
+            "receiver": {
+              "family": "",
+              "at": null,
+              "offset_mm": null
+            },
+            "min_span_mm": null,
+            "max_span_mm": null,
+            "apply": false
+          }
+        ]
+      },
+      "panel": "Линейные извещатели"
+    }
+  ]
+}

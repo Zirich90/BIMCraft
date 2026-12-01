@@ -593,6 +593,9 @@ pub struct Graphics {
     /// Wall-clipped coverage of smoke and heat detectors, motion detectors and cameras, over the plan or 3D view.
     #[serde(skip_serializing_if = "is_false")]
     pub detector_coverage: bool,
+    /// A plan devoted to one low-voltage system, including its display-only equipment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_voltage_system: Option<crate::low_voltage::systems::System>,
     /// Canvas grid owned by this view, or supplied by its view template.
     #[serde(skip_serializing_if = "crate::background_grid::BackgroundGrid::is_default")]
     pub background_grid: crate::background_grid::BackgroundGrid,

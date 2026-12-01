@@ -59,23 +59,39 @@ unsafe extern "C" {
 /// Runs a BIMCraft command with JSON parameters and gives its result, exactly as `Session::execute` would: the model's
 /// validation, the rollback of a failure and the plugin's undo step come with it. A command the plugin may not run
 /// (a file command without the `files` permission, another plugin's command) is an error here.
-#[cfg(target_arch = "wasm32")]
 pub fn execute(command: &str, params: &Value) -> Result<Value, String> {
+    execute_as(command, params)
+}
+
+/// Read only the fields the script uses. Deserialization skips large model/geometry subtrees in place.
+#[cfg(target_arch = "wasm32")]
+pub fn execute_as<T: serde::de::DeserializeOwned>(command: &str, params: &Value) -> Result<T, String> {
     let request =
         serde_json::to_string(&json!({"command": command, "params": params})).map_err(|e| format!("the request isn't JSON: {e}"))?;
     let packed = unsafe { host_execute(request.as_ptr() as u32, request.len() as u32) };
-    let reply = take(packed)?;
-    let envelope: Value = serde_json::from_slice(&reply).map_err(|e| format!("the host's reply isn't JSON: {e}"))?;
-    if envelope["ok"].as_bool() == Some(true) {
-        Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+    let bytes = take(packed)?;
+    fn present<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+        T::deserialize(d).map(Some)
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
+    struct Payload<T> {
+        ok: bool,
+        #[serde(default, deserialize_with = "present")]
+        result: Option<T>,
+        error: Option<String>,
+    }
+    let reply: Payload<T> = serde_json::from_slice(&bytes).map_err(|err| format!("invalid command reply: {err}"))?;
+    if reply.ok {
+        reply.result.ok_or_else(|| "missing command result".into())
     } else {
-        Err(envelope["error"].as_str().unwrap_or("the command failed").to_string())
+        Err(reply.error.unwrap_or_else(|| "the command failed".into()))
     }
 }
 
-/// A build for the host (a test, a `cargo check`): there is no host to call.
+/// Native builds have no running BIMCraft guest instance.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn execute(_: &str, _: &Value) -> Result<Value, String> {
+pub fn execute_as<T: serde::de::DeserializeOwned>(_: &str, _: &Value) -> Result<T, String> {
     Err("a plugin runs inside WebAssembly; build it for wasm32-unknown-unknown".to_string())
 }
 

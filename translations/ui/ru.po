@@ -144,6 +144,18 @@ msgstr "Поставить УГО узла"
 msgid "Click the plan to place the node symbol."
 msgstr "Укажите точку УГО узла на плане."
 
+msgid "Place Node Diagram"
+msgstr "Разместить схему узла"
+
+msgid "Move Node Diagram"
+msgstr "Перенести схему узла"
+
+msgid "Remove Node Diagram"
+msgstr "Убрать схему узла с листа"
+
+msgid "Click the upper-left corner of the node diagram on the sheet."
+msgstr "Укажите верхний левый угол схемы узла на листе."
+
 msgid "Shared sections: review circuit compatibility and project rules before applying."
 msgstr "Совместная прокладка: перед применением проверьте совместимость цепей и требования проекта."
 
@@ -266,3 +278,60 @@ msgstr "Укажите вход со свободным концом кабел�
 
 msgid "Select the cable to continue"
 msgstr "Выберите кабель для продолжения"
+
+msgid "Low Voltage Appearance"
+msgstr "Системы и цвета"
+
+msgid "System for Material Takeoff"
+msgstr "Система учёта в материалах"
+
+msgid "Infer from Model"
+msgstr "По связям модели"
+
+msgid "Also Show in Systems"
+msgstr "Показывать также в системах"
+
+msgid "Cable or Carrier System"
+msgstr "Система кабеля или КНС"
+
+msgid "Custom Cable Color"
+msgstr "Цвет кабеля или КНС"
+
+msgid "Use System Color"
+msgstr "Цвет системы"
+
+msgid "Apply to Whole Cable Route"
+msgstr "Ко всей трассе кабеля"
+
+msgid "System Shown on This Plan"
+msgstr "Система на этом плане"
+
+msgid "Project System Colors"
+msgstr "Цвета систем проекта"
+
+msgid "Fire Suppression"
+msgstr "Пожаротушение"
+
+msgid "Local Area Network"
+msgstr "ЛВС"
+
+msgid "Two-Way Communication"
+msgstr "Двусторонняя связь"
+
+msgid "Diagram Paper"
+msgstr "Формат листа схемы"
+
+msgid "Export Diagram PDF"
+msgstr "Схема в PDF"
+
+msgid "Sound Evacuation Alert Below 100 V"
+msgstr "СОУЭ до 100 В"
+
+msgid "Voice Evacuation Alert 100 V and Above"
+msgstr "СОУЭ от 100 В"
+
+msgid "Electrical Lines"
+msgstr "Электрические линии"
+
+msgid "All Systems"
+msgstr "Все системы"

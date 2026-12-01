@@ -1,0 +1,27 @@
+{
+  "id": "smp-detectors",
+  "name": "Пожарные извещатели",
+  "description": "Пожарные извещатели",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Расстановка ИП по помещениям",
+      "description": "Расстановка ИП по помещениям",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "rooms": [],
+            "kind": "smoke",
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "rooms"
+      },
+      "panel": "Пожарные извещатели"
+    }
+  ]
+}

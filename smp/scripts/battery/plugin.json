@@ -1,0 +1,28 @@
+{
+  "id": "smp-battery",
+  "abi": 1,
+  "name": "Ёмкость АКБ",
+  "version": "0.1.0",
+  "description": "Ёмкость АКБ",
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Ёмкость АКБ",
+      "description": "Ёмкость АКБ",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "standby_a": 0.5,
+            "fire_a": 1,
+            "source_a": 0.1,
+            "end_capacity_percent": 80,
+            "load_factor": 1.2
+          }
+        ]
+      },
+      "panel": "Расчёты"
+    }
+  ]
+}

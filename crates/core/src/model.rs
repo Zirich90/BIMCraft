@@ -1960,6 +1960,8 @@ pub struct Run {
     pub route: Option<Guid>,
     #[serde(default)]
     pub local_offset: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_color: Option<[u8; 3]>,
     /// Manual carrier size boundary: never changed by automatic sizing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub size_locked: bool,
@@ -1997,6 +1999,7 @@ impl Default for Run {
             carrier: None,
             route: None,
             local_offset: 0.0,
+            plan_color: None,
             size_locked: false,
             compartments: BTreeMap::new(),
             compartment: String::new(),
@@ -2104,6 +2107,9 @@ pub struct Component {
     /// Empty means any side; directions belong to the equipment, not the view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connection_sides: Vec<DeviceSide>,
+    /// First system owns the material position; remaining systems can show the component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub systems: Vec<crate::low_voltage::systems::System>,
     /// What a work plane-based component stands on, where that isn't its level: its place on a reference plane, which its
     /// `at` and `offset` are worked out from (`crate::hosting`). None, it is on `level`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2639,6 +2645,7 @@ macro_rules! visit_refs {
             Element::ElectricalNode(node) => {
                 for member in & $($m)? node.devices { f(member); }
                 if let Some(p) = & $($m)? node.placement { f(& $($m)? p.view); }
+                if let Some(p) = & $($m)? node.detail { f(& $($m)? p.sheet); }
             }
             Element::ElectricalTerminal(terminal) => f(& $($m)? terminal.device),
             Element::ElectricalLine(line) => crate::low_voltage::lines::visit_line!(line, f, $($m)?),
@@ -3674,6 +3681,8 @@ pub struct Model {
     pub language: Language,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier_settings: Option<CarrierSettings>,
+    #[serde(default, skip_serializing_if = "crate::low_voltage::systems::Graphics::is_default")]
+    pub low_voltage_graphics: crate::low_voltage::systems::Graphics,
     #[serde(default)]
     pub fire_standard: crate::standards::FireStandard,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3878,6 +3887,7 @@ impl Model {
             units: Units::default(),
             language,
             carrier_settings: None,
+            low_voltage_graphics: Default::default(),
             fire_standard: crate::standards::FireStandard::default(),
             electrical_mark_templates: BTreeMap::new(),
             catalogue_retired: BTreeSet::new(),
@@ -9230,6 +9240,10 @@ impl Model {
                 }
             }
             Element::Component(c) => {
+                let distinct = c.systems.iter().collect::<BTreeSet<_>>();
+                if distinct.len() != c.systems.len() {
+                    return Err(format!("{who}: equipment systems must be distinct"));
+                }
                 if c.connection_sides.len() > 4
                     || c.connection_sides.iter().enumerate().any(|(i, side)| c.connection_sides[..i].contains(side))
                 {
@@ -9267,10 +9281,11 @@ impl Model {
                     }
                     text(&who, "equipment system", &p.system)?;
                     if let Some(host) = p.host
-                        && (!self.elements.get(host).is_some_and(|e| matches!(e, Element::Component(_)) || e.run().is_some())
-                            || self.same(host, id))
+                        && (!self.elements.get(host).is_some_and(|e| {
+                            matches!(e, Element::Component(_) | Element::Door(_) | Element::Window(_)) || e.run().is_some()
+                        }) || self.same(host, id))
                     {
-                        return Err(format!("{who}: equipment host must name another component or run"));
+                        return Err(format!("{who}: equipment host must name another component, opening or run"));
                     }
                 }
                 // On a reference plane, only a work plane-based family's component, and never an adaptive one: it is placed
@@ -9696,6 +9711,7 @@ impl Model {
             units,
             language,
             carrier_settings,
+            low_voltage_graphics,
             fire_standard,
             electrical_mark_templates,
             catalogue_retired,
@@ -9752,6 +9768,7 @@ impl Model {
             && *units == o.units
             && *language == o.language
             && *carrier_settings == o.carrier_settings
+            && *low_voltage_graphics == o.low_voltage_graphics
             && *fire_standard == o.fire_standard
             && *electrical_mark_templates == o.electrical_mark_templates
             && *catalogue_retired == o.catalogue_retired

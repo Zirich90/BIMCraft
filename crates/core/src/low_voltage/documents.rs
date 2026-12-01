@@ -172,7 +172,7 @@ fn electrical_design_pdf(s: &mut Session, p: &Value) -> R {
         }
         let name = m.language.word(bimcraft_i18n::msg!("Electrical Line Diagram"));
         contents.push((3 + pages.len(), format!("{name} / {section}")));
-        pages.extend(drawings.into_iter().map(|drawing| (drawing, super::diagram_layout::PAPER)));
+        pages.extend(drawings.into_iter().map(|drawing| (drawing, m.low_voltage_graphics.paper.size())));
     }
     let spec = super::ods::specification(m, system.as_deref(), true)?;
     if !spec.table.rows.is_empty() {

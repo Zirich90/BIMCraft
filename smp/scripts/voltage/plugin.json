@@ -1,0 +1,32 @@
+{
+  "id": "smp-voltage",
+  "abi": 1,
+  "name": "Падение напряжения",
+  "version": "0.1.0",
+  "description": "Падение напряжения",
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Падение напряжения",
+      "description": "Падение напряжения",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "source_v": 24,
+            "segments": [
+              {
+                "length_m": 50,
+                "ohm_per_km": 10,
+                "load_ma": 100,
+                "min_v": 20
+              }
+            ]
+          }
+        ]
+      },
+      "panel": "Расчёты"
+    }
+  ]
+}

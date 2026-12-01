@@ -2956,6 +2956,7 @@ pub(crate) fn from_step(file: File, name: &str, seed: u64, budget: &Budget) -> R
             carrier: None,
             route: None,
             local_offset: 0.0,
+            plan_color: None,
             size_locked: false,
             compartments: Default::default(),
             compartment: String::new(),
@@ -3246,6 +3247,7 @@ pub(crate) fn from_step(file: File, name: &str, seed: u64, budget: &Budget) -> R
                 mount: None,
                 detector_space: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             };
             let cid = m.insert(Element::Component(c));
             from.insert(cid, who(id));

@@ -1,0 +1,28 @@
+{
+  "id": "smp-walls",
+  "name": "Архитектура",
+  "description": "Архитектура",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Стены по осям CAD",
+      "description": "Стены по осям CAD",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "imports": [],
+            "layer": "",
+            "height_mm": 3000,
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "imports"
+      },
+      "panel": "Архитектура"
+    }
+  ]
+}

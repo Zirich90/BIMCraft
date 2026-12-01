@@ -1,0 +1,29 @@
+{
+  "id": "smp-manual-check",
+  "name": "Проверка ИПР",
+  "description": "Проверка ИПР",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Проверить высоту и пути между ИПР",
+      "description": "Проверить высоту и пути между ИПР",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "devices": [],
+            "height_min_mm": null,
+            "height_max_mm": null,
+            "max_path_mm": null,
+            "paths": []
+          }
+        ],
+        "x-bimcraft-selection": "devices"
+      },
+      "panel": "Проверка ИПР"
+    }
+  ]
+}

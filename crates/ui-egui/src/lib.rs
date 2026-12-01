@@ -929,6 +929,7 @@ pub struct BimApp {
     pub(crate) plugin_tabs: Vec<bimcraft_plugin::RibbonTab>,
     pub(crate) plugins_dialog: bool,
     /// A report a plugin's function asked the window to show, while it is open.
+    pub(crate) plugin_input: Option<plugins::PluginInput>,
     pub(crate) plugin_report: Option<plugins::PluginReport>,
     /// A plugin's function whose path the user is choosing in the system's dialog: its command, and the parameters with
     /// the path left to set. Running a function is one click on the ribbon, and a function that needs a file asks for
@@ -958,7 +959,8 @@ pub struct BimApp {
     network_dialog: Option<network_ui::NetworkDialog>,
     electrical_diagram: Option<low_voltage_ui::DiagramWindow>,
     electrical_nodes: Option<low_voltage_ui::NodePanel>,
-    electrical_node_placing: Option<Id>,
+    low_voltage_appearance: Option<low_voltage_ui::Appearance>,
+    electrical_node_placing: Option<low_voltage_ui::nodes::Placement>,
     sks_dialog: Option<sks_ui::SksDialog>,
     /// Manage > Run Script, while open.
     run_script: Option<script::RunScript>,
@@ -1719,6 +1721,7 @@ impl BimApp {
             plugins: bimcraft_plugin::Plugins::empty(),
             plugin_tabs: Vec::new(),
             plugins_dialog: false,
+            plugin_input: None,
             plugin_report: None,
             plugin_pick: None,
             plugins_job: None,
@@ -1738,6 +1741,7 @@ impl BimApp {
             network_dialog: None,
             electrical_diagram: None,
             electrical_nodes: None,
+            low_voltage_appearance: None,
             electrical_node_placing: None,
             sks_dialog: None,
             run_script: None,
@@ -6483,6 +6487,7 @@ impl BimApp {
         self.network_window(ctx);
         self.electrical_diagram_window(ctx);
         self.electrical_nodes_window(ctx);
+        self.low_voltage_appearance_window(ctx);
         self.sks_window(ctx);
         self.type_properties(ctx);
         self.delete_rooms_window(ctx);
@@ -6549,6 +6554,7 @@ impl BimApp {
         self.shortcuts_window(ctx);
         self.settings_window(ctx);
         self.plugins_window(ctx);
+        self.plugin_input_window(ctx);
         self.plugin_report_window(ctx);
         self.background_grid_window(ctx);
         self.installing_box(ctx);

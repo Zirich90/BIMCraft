@@ -729,6 +729,12 @@ pub(crate) fn draw_traced(m: &Model, id: impl Key) -> Option<(Drawing, Vec<(usiz
             d.own(Some(nid));
             render::detail_line(&mut d, m, l);
         }
+        if let Element::ElectricalNode(node) = e
+            && let Some(detail) = node.detail.as_ref().filter(|detail| detail.sheet == guid)
+        {
+            d.own(Some(nid));
+            crate::low_voltage::nodes::draw_sheet(&mut d, m, node, detail);
+        }
     }
     d.own(None);
     d.weigh(|_| true);

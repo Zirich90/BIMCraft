@@ -1,0 +1,26 @@
+{
+  "id": "smp-coverage",
+  "name": "Зоны контроля",
+  "description": "Зоны контроля",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Показать зоны ИП и секторы камер",
+      "description": "Показать зоны ИП и секторы камер",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "views": [],
+            "show": true
+          }
+        ],
+        "x-bimcraft-view": "views"
+      },
+      "panel": "Зоны контроля"
+    }
+  ]
+}

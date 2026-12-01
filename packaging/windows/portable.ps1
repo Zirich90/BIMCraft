@@ -29,6 +29,8 @@ foreach ($licence in $licences) {
   New-Item -ItemType Directory (Split-Path (Join-Path $stage $licence)) -Force | Out-Null
   Copy-Item (Join-Path $root "assets\$licence") (Join-Path $stage $licence)
 }
+Copy-Item "$bin\smp" $stage -Recurse
+Copy-Item "$root\packaging\windows\Install-SMP.cmd" $stage
 Compress-Archive -Path $stage -DestinationPath $zip
 
 # What a user gets: the zip opened in a folder of its own, and the programs in it run from there.
@@ -39,6 +41,20 @@ $inside = Join-Path $opened $name
 foreach ($file in @('bimcraft.exe', 'bimcraft-cli.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'README.md') + $licences) {
   if (-not (Test-Path (Join-Path $inside $file))) { throw "expected $file in $name.zip" }
 }
+# Install the bundled modules as a normal user and execute one with the unpacked Windows host.
+$env:BIMCRAFT_PLUGINS = Join-Path $opened 'test-profile\plugins'
+& "$inside\Install-SMP.cmd"
+if ($LASTEXITCODE -ne 0) { throw "SMP install failed" }
+$plugins = @(Get-ChildItem "$root\smp\scripts" -Directory)
+foreach ($plugin in $plugins) {
+  $folder = Join-Path $env:BIMCRAFT_PLUGINS "smp-$($plugin.Name)"
+  $manifest = Get-Content "$folder\plugin.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not (Test-Path (Join-Path $folder $manifest.module))) { throw "Missing module for $($manifest.id)" }
+}
+$example = Get-Content "$env:BIMCRAFT_PLUGINS\smp-voltage\plugin.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$params = $example.functions[0].params.examples[0] | ConvertTo-Json -Depth 12 -Compress
+$result = & "$inside\bimcraft-cli.exe" run --cmd "plugin:smp-voltage:run $params"
+if ($LASTEXITCODE -ne 0 -or -not ($result | ConvertFrom-Json)) { throw "Bundled voltage script failed" }
 $said = & "$inside\bimcraft-cli.exe" --version
 if ($said -ne "bimcraft-cli $Version") { throw "expected 'bimcraft-cli $Version' from the unzipped CLI, got '$said'" }
 # The window's program has no console, so what it prints goes nowhere: its exit code is what says it ran.

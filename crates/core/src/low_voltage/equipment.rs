@@ -19,14 +19,14 @@ const DISPATCH: &str = msg!("Emergency Communication Station");
 /// Suggested equipment by system, including equipment already present in the standard library.
 pub fn families(system: System) -> &'static [&'static str] {
     match system {
-        System::Sps | System::Sks => &[],
+        System::Sps | System::Sks | System::Suppression | System::Lan => &[],
         System::SoueLight => &["Fire Alarm Panel", "Exit Sign"],
         System::SoueSound => &["Fire Alarm Panel", "Sounder"],
         System::SoueVoice => &[AMPLIFIER, "Ceiling Speaker"],
         System::Sot => &[RECORDER, "Camera"],
         System::Skud => &[ACCESS_CONTROLLER, READER, LOCK, EXIT_BUTTON],
         System::Ots => &[INTRUSION_PANEL, CONTACT, "Motion Detector", "Sounder"],
-        System::Mgn => &[DISPATCH, CALL_STATION],
+        System::Mgn | System::Intercom => &[DISPATCH, CALL_STATION],
     }
 }
 
@@ -59,4 +59,80 @@ pub fn definition(language: Language, name: &str) -> Option<Value> {
         "forms":[{"profile":[[left,front],[half,front],[half,0],[left,0]],
             "from":format!("{mounting} - {h} / 2"),"to":format!("{mounting} + {h} / 2")}]
     }))
+}
+
+/// Model data needed by scripts which place equipment beside openings.
+pub(crate) const OPENING_CONTEXT: crate::engine::Command = crate::commands::other(
+    "opening_context",
+    "Opening Placement Data",
+    "{ids:[door/window id|GUID,…], families?:[name,…]} read opening faces, installed equipment and project family names for placement",
+    opening_context,
+);
+
+fn opening_context(s: &mut crate::engine::Session, p: &Value) -> crate::commands::R {
+    use crate::commands::{bad, ids_param, only};
+    use crate::model::Element;
+    const C: &str = "opening_context";
+    only(C, p, &["ids", "families"])?;
+    let m = &s.model;
+    let ids = ids_param(C, m, p)?;
+    let mut openings = std::collections::BTreeMap::new();
+    for id in ids {
+        let Some(e @ (Element::Door(o) | Element::Window(o))) = m.elements.get(id) else {
+            return Err(bad(C, format!("{id} must be a door or window")));
+        };
+        let w = m.wall(o.host).ok_or("opening host missing")?;
+        let t = m.opening_type(e).ok_or("opening type missing")?;
+        let mut faces = serde_json::Map::new();
+        for face in ["interior", "exterior"] {
+            let (origin, along, normal) = m.run_mount_frame(&crate::model::RunMount { host: o.host, face: face.into() })?;
+            faces.insert(
+                face.into(),
+                json!({"centre":[origin[0]+along[0]*o.offset,origin[1]+along[1]*o.offset],
+                "along":[along[0],along[1]],"normal":[normal[0],normal[1]]}),
+            );
+        }
+        openings.insert(
+            m.guid(id),
+            json!({"id":id,"guid":m.guid(id),"host":o.host,"level":w.level,"width":t.width,
+            "top":w.base_offset+o.sill+t.height,"flip_hand":o.flip_hand,"flip_facing":o.flip_facing,"faces":faces,"installed":[]}),
+        );
+    }
+    for (id, e) in m.elements.iter() {
+        if let Element::Component(c) = e
+            && c.is_placed()
+            && let Some(guid) = c.provision.as_ref().and_then(|p| p.host)
+            && let Some(opening) = openings.get_mut(&guid)
+            && let Some(installed) = opening["installed"].as_array_mut()
+        {
+            installed.push(json!({"id":id,"family":c.family,"systems":c.systems,"face":c.mount.as_ref().map(|m|&m.face)}));
+        }
+    }
+    let mut families = serde_json::Map::new();
+    if let Some(names) = p.get("families") {
+        let names = names.as_array().filter(|a| a.len() <= 64).ok_or("give up to 64 family names")?;
+        for key in names {
+            let key = key.as_str().ok_or("family name must be text")?;
+            let name = if m.families.contains_key(key) { key } else { m.language.word(key) };
+            let stock = if m.families.contains_key(name) { None } else { definition(m.language, key) };
+            if stock.is_none() && !m.families.contains_key(name) {
+                return Err(bad(C, format!("unknown family {key}")));
+            }
+            let mounting = m.language.word("Mounting Height");
+            let height = m
+                .families
+                .get(name)
+                .and_then(|f| f.types.keys().next().and_then(|ty| f.values(ty, &Default::default()).ok()))
+                .and_then(|v| match v.get(mounting) {
+                    Some(crate::family::Val::Number(n)) => Some(*n),
+                    _ => None,
+                })
+                .or_else(|| stock.as_ref()?.get("parameters")?.as_array()?.iter().find(|p| p["name"] == mounting)?["value"].as_f64())
+                .unwrap_or_default();
+            families.insert(key.into(), json!({"name":name,"definition":stock,"mount_height":height}));
+        }
+    }
+    Ok(
+        json!({"openings":openings.into_values().collect::<Vec<_>>(),"families":families,"range_parameter":m.language.word(super::coverage::RANGE),"angle_parameter":m.language.word(super::coverage::ANGLE)}),
+    )
 }

@@ -241,6 +241,7 @@ fn boxes(
                 mount: None,
                 detector_space: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
                 adaptive: None,
                 host: None,
                 panel: None,

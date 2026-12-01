@@ -3246,8 +3246,47 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
     let mut d = Drawing::new(view);
     (d.k, d.paper, d.detail, d.weights) = (k, paper_of(n, view.scale), detail_of(m, key), m.line_weights().at(n));
     let look = Look::of(m, key);
-    let node_members = if up { Default::default() } else { crate::low_voltage::nodes::plan_members(m, key, |id| look.shows(id)) };
-    let shown = |id: Id| look.shows(id) && !node_members.contains(&id);
+    let profiles = crate::low_voltage::systems::wire_profiles(m);
+    let profile = crate::graphics::graphics_of(m, key).and_then(|g| g.resolved(m).low_voltage_system);
+    let system_members = profile.map(|profile| {
+        m.elements
+            .values()
+            .filter_map(|element| match element {
+                Element::ElectricalLine(line) if line.system_profile() == Some(profile) => Some(line),
+                _ => None,
+            })
+            .flat_map(|line| line.members().chain(line.isolators.iter().copied()))
+            .collect::<std::collections::BTreeSet<_>>()
+    });
+    let supports = |id: Id| {
+        let Some(profile) = profile else { return true };
+        let guid = m.guid(id);
+        let device = |guid| {
+            matches!(m.elements.get(guid), Some(Element::Component(c)) if c.systems.contains(&profile)
+                || (c.systems.is_empty() && system_members.as_ref().is_some_and(|ids| ids.contains(&guid))))
+        };
+        match m.elements.get(id) {
+            Some(Element::Component(c))
+                if !c.systems.is_empty()
+                    || system_members.as_ref().is_some_and(|ids| ids.contains(&guid))
+                    || m.families
+                        .get(&c.family)
+                        .is_some_and(|family| engineering::system_of_category(family.category) == Some(System::LowVoltage)) =>
+            {
+                device(guid)
+            }
+            Some(Element::Wire(run) | Element::CableCarrier(run) | Element::Cable(run)) => {
+                crate::low_voltage::systems::System::named(&run.system)
+                    .or_else(|| profiles.get(&guid).or_else(|| run.route.and_then(|g| profiles.get(&g))).copied())
+                    .is_none_or(|system| system == profile)
+            }
+            Some(Element::ElectricalNode(node)) => node.devices.iter().copied().any(device),
+            _ => true,
+        }
+    };
+    let visible = |id| look.shows(id) && supports(id);
+    let node_members = if up { Default::default() } else { crate::low_voltage::nodes::plan_members(m, key, visible) };
+    let shown = |id: Id| visible(id) && !node_members.contains(&id);
     // Engineering Level Mode: the engineering systems whole by their level, the architecture a pale backdrop.
     let eng_mode = engineering_of(m, key);
     let eng = |id: Id| eng_mode && m.elements.get(id).is_some_and(|e| engineering::system_of(m, e).is_some());
@@ -3371,12 +3410,6 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
                 pieces.retain(|p| plan_draws(p, d.detail, range.cut));
                 component(&mut d, m, &pieces);
             }
-        }
-        // Its symbols are annotation of its level: in that level's plan and ceiling plan, whatever height its forms reach, at
-        // the detail levels their Visibility Settings say (Medium and Fine, unless they say).
-        if c.level == level {
-            let shown = m.component_marks_in(c, d.detail);
-            marks(&mut d, &shown, component_ugo_color(m, c, ugo_colors.get(&m.guid(id)).copied()));
         }
     }
     // Walls and columns below the cut plane, as seen from it; past the bottom, faint.
@@ -3715,7 +3748,7 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
         }
     }
     if eng_mode {
-        engineering_overlay(&mut d, m, &mut components, level, &ugo_colors, &node_members);
+        engineering_overlay(&mut d, m, &mut components, level, shown);
     }
     if eng_mode || graphics.detector_coverage {
         for coverage in
@@ -3737,6 +3770,32 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
             property_label(&mut d, m, pl, &room_labels);
         }
     }
+    // UGO masks sit above model ink, including CAD underlays and cable strokes.
+    for (&id, element) in all().filter(|(id, _)| shown(**id)) {
+        let Element::Component(c) = element else { continue };
+        if c.level != level {
+            continue;
+        }
+        let assigned = ugo_colors.get(&m.guid(id)).copied();
+        let shown = m.component_marks_in(c, d.detail);
+        d.own(Some(id));
+        let is_ugo = assigned.is_some()
+            || !c.systems.is_empty()
+            || m.families.get(&c.family).and_then(|family| crate::low_voltage::systems::unassigned_ugo_color(m, family.category)).is_some();
+        if is_ugo {
+            mask_ugo(&mut d, &shown);
+        }
+        let ink = if is_ugo {
+            profile.map(|system| {
+                let [r, g, b] = system.color(m);
+                Rgb(r, g, b)
+            })
+        } else {
+            None
+        };
+        marks(&mut d, &shown, ink.unwrap_or_else(|| component_ugo_color(m, c, assigned)));
+    }
+    d.own(None);
     d.model_under_regions(None);
     // Regions replace model backgrounds; non-masking ones retain the visible model foreground.
     for (&id, e) in all().filter(|_| !up).filter(|(id, _)| shown(**id)) {
@@ -3819,6 +3878,18 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
         });
     }
     d.owner = None;
+    for (prim, owner) in d.prims.iter_mut().zip(&d.owners) {
+        if let (Prim::Line { color, .. }, Some(id)) = (prim, owner)
+            && let Some(Element::Wire(run) | Element::CableCarrier(run) | Element::Cable(run)) = m.elements.get(*id)
+            && let Some(ink) = crate::low_voltage::systems::run_color(
+                m,
+                run,
+                profiles.get(&m.guid(*id)).or_else(|| run.route.and_then(|head| profiles.get(&head))).copied(),
+            )
+        {
+            *color = ink;
+        }
+    }
     d.by_category(|o, sub| style_of(m, o, sub));
     look.dress(&mut d);
     if eng_mode {
@@ -3846,14 +3917,13 @@ fn engineering_overlay(
     m: &Model,
     components: &mut crate::component_geometry::Components,
     level: crate::ids::Guid,
-    ugo_colors: &std::collections::BTreeMap<crate::ids::Guid, Rgb>,
-    node_members: &std::collections::BTreeSet<Id>,
+    shown: impl Fn(Id) -> bool,
 ) {
     d.part(Part::Projection);
     // Routes first, so the devices lie over them.
     for (&id, e) in &m.elements {
         let Some(system) = engineering::system_of(m, e) else { continue };
-        if m.level_of(e) != Some(level) {
+        if m.level_of(e) != Some(level) || !shown(id) {
             continue;
         }
         d.owner = Some(id);
@@ -3870,12 +3940,11 @@ fn engineering_overlay(
     // The devices over their routes.
     for (&id, e) in &m.elements {
         let Element::Component(c) = e else { continue };
-        if engineering::system_of(m, e).is_none() || c.level != level || node_members.contains(&id) {
+        if engineering::system_of(m, e).is_none() || c.level != level || !shown(id) {
             continue;
         }
         d.owner = Some(id);
         component(d, m, &components.pieces(c));
-        marks(d, &m.component_marks_in(c, d.detail), component_ugo_color(m, c, ugo_colors.get(&m.guid(id)).copied()));
     }
     d.owner = None;
 }
@@ -3907,12 +3976,44 @@ fn engineering_backdrop(d: &mut Drawing, m: &Model) {
 }
 
 fn component_ugo_color(m: &Model, c: &crate::model::Component, assigned: Option<Rgb>) -> Rgb {
-    assigned
+    c.systems
+        .first()
+        .map(|system| {
+            let [r, g, b] = system.color(m);
+            Rgb(r, g, b)
+        })
+        .or(assigned)
         .or_else(|| {
             let family = m.families.get(&c.family)?;
-            crate::low_voltage::systems::unassigned_ugo_color(family.category)
+            crate::low_voltage::systems::unassigned_ugo_color(m, family.category)
         })
         .unwrap_or(INK)
+}
+
+fn mask_ugo(d: &mut Drawing, marks: &[crate::family::Mark]) {
+    use crate::family::Mark;
+    let mut bounds = None::<(P2, P2)>;
+    let mut include = |point: P2| {
+        let (lo, hi) = bounds.get_or_insert((point, point));
+        *lo = P2(lo.0.min(point.0), lo.1.min(point.1));
+        *hi = P2(hi.0.max(point.0), hi.1.max(point.1));
+    };
+    for mark in marks {
+        match mark {
+            Mark::Line(points) => points.iter().copied().for_each(&mut include),
+            Mark::Dot { centre, radius } => {
+                include(*centre - P2(*radius, *radius));
+                include(*centre + P2(*radius, *radius));
+            }
+            Mark::Label { .. } => {}
+        }
+    }
+    if let Some((lo, hi)) = bounds {
+        let margin = 0.35 * f64::from(d.k * crate::sheet::DENSITY as f32) / d.view.scale;
+        let lo = lo - P2(margin, margin);
+        let hi = hi + P2(margin, margin);
+        d.fill(&[vec![lo, P2(hi.0, lo.1), hi, P2(lo.0, hi.1)]], PAPER);
+    }
 }
 
 /// A family's plan marks in the category's pen and the component's symbol colour.

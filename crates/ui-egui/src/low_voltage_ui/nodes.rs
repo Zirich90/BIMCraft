@@ -1,8 +1,14 @@
-use bimcraft_core::model::Element;
+use bimcraft_core::model::{Element, Id};
 use bimcraft_i18n::msg;
 use serde_json::json;
 
-use crate::{BimApp, Tool, lang::t};
+use crate::{BimApp, Sheet, Tool, lang::t};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Placement {
+    Symbol(Id),
+    Diagram(Id),
+}
 
 #[derive(Default)]
 pub(crate) struct NodePanel {
@@ -20,7 +26,7 @@ impl BimApp {
             .elements
             .iter()
             .filter_map(|(&id, e)| match e {
-                Element::ElectricalNode(n) => Some((id, n.name.clone(), n.devices.len(), n.placement.is_some())),
+                Element::ElectricalNode(n) => Some((id, n.name.clone(), n.devices.len(), n.placement.is_some(), n.detail.is_some())),
                 _ => None,
             })
             .collect();
@@ -44,18 +50,33 @@ impl BimApp {
                 }
             });
             ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                for (id, name, count, placed) in nodes {
+                for (id, name, count, placed, detail) in nodes {
                     ui.horizontal(|ui| {
                         if ui.link(&name).clicked() {
                             self.open_electrical_node_diagram(id);
                         }
                         ui.weak(count.to_string());
                         let label = if placed { msg!("Move Node Symbol") } else { msg!("Place Node Symbol") };
-                        if ui.add_enabled(self.plan_key().is_some(), Button::new(t(label))).clicked() {
+                        if self.plan_key().is_some() && ui.button(t(label)).clicked() {
                             self.set_tool(Tool::Modify);
-                            self.electrical_node_placing = Some(id);
+                            self.electrical_node_placing = Some(Placement::Symbol(id));
                             self.status = crate::Status { text: t(msg!("Click the plan to place the node symbol.")).into(), error: false };
                             placing = true;
+                        }
+                        if matches!(self.sheet, Sheet::Paper(_)) {
+                            let label = if detail { msg!("Move Node Diagram") } else { msg!("Place Node Diagram") };
+                            if ui.button(t(label)).clicked() {
+                                self.set_tool(Tool::Modify);
+                                self.electrical_node_placing = Some(Placement::Diagram(id));
+                                self.status = crate::Status {
+                                    text: t(msg!("Click the upper-left corner of the node diagram on the sheet.")).into(),
+                                    error: false,
+                                };
+                                placing = true;
+                            }
+                            if detail && ui.button(t(msg!("Remove Node Diagram"))).clicked() {
+                                self.run("electrical_node", json!({"id":id,"detail_sheet":null}));
+                            }
                         }
                     });
                 }

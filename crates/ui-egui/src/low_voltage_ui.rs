@@ -1,5 +1,7 @@
+mod appearance;
 mod diagram;
-mod nodes;
+pub(crate) use appearance::Appearance;
+pub(crate) mod nodes;
 pub(crate) use diagram::DiagramWindow;
 pub(crate) use nodes::NodePanel;
 
@@ -185,6 +187,10 @@ impl BimApp {
         use serde_json::json;
 
         ui.menu_button(crate::lang::t(msg!("Electrical Lines")), |ui| {
+            if ui.button(crate::lang::t(msg!("Low Voltage Appearance"))).clicked() {
+                self.open_low_voltage_appearance();
+                ui.close();
+            }
             if ui.button(crate::lang::t(msg!("Electrical Line Diagram"))).clicked() {
                 self.open_electrical_diagram();
                 ui.close();
@@ -558,12 +564,15 @@ pub(crate) fn profile_label(profile: bimcraft_core::low_voltage::systems::System
     match profile {
         System::Sps => msg!("Fire Alarm"),
         System::SoueLight => msg!("Visual Evacuation Alert"),
-        System::SoueSound => msg!("Sound Evacuation Alert"),
-        System::SoueVoice => msg!("Voice Evacuation Alert"),
+        System::SoueSound => msg!("Sound Evacuation Alert Below 100 V"),
+        System::SoueVoice => msg!("Voice Evacuation Alert 100 V and Above"),
         System::Sot => msg!("CCTV"),
         System::Skud => msg!("Access Control"),
         System::Ots => msg!("Intrusion Alarm"),
         System::Mgn => msg!("Accessible Emergency Communication"),
         System::Sks => msg!("Structured Cabling"),
+        System::Suppression => msg!("Fire Suppression"),
+        System::Lan => msg!("Local Area Network"),
+        System::Intercom => msg!("Two-Way Communication"),
     }
 }

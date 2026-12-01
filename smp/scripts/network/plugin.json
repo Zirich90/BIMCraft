@@ -1,0 +1,65 @@
+{
+  "id": "smp-network",
+  "name": "Линии и маркировка",
+  "description": "Линии и маркировка",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [],
+  "functions": [
+    {
+      "id": "connect",
+      "label": "Подключение приборов в линию",
+      "description": "Подключение приборов в линию",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "devices": [],
+            "source": null,
+            "system": "СПС",
+            "profile": "sps",
+            "mark_prefix": "",
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "devices"
+      },
+      "panel": "Линии и маркировка"
+    },
+    {
+      "id": "marks",
+      "label": "Маркировка линий",
+      "description": "Маркировка линий",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "lines": [],
+            "mark_prefix": "",
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "lines"
+      },
+      "panel": "Линии и маркировка"
+    },
+    {
+      "id": "load",
+      "label": "Проверка нагрузки линий",
+      "description": "Проверка нагрузки линий",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "lines": [],
+            "limit_ma": null,
+            "reserve_percent": 0,
+            "loads": []
+          }
+        ],
+        "x-bimcraft-selection": "lines"
+      },
+      "panel": "Линии и маркировка"
+    }
+  ]
+}

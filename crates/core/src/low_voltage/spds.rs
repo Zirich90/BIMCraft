@@ -14,15 +14,28 @@ pub(super) fn text_type(m: &Model) -> crate::text::TextType {
 }
 
 pub(super) fn a3(d: &mut Drawing, m: &Model, title: &str, sheet: usize, sheets: usize) {
+    frame(d, m, title, sheet, sheets, super::systems::DiagramPaper::A3);
+}
+
+pub(super) fn frame(d: &mut Drawing, m: &Model, title: &str, sheet: usize, sheets: usize, paper: super::systems::DiagramPaper) {
+    let crate::geom::P2(w, h) = paper.size();
+    let dx = w as f32 - 420.0;
+    let dy = h as f32 - 297.0;
     d.own(None);
     d.text_override = Some(text_type(m));
     let line = |d: &mut Drawing, a: (f32, f32), b: (f32, f32)| {
-        d.stroke(vec![px(a.0, a.1), px(b.0, b.1)], Pen::BORDER, INK, None, false);
+        d.stroke(vec![px(a.0 + dx, a.1 + dy), px(b.0 + dx, b.1 + dy)], Pen::BORDER, INK, None, false);
     };
     let rect = |d: &mut Drawing, left: f32, top: f32, right: f32, bottom: f32| {
-        d.stroke(vec![px(left, top), px(right, top), px(right, bottom), px(left, bottom)], Pen::BORDER, INK, None, true);
+        d.stroke(
+            vec![px(left + dx, top + dy), px(right + dx, top + dy), px(right + dx, bottom + dy), px(left + dx, bottom + dy)],
+            Pen::BORDER,
+            INK,
+            None,
+            true,
+        );
     };
-    rect(d, 20.0, 5.0, 415.0, 292.0);
+    rect(d, 20.0 - dx, 5.0 - dy, 415.0, 292.0);
     rect(d, 230.0, FIELD_BOTTOM, 415.0, 292.0);
     for &x in &[240.0, 250.0, 260.0, 270.0, 285.0, 295.0] {
         line(d, (x, FIELD_BOTTOM), (x, 292.0));
@@ -45,7 +58,7 @@ pub(super) fn a3(d: &mut Drawing, m: &Model, title: &str, sheet: usize, sheets: 
         let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
         let width = d.text_width(&value, size * 5.0) / 5.0;
         let height = if width > w { size * w / width } else { size };
-        d.text(&value, px(x, y), height * 5.0, INK);
+        d.text(&value, px(x + dx, y + dy), height * 5.0, INK);
     };
     if let Some(info) = info {
         field(d, &info.number, 355.0, 242.0, 115.0, 3.5);
@@ -71,5 +84,5 @@ pub(super) fn a3(d: &mut Drawing, m: &Model, title: &str, sheet: usize, sheets: 
     if sheet == 1 {
         field(d, &sheets.to_string(), 405.0, 272.5, 18.0, 2.8);
     }
-    field(d, "Формат А3", 402.0, 294.5, 24.0, 2.0);
+    field(d, if paper == super::systems::DiagramPaper::A4 { "Формат А4" } else { "Формат А3" }, 402.0, 294.5, 24.0, 2.0);
 }

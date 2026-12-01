@@ -116,6 +116,22 @@ impl BimApp {
         {
             self.run("move", serde_json::json!({"ids": self.selection, "by": [by.0, by.1]}));
         }
+        if let Some(crate::low_voltage_ui::nodes::Placement::Diagram(node)) = self.electrical_node_placing {
+            if let Some(q) = self.clicked_at(&response) {
+                let P2(x, y) = view.mm((q.x - rect.min.x, q.y - rect.min.y));
+                if self.run("electrical_node", serde_json::json!({"id":node,"detail_sheet":id,"detail_at":[x,y]})).is_some() {
+                    self.electrical_node_placing = None;
+                }
+            }
+            self.nav_bar(ui, rect, id);
+            return;
+        }
+        if response.double_clicked()
+            && let Some(node) = hovered.filter(|id| matches!(model.elements.get(*id), Some(Element::ElectricalNode(_))))
+        {
+            self.open_electrical_node_diagram(node);
+            return;
+        }
         // A double click on a view opens it; a click selects.
         let view_of = |id: Id| match model.elements.get(id) {
             Some(Element::Viewport(v)) => match model.elements.get(v.view) {

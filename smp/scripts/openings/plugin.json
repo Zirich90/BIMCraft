@@ -1,0 +1,172 @@
+{
+  "id": "smp-openings",
+  "name": "Приборы у проёмов",
+  "description": "Приборы у проёмов",
+  "version": "0.1.0",
+  "abi": 1,
+  "permissions": [],
+  "functions": [
+    {
+      "id": "access",
+      "label": "Комплект СКУД",
+      "description": "Комплект СКУД",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "openings": [],
+            "devices": [
+              {
+                "family": "Card Reader",
+                "system": "skud",
+                "face": "exterior",
+                "position": "handle",
+                "height_mm": 1100
+              },
+              {
+                "family": "Request to Exit Button",
+                "system": "skud",
+                "face": "interior",
+                "position": "handle",
+                "height_mm": 1100
+              },
+              {
+                "family": "Electric Lock",
+                "system": "skud",
+                "face": "interior",
+                "position": "head",
+                "height_mm": 70
+              },
+              {
+                "family": "Magnetic Door Contact",
+                "system": "skud",
+                "face": "exterior",
+                "position": "head",
+                "height_mm": 50
+              }
+            ],
+            "jamb_clearance_mm": 150,
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "openings"
+      },
+      "panel": "Приборы у проёмов"
+    },
+    {
+      "id": "alarm",
+      "label": "Табло над дверями",
+      "description": "Табло над дверями",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "openings": [],
+            "devices": [
+              {
+                "family": "Exit Sign",
+                "system": "soue_light",
+                "face": "interior",
+                "position": "head",
+                "height_mm": 200
+              }
+            ],
+            "jamb_clearance_mm": 150,
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "openings"
+      },
+      "panel": "Приборы у проёмов"
+    },
+    {
+      "id": "security",
+      "label": "Охранные извещатели",
+      "description": "Охранные извещатели",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "openings": [],
+            "devices": [
+              {
+                "family": "Magnetic Door Contact",
+                "system": "ots",
+                "face": "interior",
+                "position": "head",
+                "height_mm": 50
+              },
+              {
+                "family": "Motion Detector",
+                "system": "ots",
+                "face": "interior",
+                "position": "handle",
+                "height_mm": 2300,
+                "range_mm": null,
+                "fov_degrees": null
+              }
+            ],
+            "jamb_clearance_mm": 150,
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "openings"
+      },
+      "panel": "Приборы у проёмов"
+    },
+    {
+      "id": "cameras",
+      "label": "Камеры у проёмов",
+      "description": "Камеры у проёмов",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "openings": [],
+            "devices": [
+              {
+                "family": "Camera",
+                "system": "sot",
+                "face": "interior",
+                "position": "handle",
+                "height_mm": 2700,
+                "range_mm": null,
+                "fov_degrees": null
+              }
+            ],
+            "jamb_clearance_mm": 150,
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "openings"
+      },
+      "panel": "Приборы у проёмов"
+    },
+    {
+      "id": "manual",
+      "label": "ИПР у дверей",
+      "description": "ИПР у дверей",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "openings": [],
+            "devices": [
+              {
+                "family": "Manual Call Point",
+                "system": "sps",
+                "face": "interior",
+                "position": "handle",
+                "height_mm": 1500
+              }
+            ],
+            "jamb_clearance_mm": 150,
+            "apply": false
+          }
+        ],
+        "x-bimcraft-selection": "openings"
+      },
+      "panel": "Приборы у проёмов"
+    }
+  ]
+}

@@ -2,6 +2,84 @@ use crate::{engine::Session, model::Element, render};
 use serde_json::json;
 
 #[test]
+fn overview_groups_identical_devices_by_their_model_rooms() {
+    let mut s = Session::new();
+    let result = s
+        .script(
+            r#"
+        wall {"points":[[0,0],[8000,0],[8000,4000],[0,4000]],"closed":true,"type":"Generic - 200mm"}
+        wall {"points":[[4000,0],[4000,4000]],"type":"Generic - 200mm"}
+        room {"point":[1000,1000],"name":"Охрана","number":"7"}
+        room {"point":[5000,1000],"name":"Коридор","number":"8"}
+        family {"name":"Site detector","category":"equipment","types":{"A":{}},"symbols":[{"dot":{"centre":[0,0],"radius":2}}]}
+        @source = component {"family":"Fire Alarm Panel","at":[500,500]}
+        @a = component {"family":"Site detector","at":[2000,2000]}
+        @b = component {"family":"Site detector","at":[3000,2000]}
+        @c = component {"family":"Site detector","at":[6000,2000]}
+        electrical_line {"source":"@source","devices":["@a","@b","@c"],"mark_prefix":"АЛС"}
+        low_voltage_graphics {"paper":"a4"}
+    "#,
+        )
+        .unwrap();
+    let masks = |s: &Session, indexes: &[usize]| {
+        let ids: Vec<_> = indexes.iter().map(|&i| result[i]["id"].as_u64()).collect();
+        let pages = super::electrical_diagram_preview(&s.model).unwrap();
+        assert_eq!(pages.len(), 1);
+        pages[0]
+            .prims
+            .iter()
+            .zip(&pages[0].owners)
+            .filter(|(p, id)| ids.contains(id) && matches!(p, render::Prim::Fill { color: render::PAPER, .. }))
+            .count()
+    };
+    assert_eq!(masks(&s, &[6, 7]), 1);
+    assert_eq!(masks(&s, &[8]), 1);
+    s.execute("move", &json!({"ids":[result[8]["id"]],"by":[-3500,0]})).unwrap();
+    assert_eq!(masks(&s, &[6, 7, 8]), 1);
+}
+
+#[test]
+fn a_node_places_its_live_detail_on_paper_independently_of_its_plan_symbol() {
+    let mut s = Session::new();
+    let result = s
+        .script(
+            r#"
+        @a = component {"family":"Fire Alarm Panel","at":[0,0]}
+        @b = component {"family":"Smoke Detector","at":[2000,0]}
+        @line = electrical_line {"source":"@a","devices":["@b"]}
+        @node = electrical_node {"name":"Щит ПС","devices":["@a","@b"]}
+        @sheet = sheet {"number":"01","name":"Plan","size":"ISO A3"}
+        electrical_node {"id":"@node","detail_sheet":"@sheet","detail_at":[25,100]}
+    "#,
+        )
+        .unwrap();
+    let node = result[3]["id"].as_u64().unwrap();
+    let sheet = result[4]["id"].as_u64().unwrap();
+    assert!(s.model.anchor(node).is_none());
+    let detail_prims = |s: &Session| {
+        let d = crate::sheet::draw(&s.model, sheet).unwrap();
+        d.owners.iter().filter(|owner| **owner == Some(node)).count()
+    };
+    let with_line = detail_prims(&s);
+    assert!(with_line > 0);
+    assert!(s.execute("electrical_node", &json!({"id":node,"detail_sheet":sheet,"detail_at":[400,100]})).is_err());
+    let level = s.model.levels()[0].0;
+    s.execute("electrical_node", &json!({"id":node,"view":level,"at":[3500,700]})).unwrap();
+    assert_eq!(detail_prims(&s), with_line);
+    assert_eq!(s.model.anchor(node), Some(crate::geom::P2(3500.0, 700.0)));
+    s.execute("electrical_line_edit", &json!({"id":result[2]["id"],"devices":[]})).unwrap();
+    assert!(detail_prims(&s) < with_line);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("placed-detail.bimc");
+    s.execute("save", &json!({"path":path})).unwrap();
+    s.execute("open", &json!({"path":path})).unwrap();
+    assert!(detail_prims(&s) > 0);
+    s.execute("delete", &json!({"ids":[sheet]})).unwrap();
+    assert!(matches!(s.model.elements.get(node), Some(Element::ElectricalNode(n)) if n.detail.is_none()));
+    assert_eq!(s.model.anchor(node), Some(crate::geom::P2(3500.0, 700.0)));
+}
+
+#[test]
 fn node_places_one_plan_symbol_and_opens_live_connections_without_moving_equipment() {
     let mut s = Session::new();
     let result = s
@@ -163,7 +241,8 @@ fn diagram_symbol_masks_the_wire_with_its_outline() {
     let node = ids[5]["id"].as_u64().unwrap();
     let overview = super::electrical_diagram_preview(&s.model).unwrap();
     let detail = super::nodes::preview(&s.model, node).unwrap();
-    for page in [&overview[0], &detail[0]] {
+    let outside = ids[3]["id"].as_u64().unwrap();
+    for (page, device) in [(&overview[0], outside), (&detail[0], device)] {
         let mask = page.owners.iter().position(|owner| *owner == Some(device)).unwrap();
         assert!(matches!(&page.prims[mask], render::Prim::Fill { rings, color: render::Rgb(255, 255, 255) }
             if rings.len() == 1 && rings[0].len() == 3));
@@ -205,17 +284,19 @@ fn node_and_overview_draw_shared_equipment_once() {
         )
         .unwrap();
     let id = |i: usize| r[i]["id"].as_u64().unwrap();
-    for pages in [super::nodes::preview(&s.model, id(6)).unwrap(), crate::low_voltage::electrical_diagram_preview(&s.model).unwrap()] {
-        for device in [id(1), id(2)] {
-            assert_eq!(
-                pages
-                    .iter()
-                    .flat_map(|p| p.prims.iter().zip(&p.owners))
-                    .filter(|(prim, owner)| **owner == Some(device)
-                        && matches!(prim, render::Prim::Fill { color, .. } if *color != render::PAPER))
-                    .count(),
-                1
-            );
-        }
+    let overview = crate::low_voltage::electrical_diagram_preview(&s.model).unwrap();
+    assert!(!overview.iter().flat_map(|p| &p.owners).any(|owner| *owner == Some(id(6))));
+    let detail = super::nodes::preview(&s.model, id(6)).unwrap();
+    for (pages, device) in [&detail, &overview].into_iter().flat_map(|pages| [id(1), id(2)].map(|device| (pages, device))) {
+        assert_eq!(
+            pages
+                .iter()
+                .flat_map(|p| p.prims.iter().zip(&p.owners))
+                .filter(
+                    |(prim, owner)| **owner == Some(device) && matches!(prim, render::Prim::Fill { color, .. } if *color != render::PAPER)
+                )
+                .count(),
+            1
+        );
     }
 }

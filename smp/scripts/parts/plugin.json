@@ -1,0 +1,30 @@
+{
+  "id": "smp-parts",
+  "abi": 1,
+  "name": "Комплектующие КНС",
+  "version": "0.1.0",
+  "description": "Комплектующие КНС",
+  "permissions": [],
+  "functions": [
+    {
+      "id": "run",
+      "label": "Комплектующие КНС",
+      "description": "Комплектующие КНС",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "runs": [
+              {
+                "length_m": 10,
+                "support_pitch_m": 1.5,
+                "section_m": 3
+              }
+            ]
+          }
+        ]
+      },
+      "panel": "Расчёты"
+    }
+  ]
+}

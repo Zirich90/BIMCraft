@@ -1740,7 +1740,7 @@ impl BimApp {
         let writing = self.writing_in(key);
         if !up
             && !writing
-            && let Some(id) = self.electrical_node_placing
+            && let Some(crate::low_voltage_ui::nodes::Placement::Symbol(id)) = self.electrical_node_placing
             && let Some(at) = self.clicked_at(&response)
         {
             let q = (at.x - rect.min.x, at.y - rect.min.y);
@@ -4923,6 +4923,7 @@ impl BimApp {
                         mount: None,
                         detector_space: None,
                         connection_sides: Vec::new(),
+                        systems: Vec::new(),
                         host: None,
                         panel: None,
                     };
