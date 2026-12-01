@@ -158,6 +158,11 @@ impl BimApp {
                         for (label, save) in [(bimcraft_i18n::msg!("Link Existing..."), false), (bimcraft_i18n::msg!("Create..."), true)] {
                             if ui.add_enabled(writable, egui::Button::new(t(label))).clicked() {
                                 let dialog = rfd::AsyncFileDialog::new().add_filter(t("OpenDocument Spreadsheet"), &["ods"]);
+                                let dialog = if let Some(directory) = self.session.project_directory() {
+                                    dialog.set_directory(directory)
+                                } else {
+                                    dialog
+                                };
                                 let dialog = if save { dialog.set_file_name("equipment.ods") } else { dialog };
                                 self.ask_file(ctx, dialog, save, |app, path| {
                                     app.run("catalogue_link", json!({"path":path.to_string_lossy()}));

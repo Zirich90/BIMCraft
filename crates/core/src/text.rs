@@ -40,6 +40,8 @@ const TAB: usize = 4;
 
 /// The font a new text type has: on Windows and macOS, Arial itself; elsewhere, what stands in for it.
 pub const ARIAL: &str = "Arial";
+pub const ISOCPEUR: &str = "ISOCPEUR";
+pub const SPDS_TYPE: &str = "СПДС";
 /// Our single-stroke lettering.
 pub const LETTERING: &str = "BIMCraft Lettering";
 pub const SANS: &str = "IBM Plex Sans";
@@ -121,7 +123,10 @@ pub fn resolve_in(index: &system::Index, font: &str, bold: bool, italic: bool) -
         .chain(system::substitutes(name).iter().copied())
         .find_map(|n| index.family(n))
         .and_then(|faces| pick(faces, bold, italic))
-        .unwrap_or_else(|| Face::bundled(Source::Sans, bold, italic))
+        .unwrap_or_else(|| {
+            let fallback = if name.eq_ignore_ascii_case(ISOCPEUR) { Source::Lettering } else { Source::Sans };
+            Face::bundled(fallback, bold, italic)
+        })
 }
 
 /// Of a family's faces, the one nearest bold or italic as asked, and what it is made to be the rest.
@@ -259,12 +264,22 @@ impl TextType {
     }
 }
 
-/// The text types a project starts with: 2.5, 3.5 and 5 mm in Arial.
-pub fn types(_language: Language) -> BTreeMap<String, TextType> {
-    [(DEFAULT_SIZE, "2.5mm"), (3.5, "3.5mm"), (5.0, "5mm")]
+/// SPDS lettering unless the project supplies its own named SPDS text type.
+pub fn spds_type() -> TextType {
+    TextType { font: ISOCPEUR.into(), width_factor: 0.85, ..TextType::default() }
+}
+
+/// The text types a project starts with: 2.5, 3.5 and 5 mm.
+pub fn types(language: Language) -> BTreeMap<String, TextType> {
+    let defaults = if language == Language::Russian { spds_type() } else { TextType::default() };
+    let mut types: BTreeMap<_, _> = [(DEFAULT_SIZE, "2.5mm"), (3.5, "3.5mm"), (5.0, "5mm")]
         .into_iter()
-        .map(|(size, name)| (name.to_string(), TextType { size, ..TextType::default() }))
-        .collect()
+        .map(|(size, name)| (name.to_string(), TextType { size, ..defaults.clone() }))
+        .collect();
+    if language == Language::Russian {
+        types.insert(SPDS_TYPE.into(), defaults);
+    }
+    types
 }
 
 /// [`types`] in English: what a file from before text types has.

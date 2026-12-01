@@ -661,7 +661,7 @@ pub fn values(m: &Model, id: impl Key, scale: &str) -> BTreeMap<String, String> 
 fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     let split = |s: &str| {
         let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
-        let start = digits.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+        let start = digits.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         (s[..start].to_string(), digits[start..].parse::<u64>().unwrap_or(0), s.to_string())
     };
     split(a).cmp(&split(b))
@@ -875,6 +875,12 @@ pub fn read_dxf(bytes: &[u8], units: Option<f64>) -> Result<Read, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_numbers_handle_cyrillic_prefixes_and_suffixes() {
+        assert!(natural("Лист2", "Лист10").is_lt());
+        assert_ne!(natural("ИОС5-ПР", "ИОС5-04"), std::cmp::Ordering::Equal);
+    }
 
     #[test]
     fn keys_are_found_and_filled_in() {

@@ -12,6 +12,7 @@ mod extrusion;
 pub(crate) mod lit3d;
 mod nested;
 pub(crate) mod options;
+mod paper_symbols;
 mod pivot;
 pub(crate) mod sketch;
 pub(crate) mod tabs;
@@ -34,7 +35,7 @@ use bimcraft_core::family::{
     Align as LabelAlign, CENTER_FRONT_BACK, CENTER_LEFT_RIGHT, Category, Circle, Curve, Expr, Family, Form, IfcClass, Kind as Holds, Label,
     Parameter, PlaneRef, REF_LEVEL, RefLine, RefPlane, Symbol,
 };
-use bimcraft_core::model::{Model, Operation};
+use bimcraft_core::model::{FIRST_ID, Model, Operation};
 use bimcraft_core::view3d::{AZIMUTH, ELEVATION};
 use egui::{
     Align, Color32, ColorImage, ComboBox, Context, Grid, Id as UiId, Layout, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -350,6 +351,7 @@ pub(crate) enum Part {
     Arc,
     Text,
     Dot,
+    Fill,
 }
 
 /// A symbol as typed. `centre` is an arc's or a dot's centre or a label's point; `radius` an arc's or a dot's radius or a
@@ -366,6 +368,11 @@ struct SymbolText {
     to: String,
     value: String,
     align: LabelAlign,
+    fill_type: String,
+    style: String,
+    text_type: String,
+    valign: bimcraft_core::family::VAlign,
+    wrap: String,
     visible: String,
     /// The subcategory it is drawn in, by its English name (`Opening`); blank, its category.
     subcategory: String,
@@ -386,6 +393,11 @@ impl SymbolText {
             to: String::new(),
             value: String::new(),
             align: LabelAlign::Left,
+            fill_type: String::new(),
+            style: String::new(),
+            text_type: String::new(),
+            valign: Default::default(),
+            wrap: String::new(),
             visible: String::new(),
             subcategory: String::new(),
             visibility: None,
@@ -395,6 +407,7 @@ impl SymbolText {
             Part::Arc => SymbolText { centre: [s("0"), s("0")], radius: s("900"), from: s("0"), to: s("90"), ..base },
             Part::Text => SymbolText { centre: [s("0"), s("0")], radius: s("100"), value: s("A"), ..base },
             Part::Dot => SymbolText { centre: [s("0"), s("0")], radius: s("20"), ..base },
+            Part::Fill => SymbolText { line: s("0, 0\n4, 0\n4, 2\n0, 2"), ..base },
         }
     }
 
@@ -406,12 +419,20 @@ impl SymbolText {
         t.visible = y.visible.as_ref().map(expr_text).unwrap_or_default();
         t.subcategory = y.subcategory.clone().unwrap_or_default();
         t.visibility = y.visibility;
-        if let Some(c) = &y.arc {
+        t.style = y.style.clone().unwrap_or_default();
+        if let Some(f) = &y.fill {
+            t.part = Part::Fill;
+            t.line = f.rings.iter().map(|ring| profile_text(ring)).collect::<Vec<_>>().join("\n\n");
+            t.fill_type = f.type_name.clone().unwrap_or_default();
+        } else if let Some(c) = &y.arc {
             (t.part, t.centre, t.radius, t.from, t.to) =
                 (Part::Arc, [ex(&c.centre[0]), ex(&c.centre[1])], ex(&c.radius), ex(&c.from), ex(&c.to));
         } else if let Some(l) = &y.text {
             (t.part, t.centre, t.radius, t.value, t.align) =
                 (Part::Text, [ex(&l.at[0]), ex(&l.at[1])], ex(&l.height), l.value.clone(), l.align);
+            t.text_type = l.text_type.clone().unwrap_or_default();
+            t.valign = l.valign;
+            t.wrap = l.wrap.as_ref().map(expr_text).unwrap_or_default();
         } else if let Some(c) = &y.dot {
             (t.part, t.centre, t.radius) = (Part::Dot, [ex(&c.centre[0]), ex(&c.centre[1])], ex(&c.radius));
         }
@@ -423,18 +444,34 @@ impl SymbolText {
         let (id, guid) = self.ident;
         let centre = [text_expr(&self.centre[0]), text_expr(&self.centre[1])];
         let subcategory = (!self.subcategory.trim().is_empty()).then(|| self.subcategory.clone());
-        let base = Symbol { visible, id, guid, subcategory, visibility: self.visibility, ..Symbol::default() };
+        let named = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        let base = Symbol { visible, id, guid, subcategory, visibility: self.visibility, style: named(&self.style), ..Symbol::default() };
         Ok(match self.part {
             Part::Arc => Symbol {
                 arc: Some(Curve { centre, radius: text_expr(&self.radius), from: text_expr(&self.from), to: text_expr(&self.to) }),
                 ..base
             },
             Part::Text => Symbol {
-                text: Some(Label { at: centre, height: text_expr(&self.radius), value: self.value.clone(), align: self.align }),
+                text: Some(Label {
+                    at: centre,
+                    height: text_expr(&self.radius),
+                    value: self.value.clone(),
+                    align: self.align,
+                    text_type: named(&self.text_type),
+                    valign: self.valign,
+                    wrap: (!self.wrap.trim().is_empty()).then(|| text_expr(&self.wrap)),
+                }),
                 ..base
             },
             Part::Dot => Symbol { dot: Some(Circle { centre, radius: text_expr(&self.radius) }), ..base },
             Part::Line => Symbol { line: text_profile(&self.line)?, ..base },
+            Part::Fill => Symbol {
+                fill: Some(bimcraft_core::family::Fill {
+                    rings: self.line.split("\n\n").map(text_profile).collect::<Result<_, _>>()?,
+                    type_name: named(&self.fill_type),
+                }),
+                ..base
+            },
         })
     }
 }
@@ -641,13 +678,19 @@ impl FamilyEditor {
             scene3d: None,
             problem: None,
             document: Default::default(),
-            doc_tab: DocTab::Create,
-            doc_back: DocTab::Create,
+            doc_tab: if f.is_annotation() { DocTab::Annotate } else { DocTab::Create },
+            doc_back: if f.is_annotation() { DocTab::Annotate } else { DocTab::Create },
             ask: Asked::default(),
             dialog: None,
             source: None,
             form: None,
-            views: Default::default(),
+            views: {
+                let mut v = views::Views::default();
+                if f.is_annotation() {
+                    v.shown = Some(bimcraft_core::family::views::Which::Plan);
+                }
+                v
+            },
             sketch: None,
             snaps: Default::default(),
             nested: f.nested.clone(),
@@ -742,7 +785,9 @@ impl FamilyEditor {
     pub(crate) fn blank(category: Category) -> FamilyEditor {
         let length = |name: &str, value: f64| json!({"name": name, "value": value});
         let block = |x: [&str; 2], y: [&str; 2], z: [&str; 2]| json!({"profile": [[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]], "from": z[0], "to": z[1]});
-        let family = if category.hosted() {
+        let family = if category.is_annotation() {
+            json!({"category": category, "types": {"Standard": {}}, "symbols": [{"line": [[-2, 0], [2, 0]]}]})
+        } else if category.hosted() {
             json!({"category": category, "parameters": [length("Width", 900.0), length("Height", if category == Category::Door { 2100.0 } else { 1200.0 }), length("Sill Height", if category == Category::Door { 0.0 } else { 900.0 })],
                    "types": {"900": {}},
                    "forms": [block(["-Width / 2", "-Width / 2 + 50"], ["-Wall Thickness / 2", "Wall Thickness / 2"], ["0", "Height"]),
@@ -863,7 +908,16 @@ impl FamilyEditor {
             // What a ghosted form is made of.
             m.materials
                 .insert(GHOST.into(), bimcraft_core::model::Material { color: [150, 150, 150], transparency: 65, ..Default::default() });
-            m.families.insert(name.to_string(), family.clone());
+            let mut preview = family.clone();
+            if family.is_annotation() {
+                preview.scale_with_view = false;
+                m.line_patterns = base.line_patterns.clone();
+                m.line_styles = base.line_styles.clone();
+                m.fill_patterns = base.fill_patterns.clone();
+                m.region_types = base.region_types.clone();
+                m.text_types = base.text_types.clone();
+            }
+            m.families.insert(name.to_string(), preview);
         }
         let place = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).map(|_| ());
         if family.category.hosted() {
@@ -875,6 +929,12 @@ impl FamilyEditor {
                 p["sill"] = json!(0);
             }
             place(&mut s, kind, p)?;
+        } else if family.is_annotation() {
+            place(
+                &mut s,
+                "annotation",
+                json!({"family": name, "type": type_name, "view": FIRST_ID, "at": [0, 0], "params": self.preview_params}),
+            )?;
         } else {
             place(&mut s, "component", json!({"family": name, "type": type_name, "at": [0, 0], "params": self.preview_params}))?;
         }
@@ -908,7 +968,7 @@ pub(super) fn ghosted(f: &Family, values: &BTreeMap<String, bimcraft_core::famil
 }
 
 /// The categories a family may be of, in the order they're offered.
-pub(crate) const CATEGORIES: [Category; 29] = [
+pub(crate) const CATEGORIES: [Category; 31] = [
     Category::Furniture,
     Category::Casework,
     Category::Plumbing,
@@ -924,6 +984,7 @@ pub(crate) const CATEGORIES: [Category; 29] = [
     Category::DataOutlet,
     Category::VoiceOutlet,
     Category::PatchPanel,
+    Category::NetworkSwitch,
     Category::Rack,
     Category::AlarmPanel,
     Category::SmokeDetector,
@@ -938,6 +999,7 @@ pub(crate) const CATEGORIES: [Category; 29] = [
     Category::Generic,
     Category::Door,
     Category::Window,
+    Category::Annotation,
 ];
 
 pub(crate) fn category_label(c: Category) -> String {
@@ -957,6 +1019,7 @@ pub(crate) fn category_label(c: Category) -> String {
         Category::DataOutlet => msg!("Data Outlets"),
         Category::VoiceOutlet => msg!("Voice Outlets"),
         Category::PatchPanel => msg!("Patch Panels"),
+        Category::NetworkSwitch => msg!("Network Switches"),
         Category::Rack => msg!("Racks"),
         Category::AlarmPanel => msg!("Fire Alarm Panels"),
         Category::SmokeDetector => msg!("Smoke Detectors"),
@@ -971,6 +1034,7 @@ pub(crate) fn category_label(c: Category) -> String {
         Category::Generic => msg!("Generic"),
         Category::Door => "Door",
         Category::Window => "Window",
+        Category::Annotation => msg!("Annotation Symbols"),
     })
     .to_string()
 }
@@ -1082,12 +1146,13 @@ fn symbol_properties(ed: &mut FamilyEditor, ui: &mut Ui, i: usize) {
     let mut open_visibility = false;
     // The subcategories a symbol may be drawn in: its family's category's (a door's and a window's Opening).
     let subs: Vec<&'static str> = bimcraft_core::graphics::subcategories(ed.category.graphics_category()).map(|s| s.name).collect();
+    let annotation = ed.category.is_annotation();
     let Some(y) = ed.symbols.get_mut(i) else { return };
     let n = i + 1;
     let w = (ui.available_width() / 2.0 - 16.0).max(60.0);
     document::group(ui, msg!("Constraints"), |ui| {
-        if y.part == Part::Line {
-            ui.label(t("Points"));
+        if matches!(y.part, Part::Line | Part::Fill) {
+            ui.label(t(if y.part == Part::Fill { "Rings (blank line between rings)" } else { "Points" }));
             let r = ui.add(TextEdit::multiline(&mut y.line).desired_rows(3).desired_width(w).id_salt(("fe-symbol-line", i)));
             r.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, format!("{} {n}", t("Symbol Points"))));
             ui.end_row();
@@ -1136,6 +1201,32 @@ fn symbol_properties(ed: &mut FamilyEditor, ui: &mut Ui, i: usize) {
         }
     });
     document::group(ui, msg!("Graphics"), |ui| {
+        if annotation {
+            let (label, value) = match y.part {
+                Part::Fill => ("Region Type", Some(&mut y.fill_type)),
+                Part::Line | Part::Arc => ("Line Style", Some(&mut y.style)),
+                Part::Text => ("Text Type", Some(&mut y.text_type)),
+                Part::Dot => ("", None),
+            };
+            if let Some(value) = value {
+                ui.label(t(label));
+                field(ui, format!("{} {n}", t(label)), value, w);
+                ui.end_row();
+            }
+            if y.part == Part::Text {
+                ui.label(t("Wrap Width"));
+                field(ui, format!("{} {n}", t("Wrap Width")), &mut y.wrap, w);
+                ui.end_row();
+                ui.label(t("Vertical Alignment"));
+                ui.horizontal_wrapped(|ui| {
+                    use bimcraft_core::family::VAlign;
+                    for (align, label) in [(VAlign::Top, "Top"), (VAlign::Middle, "Middle"), (VAlign::Bottom, "Bottom")] {
+                        ui.selectable_value(&mut y.valign, align, t(label));
+                    }
+                });
+                ui.end_row();
+            }
+        }
         if visible_row(ui, &mut y.visible, format!("{} {n}", t("Symbol Visible")), &values) {
             let typed = y.visible.trim().to_string();
             links.request = Some(crate::adaptive_editor::associating(
@@ -1196,12 +1287,23 @@ impl FamilyEditor {
     /// Nothing selected: Properties show the family's own.
     pub(crate) fn let_everything_go(&mut self) {
         (self.form, self.symbol, self.connector, self.nested_sel) = (None, None, None, None);
+        self.views.paper_selection.clear();
         (self.views.plane, self.views.line, self.views.dim) = (None, None, None);
     }
 
     /// A symbol of `part` added, as the Detail panel draws one, and selected so Properties show its rows.
     pub(crate) fn add_symbol(&mut self, part: Part) {
-        self.symbols.push(SymbolText::blank(part));
+        let mut symbol = SymbolText::blank(part);
+        if self.category.is_annotation() {
+            match part {
+                Part::Line => symbol.line = "0, 0\n4, 0".into(),
+                Part::Arc => symbol.radius = "3".into(),
+                Part::Text => symbol.radius = "2".into(),
+                Part::Dot => symbol.radius = "0.5".into(),
+                Part::Fill => {}
+            }
+        }
+        self.symbols.push(symbol);
         self.select_symbol(self.symbols.len() - 1);
     }
 
@@ -1211,6 +1313,7 @@ impl FamilyEditor {
             Some(Part::Arc) => t("Symbolic Arc"),
             Some(Part::Text) => t("Text"),
             Some(Part::Dot) => t("Dot"),
+            Some(Part::Fill) => t("Filled Region"),
             _ => t("Symbolic Line"),
         };
         format!("{}. {what}", i + 1)
@@ -1255,6 +1358,16 @@ impl FamilyEditor {
     pub(crate) fn remove_symbol(&mut self, i: usize) {
         if i < self.symbols.len() {
             self.symbols.remove(i);
+            self.views.paper_selection = self
+                .views
+                .paper_selection
+                .iter()
+                .filter_map(|&s| match s.cmp(&i) {
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(s - 1),
+                    std::cmp::Ordering::Less => Some(s),
+                })
+                .collect();
             self.symbol = self.symbol.and_then(|s| match s.cmp(&i) {
                 std::cmp::Ordering::Equal => None,
                 std::cmp::Ordering::Greater => Some(s - 1),
@@ -1401,7 +1514,8 @@ impl BimApp {
     pub(crate) fn family_in_hand(&self) -> Option<String> {
         let m = &self.session.model;
         let selected = self.selection.iter().find_map(|id| m.elements.get(id)?.family().map(|(f, _)| f.to_string()));
-        selected.or_else(|| if matches!(self.tool, Tool::Component | Tool::Fixture(_)) { self.placing().map(|(f, _)| f) } else { None })
+        selected
+            .or_else(|| matches!(self.tool, Tool::Component | Tool::Fixture(_)).then(|| self.component_type().map(|(f, _)| f)).flatten())
     }
 
     /// The selected adaptive instances' points, as `adaptive_capture` takes them, in each instance's number order.
@@ -1686,6 +1800,34 @@ mod tests {
     }
 
     #[test]
+    fn an_annotation_editor_keeps_paper_options_and_previews_its_symbols() {
+        let mut s = Session::new();
+        s.execute(
+            "family",
+            &json!({
+                "name": "Alarm Symbol", "category": "annotation", "types": {"Standard": {}},
+                "options": {"scale_with_view": false},
+                "symbols": [
+                    {"fill": {"rings": [[[0, 0], [4, 0], [4, 2]]], "type": "Masking"}},
+                    {"line": [[0, 0], [4, 2]], "style": "Thin Lines"},
+                    {"text": {"at": [0, 0], "height": 2, "value": "IP", "valign": "top", "wrap": 6}}
+                ]
+            }),
+        )
+        .unwrap();
+        let family = &s.model.families["Alarm Symbol"];
+        let editor = FamilyEditor::of("Alarm Symbol", family);
+        let edited = editor.family().unwrap();
+        assert_eq!(edited.symbols, family.symbols);
+        assert!(!edited.scale_with_view);
+        let preview = editor.scratch(&s.model, &edited).unwrap();
+        let (id, _) = preview.elements.iter().find(|(_, e)| matches!(e, bimcraft_core::model::Element::Annotation(_))).unwrap();
+        assert!(bimcraft_core::render::plan(&preview, FIRST_ID, 640, 480).owners.contains(&Some(*id)));
+        let created = FamilyEditor::blank(Category::Annotation);
+        assert!(created.family().unwrap().is_annotation());
+    }
+
+    #[test]
     fn a_new_family_is_one_that_builds_and_the_commands_params_rename_and_drop_types() {
         let m = Model::new("x");
         for category in [Category::Furniture, Category::Door, Category::Window] {
@@ -1814,6 +1956,9 @@ mod tests {
                 height: Expr::Number(60.0),
                 value: "C{Circuit}".into(),
                 align: LabelAlign::Center,
+                text_type: None,
+                valign: Default::default(),
+                wrap: None,
             }),
             visible: Some(Expr::Formula("Show".into())),
             ..Symbol::default()

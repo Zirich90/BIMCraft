@@ -19,6 +19,7 @@ pub(crate) struct Segment {
     pub(crate) from: Option<Id>,
     pub(crate) from_guid: Option<Guid>,
     pub(crate) from_mark: Option<String>,
+    pub(crate) branch: bool,
     pub(crate) items: Vec<Item>,
 }
 
@@ -164,7 +165,7 @@ pub(crate) fn segments(
         for (&guid, mark) in order.iter().zip(marks) {
             devices.insert(guid, device(m, guid, Some(mark))?);
         }
-        let locked: BTreeSet<_> = line.locked_marks.iter().map(|mark| mark.device).collect();
+        let locked: BTreeSet<_> = line.locked_marks.iter().map(|mark| mark.device).chain(line.ring_to).collect();
         let branch_starts: BTreeSet<_> = line.branches.iter().filter_map(|branch| branch.devices.first().copied()).collect();
         let mut parents = BTreeMap::new();
         let mut children = BTreeMap::<Guid, Vec<Guid>>::new();
@@ -220,6 +221,7 @@ pub(crate) fn segments(
                     from: Some(parent.id),
                     from_guid: Some(parent_guid),
                     from_mark: parent.mark.clone(),
+                    branch: branch_starts.contains(&guid),
                     items: chain_items(&chain, &locked, simplified),
                 },
             ));
@@ -244,6 +246,7 @@ pub(crate) fn segments(
                     from: None,
                     from_guid: None,
                     from_mark: None,
+                    branch: false,
                     items: vec![isolator.item(guid, "isolator")],
                 },
             ));

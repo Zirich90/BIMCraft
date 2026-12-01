@@ -15,6 +15,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      windows_only:
+        description: Build only the Windows installer and portable ZIP
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -47,7 +52,9 @@ jobs:
           cargo build --manifest-path crates/plugin/tests/sample-plugin/Cargo.toml --target wasm32-unknown-unknown --release
 
       - name: Test
-        run: cargo test --workspace
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: cargo test --workspace --locked
 
       # The C runtime linked in, as CADCraft does, so the exes run on a Windows without the Visual C++
       # redistributable. Scoped to the target, so build scripts and proc macros are left as they are.
@@ -112,6 +119,7 @@ jobs:
             ${{ env.PORTABLE }}
 
   linux:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: Linux ${{ matrix.arch }}
     # The oldest Ubuntu runner, so the binaries need glibc 2.35 at most and run on the distros after it.
     runs-on: ${{ matrix.runner }}
@@ -240,6 +248,7 @@ jobs:
           if-no-files-found: error
 
   linux-riscv64:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: Linux riscv64
     # Cross-built on Ubuntu 24.04, whose ports archive has the riscv64 libraries to build against: the
     # packages need glibc 2.39 or later. No AppImage: appimagetool has no riscv64 runtime.
@@ -294,6 +303,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: macOS universal
     runs-on: macos-15
     steps:

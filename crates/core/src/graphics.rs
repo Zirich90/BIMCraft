@@ -27,7 +27,7 @@ mod fill_tests;
 /// The categories a plan, a section or a 3D view draws, and so may hide and override: those of the
 /// model, then those of the annotation. A family component is of its family's category (see [`COMPONENTS`]); `component`, which
 /// names them all, is no row of its own (see [`COMPONENT`]).
-pub const MODEL: [&str; 57] = [
+pub const MODEL: [&str; 58] = [
     "wall",
     "floor",
     "ceiling",
@@ -70,6 +70,7 @@ pub const MODEL: [&str; 57] = [
     "dataoutlet",
     "voiceoutlet",
     "patchpanel",
+    "networkswitch",
     "rack",
     "alarmpanel",
     "smokedetector",
@@ -92,7 +93,7 @@ pub const MODEL: [&str; 57] = [
 pub const COMPONENT: &str = "component";
 /// The categories of family components, the names a family's category goes by in a file: one row each in Visibility/Graphics
 /// and Object Styles, in [`MODEL`]. A door's or a window's family is placed in a wall as a door or a window, so it has none.
-pub const COMPONENTS: [&str; 27] = [
+pub const COMPONENTS: [&str; 28] = [
     "furniture",
     "casework",
     "plumbing",
@@ -110,6 +111,7 @@ pub const COMPONENTS: [&str; 27] = [
     "dataoutlet",
     "voiceoutlet",
     "patchpanel",
+    "networkswitch",
     "rack",
     "alarmpanel",
     "smokedetector",
@@ -121,8 +123,21 @@ pub const COMPONENTS: [&str; 27] = [
     "motiondetector",
     "camera",
 ];
-pub const ANNOTATION: [&str; 12] =
-    ["dimension", "tag", "text", "line", "region", "spot", "spotcoordinate", "grid", "level", "section", "elevation", "circuit"];
+pub const ANNOTATION: [&str; 13] = [
+    "dimension",
+    "tag",
+    "text",
+    "line",
+    "region",
+    "spot",
+    "spotcoordinate",
+    "grid",
+    "level",
+    "section",
+    "elevation",
+    "circuit",
+    "annotation",
+];
 /// The point clouds, which views hide and override as Revit's Visibility/Graphics does on a tab of their own: not a model
 /// category, so Object Styles has no row for them.
 pub const SCANS: [&str; 1] = ["pointcloud"];
@@ -198,6 +213,7 @@ pub fn component_category(category: crate::family::Category) -> Option<&'static 
         C::DataOutlet => "dataoutlet",
         C::VoiceOutlet => "voiceoutlet",
         C::PatchPanel => "patchpanel",
+        C::NetworkSwitch => "networkswitch",
         C::Rack => "rack",
         C::AlarmPanel => "alarmpanel",
         C::SmokeDetector => "smokedetector",
@@ -208,7 +224,7 @@ pub fn component_category(category: crate::family::Category) -> Option<&'static 
         C::Speaker => "speaker",
         C::MotionDetector => "motiondetector",
         C::Camera => "camera",
-        C::Door | C::Window => return None,
+        C::Door | C::Window | C::Annotation => return None,
     })
 }
 
@@ -574,6 +590,9 @@ pub struct Graphics {
     /// by its level whatever the cut plane and the view depth, its routes thick in its system's colour and its devices over.
     #[serde(skip_serializing_if = "is_false")]
     pub engineering: bool,
+    /// Wall-clipped coverage of smoke and heat detectors, motion detectors and cameras, over the plan or 3D view.
+    #[serde(skip_serializing_if = "is_false")]
+    pub detector_coverage: bool,
     /// Canvas grid owned by this view, or supplied by its view template.
     #[serde(skip_serializing_if = "crate::background_grid::BackgroundGrid::is_default")]
     pub background_grid: crate::background_grid::BackgroundGrid,
@@ -995,7 +1014,10 @@ pub fn starter_templates(language: Language) -> BTreeMap<String, ViewTemplate> {
     [
         (msg!("Electrical Power"), template(&[], &["lighting"])),
         (msg!("Electrical Lighting"), template(&["outlet"], &[])),
-        (msg!("Electrical Ceiling"), template(&["outlet", "switch", "equipment", "dataoutlet", "voiceoutlet", "patchpanel", "rack"], &[])),
+        (
+            msg!("Electrical Ceiling"),
+            template(&["outlet", "switch", "equipment", "dataoutlet", "voiceoutlet", "patchpanel", "networkswitch", "rack"], &[]),
+        ),
     ]
     .into_iter()
     .map(|(name, t)| (language.word(name).to_string(), t))

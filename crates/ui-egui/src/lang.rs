@@ -283,6 +283,7 @@ pub fn category(category: &str, several: bool) -> String {
         "generic" => (msg!("category", "Generic Component"), msg!("category-plural", "Generic Components")),
         "dataoutlet" => (msg!("category", "Data Outlet"), msg!("category-plural", "Data Outlets")),
         "voiceoutlet" => (msg!("category", "Voice Outlet"), msg!("category-plural", "Voice Outlets")),
+        "networkswitch" => (msg!("Network Switch"), msg!("Network Switches")),
         "patchpanel" => (msg!("category", "Patch Panel"), msg!("category-plural", "Patch Panels")),
         "rack" => (msg!("category", "Rack"), msg!("category-plural", "Racks")),
         "alarmpanel" => (msg!("category", "Fire Alarm Panel"), msg!("category-plural", "Fire Alarm Panels")),
@@ -330,6 +331,7 @@ pub fn category(category: &str, several: bool) -> String {
         "cadimport" => (msg!("category", "CAD Import"), msg!("category-plural", "CAD Imports")),
         "multicategory" => (msg!("category", "Multi-Category"), msg!("category-plural", "Multi-Category")),
         "circuit" => (msg!("category", "Circuit"), msg!("category-plural", "Circuits")),
+        "annotation" => (msg!("category", "Annotation Symbol"), msg!("category-plural", "Annotation Symbols")),
         "project" => (msg!("category", "Project Information"), msg!("category-plural", "Project Information")),
         other => return other.to_string(),
     };

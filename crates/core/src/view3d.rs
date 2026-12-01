@@ -290,9 +290,12 @@ impl PreparedSolids {
 
 mod caps;
 mod fragments;
+mod tris;
 mod update;
+
 pub use caps::{CapSource, CapTri, Caps};
 pub use fragments::{FragmentStats, SectionCache};
+use tris::Tris;
 pub(crate) type PreparedMade = (Vec<Prepared>, Vec<(Id, Vec<P3>)>, Vec<Option<[P3; 2]>>);
 
 /// A level slab: `ring` from `z.0` up to `z.1`.
@@ -474,6 +477,10 @@ impl Solid {
     }
 
     fn tris(&self, out: &mut Vec<Tri>) {
+        self.tris_at(out, 0);
+    }
+
+    fn tris_at(&self, out: &mut Vec<Tri>, base: usize) {
         match self {
             Solid::Box { owner, color, tex, frame, a, c, z } => frame.cuboid(out, *owner, (*color, *tex), *a, *c, *z),
             Solid::Slab { owner, color, tex, face, rise } => prism(out, *owner, (*color, *tex), face, *rise),
@@ -506,7 +513,7 @@ impl Solid {
             // Each surface keyed by its first triangle's place in `out`, which no other form's shares.
             // ponytail: worked out again for each component of a family; keep it per form if many big meshes slow a scene.
             Solid::Mesh { owner, color, tex, tris, caps, round, vis, .. } => {
-                let first = out.len();
+                let first = base + out.len();
                 let surfaces = if *round { (0..tris.len()).map(|i| (i >= *caps).then_some(*caps)).collect() } else { facets(tris) };
                 for (p, s) in tris.iter().zip(surfaces) {
                     out.push(Tri { p: *p, owner: *owner, color: *color, tex: *tex, curve: s.map(|s| (*owner, first + s)), vis: *vis });
@@ -743,29 +750,43 @@ pub(crate) fn solids(m: &Model) -> Vec<Solid> {
 }
 
 fn solids_cancellable(m: &Model, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Solid>> {
+    let mut out = Vec::new();
+    solids_by_batch(m, cancelled, |solids| {
+        out.extend(solids);
+        Some(())
+    })?;
+    Some(out)
+}
+
+/// Build no more than a batch of elements' solids at a time, in the model's order.
+fn solids_by_batch(m: &Model, cancelled: &(dyn Fn() -> bool + Sync), mut put: impl FnMut(Vec<Solid>) -> Option<()>) -> Option<()> {
+    const BATCH: usize = 128 * 64;
     if cancelled() {
         return None;
     }
     // What is on each host's faces is found through it: made once, not by every job.
     m.lookup();
     let elements: Vec<_> = m.elements.iter().map(|(&id, e)| (id, e)).collect();
-    let index = walls::Index::new(m);
-    if cancelled() {
-        return None;
+    let index = m.wall_index();
+    let pool = (elements.len() >= 1000).then(render_pool).flatten();
+    for batch in elements.chunks(BATCH) {
+        if cancelled() {
+            return None;
+        }
+        if let Some(pool) = pool {
+            use rayon::prelude::*;
+            // Collect in order so triangle depth ties and picking keep their previous order.
+            let parts = pool.install(|| {
+                batch.par_chunks(128).map(|chunk| (!cancelled()).then(|| solids_in(m, chunk, Some(&index)))).collect::<Option<Vec<_>>>()
+            })?;
+            for part in parts {
+                put(part)?;
+            }
+        } else {
+            put(solids_in(m, batch, Some(&index)))?;
+        }
     }
-    if let Some(pool) = (elements.len() >= 1000).then(render_pool).flatten() {
-        use rayon::prelude::*;
-        // Collect indexed chunks before flattening: triangle order, depth ties and
-        // picking are identical to the serial path. Each job owns its family cache.
-        let parts = pool.install(|| {
-            elements.par_chunks(128).map(|chunk| (!cancelled()).then(|| solids_in(m, chunk, Some(&index)))).collect::<Vec<_>>()
-        });
-        return Some(parts.into_iter().collect::<Option<Vec<_>>>()?.into_iter().flatten().collect());
-    }
-    if cancelled() {
-        return None;
-    }
-    Some(solids_in(m, &elements, Some(&index)))
+    (!cancelled()).then_some(())
 }
 
 /// What [`solids_and_extremes`] makes: the solids, each element's farthest points and its box.
@@ -810,7 +831,7 @@ pub(crate) fn solids_and_extremes_cancellable(m: &Model, cancelled: &(dyn Fn() -
     // Without it, each element's levels and hosts are found by going through every element.
     m.lookup();
     let elements: Vec<_> = m.elements.iter().map(|(&id, e)| (id, e)).collect();
-    let index = walls::Index::new(m);
+    let index = m.wall_index();
     if cancelled() {
         return None;
     }
@@ -864,7 +885,7 @@ pub(crate) fn solids_and_extremes_deferred(m: &Model, cancelled: &(dyn Fn() -> b
     }
     m.lookup();
     let elements: Vec<_> = m.elements.iter().map(|(&id, e)| (id, e)).collect();
-    let index = walls::Index::new(m);
+    let index = m.wall_index();
     if cancelled() {
         return None;
     }
@@ -976,6 +997,19 @@ fn wall_solids(m: &Model, id: Id, index: Option<&walls::Index>) -> Vec<Solid> {
         return prisms;
     }
     cut_by_voids(id, WALL, prisms, &voids).unwrap_or_else(|| walls::prisms_rect_in(m, id, index).into_iter().map(prism).collect())
+}
+
+/// The solid parts of a wall at one altitude, with the same openings as its drawn geometry.
+pub(crate) fn wall_section(m: &Model, id: Id, z: f64, index: &walls::Index) -> Vec<Vec<P2>> {
+    wall_solids(m, id, Some(index))
+        .into_iter()
+        .flat_map(|solid| match solid {
+            Solid::Prism { ring, bottom, top, .. } => vec![geom::clip(&geom::clip(&ring, |q| z - bottom.at(q)), |q| top.at(q) - z)],
+            Solid::Mesh { tris, .. } => level_slice(&tris, z),
+            _ => Vec::new(),
+        })
+        .filter(|ring| ring.len() >= 3)
+        .collect()
 }
 
 /// `solids`, element `owner`'s, less `voids`: each solid a void's box reaches as its triangles less them, a mesh in `color`
@@ -1350,6 +1384,10 @@ fn prism(out: &mut Vec<Tri>, owner: Id, (color, tex): (Rgb, u32), face: &[P3], r
 
 /// Each triangle's plane, as an index the triangles lying in it (within half a millimetre) share;
 /// the facets of one curved surface (a curved wall's face, a mesh's curve) share one too.
+fn plane_number(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
 fn planes(tris: &[Tri]) -> Vec<usize> {
     let mut table = PlaneTable::default();
     tris.iter().map(|t| table.assign(t)).collect()
@@ -1618,9 +1656,50 @@ fn painted(m: &Model, tris: &mut [Tri], faces: &[&'static str]) {
         return;
     }
     for (t, face) in tris.iter_mut().zip(faces) {
-        let Some(name) = paints.get(&t.owner).and_then(|p| p.get(*face)).and_then(|v| v.as_str()) else { continue };
-        if let Some(x) = m.materials.get(name) {
-            (t.color, t.tex) = (Rgb(x.color[0], x.color[1], x.color[2]), skin(m, name));
+        paint_face(m, t, paints.get(&t.owner).and_then(|p| p.get(*face)));
+    }
+}
+
+fn paint_face(m: &Model, t: &mut Tri, paint: Option<&serde_json::Value>) {
+    if let Some(name) = paint.and_then(|v| v.as_str())
+        && let Some(x) = m.materials.get(name)
+    {
+        (t.color, t.tex) = (Rgb(x.color[0], x.color[1], x.color[2]), skin(m, name));
+    }
+}
+
+/// The paintable part of a surface, stored inline for each triangle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum FaceName {
+    None,
+    Exterior,
+    Interior,
+    Top,
+    Bottom,
+    All,
+}
+
+impl FaceName {
+    fn of(name: &str) -> Self {
+        match name {
+            "exterior" => Self::Exterior,
+            "interior" => Self::Interior,
+            "top" => Self::Top,
+            "bottom" => Self::Bottom,
+            "all" => Self::All,
+            _ => Self::None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Exterior => "exterior",
+            Self::Interior => "interior",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::All => "all",
         }
     }
 }
@@ -1628,11 +1707,11 @@ fn painted(m: &Model, tris: &mut [Tri], faces: &[&'static str]) {
 /// The model as triangles, each with its plane, and its corner normals where it's a curve's: what
 /// every picture of it is drawn from.
 pub struct Scene {
-    tris: Vec<Tri>,
-    planes: Vec<usize>,
+    tris: Tris,
+    planes: Vec<u32>,
     smooth: Vec<Option<Arc<[P3; 3]>>>,
     /// Each triangle's face, as paint names them: `exterior`, `interior`, `top`, `bottom`, `all`, or none.
-    faces: Arc<Vec<&'static str>>,
+    faces: Arc<Vec<FaceName>>,
     /// Each texture the scene uses, by id. A textured triangle lies across its plane as [`basis`] says.
     skins: Vec<Option<Sampler>>,
     /// The edges a wireframe draws, found when one is first asked for.
@@ -1673,14 +1752,20 @@ enum ShapeKey {
 }
 
 /// Each element's run of `tris`, in their order: an element's triangles are made together.
-fn spans_of(tris: &[Tri]) -> Vec<Span> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(first) = tris.get(i) {
-        let end = i + tris[i..].iter().take_while(|t| t.owner == first.owner).count();
-        let bounds = bounds(tris[i..end].iter().flat_map(|t| t.p)).unwrap_or_default();
-        out.push(Span { id: first.owner, at: i..end, bounds });
-        i = end;
+fn spans_of(tris: impl IntoIterator<Item = Tri>) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    for (i, tri) in tris.into_iter().enumerate() {
+        let [lo, hi] = bounds(tri.p.into_iter()).unwrap_or_default();
+        if let Some(span) = out.last_mut().filter(|s| s.id == tri.owner) {
+            let [a, b] = &mut span.bounds;
+            for k in 0..3 {
+                a[k] = a[k].min(lo[k]);
+                b[k] = b[k].max(hi[k]);
+            }
+            span.at.end = i + 1;
+        } else {
+            out.push(Span { id: tri.owner, at: i..i + 1, bounds: [lo, hi] });
+        }
     }
     out
 }
@@ -1839,6 +1924,9 @@ pub struct LevelHead {
 const HEAD_TEXT: f32 = 11.0;
 const HEAD_PAD: f32 = 3.0;
 
+/// Maximum projected triangles to hold before drawing a batch (plus one if the last triangle was split at the near plane).
+const RASTER_BATCH: usize = 1 << 20;
+
 /// Validate the footprint even when a ray misses and there is no hit plane to check.
 pub(crate) fn surface_patch_frame(corners: [P3; 4]) -> Result<(P3, P3, f64, f64), String> {
     if !corners.iter().flatten().all(|v| v.is_finite() && v.abs() <= crate::model::MAX_COORD) {
@@ -1918,7 +2006,7 @@ impl Scene {
         };
         let mut spans = Vec::new();
         for (tri, &named) in self.tris.iter().zip(self.faces.iter()) {
-            if tri.owner != host || named != face || tri.p.iter().any(|p| dot(sub(*p, a), normal).abs() > 1e-6) {
+            if tri.owner != host || named.name() != face || tri.p.iter().any(|p| dot(sub(*p, a), normal).abs() > 1e-6) {
                 continue;
             }
             let mut triangle = tri.p.map(project);
@@ -1987,7 +2075,7 @@ impl Scene {
         let mut remaining = vec![vec![P2(0.0, 0.0), P2(width, 0.0), P2(width, height), P2(0.0, height)]];
         let mut work = 0usize;
         for (tri, &face) in self.tris.iter().zip(self.faces.iter()) {
-            if tri.owner != hit.host || face != hit.face || tri.p.iter().any(|p| dot(sub(*p, hit.point), normal).abs() > EPS) {
+            if tri.owner != hit.host || face.name() != hit.face || tri.p.iter().any(|p| dot(sub(*p, hit.point), normal).abs() > EPS) {
                 continue;
             }
             let mut triangle = tri.p.map(project);
@@ -2046,7 +2134,10 @@ impl Scene {
     }
 
     pub fn face_triangles<'a>(&'a self, hit: &'a SurfaceHit) -> impl Iterator<Item = [P3; 3]> + 'a {
-        self.tris.iter().zip(self.faces.iter()).filter_map(move |(tri, face)| (tri.owner == hit.host && *face == hit.face).then_some(tri.p))
+        self.tris
+            .iter()
+            .zip(self.faces.iter())
+            .filter_map(move |(tri, face)| (tri.owner == hit.host && face.name() == hit.face).then_some(tri.p))
     }
 
     /// Where the modeled run intersects a selected solid. Endpoint contact alone is excluded.
@@ -2071,7 +2162,7 @@ impl Scene {
             {
                 return None;
             }
-            let triangles = &self.tris[span.at.clone()];
+            let triangles = self.tris.get(span.at.clone())?;
             let distance = triangles
                 .iter()
                 .filter_map(|tri| ray_triangle(tri.p, a, direction).map(|(distance, _)| distance))
@@ -2103,7 +2194,7 @@ impl Scene {
     fn cast_surface(&self, host: Id, origin: P3, direction: P3, range: std::ops::RangeInclusive<f64>) -> Option<SurfaceHit> {
         let mut nearest: Option<SurfaceHit> = None;
         for (t, &face) in self.tris.iter().zip(self.faces.iter()) {
-            if t.owner != host || face.is_empty() {
+            if t.owner != host || face == FaceName::None {
                 continue;
             }
             let Some((distance, normal)) = ray_triangle(t.p, origin, direction) else { continue };
@@ -2111,7 +2202,7 @@ impl Scene {
                 continue;
             }
             if nearest.as_ref().is_none_or(|hit| distance < hit.distance) {
-                nearest = Some(SurfaceHit { host, face, point: add(origin, mul(direction, distance)), normal, distance });
+                nearest = Some(SurfaceHit { host, face: face.name(), point: add(origin, mul(direction, distance)), normal, distance });
             }
         }
         nearest
@@ -2137,7 +2228,7 @@ impl Scene {
 
     pub fn new(m: &Model) -> Scene {
         Self::new_cancellable(m, &|| false).unwrap_or_else(|| Scene {
-            tris: Vec::new(),
+            tris: Tris::default(),
             planes: Vec::new(),
             smooth: Vec::new(),
             faces: Arc::default(),
@@ -2159,46 +2250,68 @@ impl Scene {
         if cancelled() {
             return None;
         }
-        let mut tris = Vec::new();
-        for solid in solids_cancellable(m, cancelled)?.into_iter().flat_map(|s| layered(m, s)) {
-            if cancelled() {
-                return None;
-            }
-            solid.tris(&mut tris);
-        }
-        if cancelled() {
-            return None;
-        }
-        let spans = spans_of(&tris);
-        for span in &spans {
-            if let Some(own) = tris.get_mut(span.at.clone()) {
-                local_curves(own);
-            }
-        }
-        // Each paintable element's rule for naming the faces of its triangles; paint gives those it's laid on their material.
-        let rules = rules_of(m, spans.iter().map(|s| s.id));
-        let faces: Vec<&'static str> = tris.iter().map(|t| rules.get(&t.owner).map_or("", |r| r.face(&t.p))).collect();
-        painted(m, &mut tris, &faces);
-        if cancelled() {
-            return None;
-        }
-        // The textures the scene uses, ready to look up, and what each textured triangle lies across.
-        let mut skins: Vec<Option<Sampler>> = vec![None; m.materials.len() + 1];
-        skins_for(m, &mut skins, &tris);
-        if cancelled() {
-            return None;
-        }
+        let (shapes, shape_keys, copies) = placement_shapes(m, cancelled)?;
+        let mut tris = Tris::default();
+        let mut shared = tris::Shared::default();
+        let (mut planes, mut smooth, mut faces, mut placements, mut spans) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut table = PlaneTable::default();
-        let planes = tris.iter().map(|t| table.assign(t)).collect();
-        if cancelled() {
-            return None;
-        }
-        let smooth = corner_normals(&tris);
-        if cancelled() {
-            return None;
-        }
+        let mut skins = vec![None; m.materials.len() + 1];
+        let mut own = Vec::<Tri>::new();
+        let mut put = |own: &mut Vec<Tri>| {
+            let Some(owner) = own.first().map(|t| t.owner) else { return };
+            let start = tris.len();
+            let bounds = bounds(own.iter().flat_map(|t| t.p)).unwrap_or_default();
+            spans.push(Span { id: owner, at: start..start + own.len(), bounds });
+            local_curves(own);
+            let rule = rule_of(m, owner);
+            let face_start = faces.len();
+            faces.extend(own.iter().map(|t| rule.as_ref().map_or(FaceName::None, |rule| FaceName::of(rule.face(&t.p)))));
+            if let Some(paint) = m.elements.get(owner).and_then(|e| e.params()).and_then(|p| p.get(paint::KEY)).and_then(|v| v.as_object())
+            {
+                for (t, face) in own.iter_mut().zip(faces.iter().skip(face_start)) {
+                    paint_face(m, t, paint.get(face.name()));
+                }
+            }
+            skins_for(m, &mut skins, own);
+            planes.extend(own.iter().map(|t| plane_number(table.assign(t))));
+            if own.iter().any(|t| t.curve.is_some()) {
+                smooth.extend(corner_normals(own));
+            } else {
+                smooth.resize(smooth.len() + own.len(), None);
+            }
+            if let Some(copy) = copies.get(&owner)
+                && let Some(local) = shapes.get(copy.shape)
+                && local.len() == own.len()
+                && own.iter().all(|t| t.vis == 0)
+                && local.iter().zip(own.iter()).all(|(l, t)| l.map(|q| copy.place(q)) == t.p)
+            {
+                placements.push((start, *copy));
+                tris.extend_placed(own, *copy, local, &mut shared);
+            } else {
+                tris.extend(own.iter().copied());
+            }
+            own.clear();
+        };
+        // Keep the final owner of each part until the next solid, in case a part ends within its geometry.
+        let mut base = 0;
+        solids_by_batch(m, cancelled, |solids| {
+            for solid in solids.into_iter().flat_map(|s| layered(m, s)) {
+                if cancelled() {
+                    return None;
+                }
+                if own.first().is_some_and(|t| t.owner != solid.owner()) {
+                    base += own.len();
+                    put(&mut own);
+                }
+                solid.tris_at(&mut own, base);
+            }
+            Some(())
+        })?;
+        put(&mut own);
         let (masses, levels, scans) = whole_model(m, &spans);
-        let (shapes, shape_keys, placements) = placements(m, &tris, cancelled)?;
+        if cancelled() {
+            return None;
+        }
         Some(Scene {
             tris,
             planes,
@@ -2313,7 +2426,7 @@ impl Scene {
             for tris in made {
                 occluders.extend(tris?);
             }
-            Scene::bare(occluders).raster_cancellable(
+            Scene::bare(occluders).raster_cancellable::<RASTER_BATCH>(
                 (cam, Some(clip), None),
                 (w, h),
                 |_| true,
@@ -2355,11 +2468,11 @@ impl Scene {
             tris.extend(part?);
         }
         let rules: HashMap<Id, Rule> = rules_of(m, tris.iter().map(|t| t.owner));
-        let faces: Vec<&'static str> = in_order(&tris, |t| rules.get(&t.owner).map_or("", |r| r.face(&t.p)));
+        let faces = in_order(&tris, |t| rules.get(&t.owner).map_or(FaceName::None, |r| FaceName::of(r.face(&t.p))));
         if cancelled() {
             return None;
         }
-        let planes = planes(&tris);
+        let planes = planes(&tris).into_iter().map(plane_number).collect();
         if cancelled() {
             return None;
         }
@@ -2369,7 +2482,7 @@ impl Scene {
     /// A scene of `tris` alone: no planes, faces, textures, smooth normals, levels or scans.
     fn bare(tris: Vec<Tri>) -> Scene {
         Scene {
-            tris,
+            tris: tris.into(),
             planes: Vec::new(),
             smooth: Vec::new(),
             faces: Arc::new(Vec::new()),
@@ -2418,15 +2531,12 @@ fn whole_model(m: &Model, spans: &[Span]) -> (BTreeSet<Id>, Vec<(Id, String, [P3
     (masses, levels, scans_of(m))
 }
 
-/// The components among `tris` that are a shape placed, to the last bit: each shape's triangles in its own axes, and for each
-/// copy where its run of triangles starts and how it is placed. A copy whose triangles aren't exactly its shape's placed (or
-/// aren't together) is left out, and is drawn from its own triangles as any element is.
+/// The shapes and candidate placements available while making the scene.
 #[allow(clippy::type_complexity)]
-fn placements(
+fn placement_shapes(
     m: &Model,
-    tris: &[Tri],
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<(Vec<Vec<[P3; 3]>>, HashMap<ShapeKey, usize>, Vec<(usize, crate::component_geometry::ComponentInstance)>)> {
+) -> Option<(Vec<Vec<[P3; 3]>>, HashMap<ShapeKey, usize>, HashMap<Id, crate::component_geometry::ComponentInstance>)> {
     let shared = crate::component_geometry::SharedComponents::new(m, cancelled)?;
     let mut shapes: Vec<Vec<[P3; 3]>> =
         shared.shapes.iter().map(|pieces| pieces.iter().flat_map(|p| p.tris.iter().copied()).collect()).collect();
@@ -2453,28 +2563,7 @@ fn placements(
             copies.insert(*id, place);
         }
     }
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut runs = 0usize;
-    while i < tris.len() {
-        runs += 1;
-        if runs.is_multiple_of(4096) && cancelled() {
-            return None;
-        }
-        let owner = tris[i].owner;
-        let end = i + tris[i..].iter().take_while(|t| t.owner == owner).count();
-        if let Some(copy) = copies.get(&owner)
-            && let Some(local) = shapes.get(copy.shape)
-            && !local.is_empty()
-            && local.len() == end - i
-            && tris[i..end].iter().all(|t| t.vis == 0)
-            && local.iter().zip(&tris[i..end]).all(|(l, t)| l.map(|q| copy.place(q)) == t.p)
-        {
-            out.push((i, *copy));
-        }
-        i = end;
-    }
-    Some((shapes, keys, out))
+    Some((shapes, keys, copies))
 }
 
 /// How many elements a thread makes the triangles of at a time.
@@ -2614,17 +2703,20 @@ fn rules_of(m: &Model, owners: impl Iterator<Item = Id>) -> HashMap<Id, Rule> {
         if rules.contains_key(&id) {
             continue;
         }
-        let rule = match m.elements.get(id) {
-            Some(Element::Wall(w)) => Some(Rule::Wall(Axis::of(w))),
-            Some(e) if matches!(e.category(), "floor" | "roof" | "ceiling") => Some(Rule::Slab),
-            Some(e) if paint::faces(e.category()).contains(&"all") => Some(Rule::Whole),
-            _ => None,
-        };
-        if let Some(r) = rule {
+        if let Some(r) = rule_of(m, id) {
             rules.insert(id, r);
         }
     }
     rules
+}
+
+fn rule_of(m: &Model, id: Id) -> Option<Rule> {
+    match m.elements.get(id) {
+        Some(Element::Wall(w)) => Some(Rule::Wall(Axis::of(w))),
+        Some(e) if matches!(e.category(), "floor" | "roof" | "ceiling") => Some(Rule::Slab),
+        Some(e) if paint::faces(e.category()).contains(&"all") => Some(Rule::Whole),
+        _ => None,
+    }
 }
 
 /// The scans the model's point clouds place.
@@ -2707,16 +2799,17 @@ impl Scene {
         let (width, height) = (cam.width, cam.height);
         let mut cam = Camera { elevation: cam.elevation.clamp(-89.0, 89.0), scale: 1.0, target: [0.0; 3], ..cam };
         let room = |px: u32| (f64::from(px) - 2.0 * MARGIN).max(1.0);
-        let mut pts: Vec<P3> = self.fitting_points(look).collect();
-        let Some((target, w, h)) = extent(&cam, &pts) else {
+        let Some((target, w, h)) = extent_of(&cam, || self.fitting_points(look)) else {
             cam.scale = room(width).min(room(height)) / 10_000.0;
             return cam;
         };
         cam.target = target;
         cam.scale = (room(width) / w.max(1000.0)).min(room(height) / h.max(1000.0)).clamp(1e-6, 50.0);
         // The levels' names take room at the scale that gives: fitted again with their heads.
-        pts.extend(self.level_heads(&cam).into_iter().filter(|h| look.shows(h.level)).flat_map(|h| h.corners));
-        if let Some((target, w, h)) = extent(&cam, &pts) {
+        let heads: Vec<P3> = self.level_heads(&cam).into_iter().filter(|h| look.shows(h.level)).flat_map(|h| h.corners).collect();
+        if !heads.is_empty()
+            && let Some((target, w, h)) = extent_of(&cam, || self.fitting_points(look).chain(heads.iter().copied()))
+        {
             cam.target = target;
             cam.scale = (room(width) / w.max(1000.0)).min(room(height) / h.max(1000.0)).clamp(1e-6, 50.0);
         }
@@ -2911,11 +3004,11 @@ impl Scene {
         lights: &dyn Fn(usize) -> Option<[f64; 3]>,
         (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32]),
     ) {
-        self.raster_cancellable((cam, clip, cut), (w, h), keep, front, lights, (depth, hit, lit), &|| false);
+        self.raster_cancellable::<RASTER_BATCH>((cam, clip, cut), (w, h), keep, front, lights, (depth, hit, lit), &|| false);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn raster_cancellable(
+    fn raster_cancellable<const BATCH: usize>(
         &self,
         (cam, clip, cut): (&Camera, Option<&Clip>, Option<&Boxed>),
         (w, h): (usize, usize),
@@ -2936,101 +3029,122 @@ impl Scene {
             y: (usize, usize),
             corners: Option<[f64; 3]>,
         }
-        let project = cam.projector();
-        let mut tris = Vec::new();
-        let mut bins = vec![Vec::new(); h.div_ceil(ROWS)];
-        for (i, t) in self.tris.iter().enumerate() {
-            if i % 256 == 0 && cancelled() {
+        let draw = |tris: &[Projected], bins: &[Vec<usize>], (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32])| {
+            if tris.is_empty() || cancelled() {
                 return;
             }
-            if !keep(t) || cut.is_some_and(|k| k.misses(t)) {
-                continue;
-            }
-            // In perspective, what is in front of the eye: a triangle, or the one or two its near part makes.
-            let (parts, count) = project.in_front(&t.p);
-            let lit = lights(i);
-            for part in parts.iter().take(count) {
-                let [a, b, c] = weighed(&t.p, part).map(|p| project.at(p));
-                let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-                if area.is_nan() || area.abs() <= 1e-12 {
-                    continue;
-                }
-                let (x0, x1) = (a.0.min(b.0).min(c.0), a.0.max(b.0).max(c.0));
-                let (y0, y1) = (a.1.min(b.1).min(c.1), a.1.max(b.1).max(c.1));
-                if !(x1 >= 0.0 && x0 < w as f64 && y1 >= 0.0 && y0 < h as f64) {
-                    continue;
-                }
-                let x = (x0.max(0.0) as usize, x1.min(w as f64 - 1.0) as usize);
-                let y = (y0.max(0.0) as usize, y1.min(h as f64 - 1.0) as usize);
-                let corners = lit.map(|l| part.map(|w| w[0] * l[0] + w[1] * l[1] + w[2] * l[2]));
-                let n = tris.len();
-                tris.push(Projected { id: i as u32, p: [a, b, c], area, x, y, corners });
-                for bin in bins.iter_mut().take(y.1 / ROWS + 1).skip(y.0 / ROWS) {
-                    bin.push(n);
-                }
-            }
-        }
-        let stripe = |band: usize, (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32])| {
-            let first = band * ROWS;
-            let end = (first + ROWS).min(h);
-            for &i in &bins[band] {
-                if cancelled() {
-                    return;
-                }
-                let t = &tris[i];
-                let [a, b, c] = t.p;
-                for py in t.y.0.max(first)..=t.y.1.min(end - 1) {
-                    for px in t.x.0..=t.x.1 {
-                        let (x, y) = (px as f64 + 0.5, py as f64 + 0.5);
-                        let wa = ((b.0 - x) * (c.1 - y) - (b.1 - y) * (c.0 - x)) / t.area;
-                        let wb = ((c.0 - x) * (a.1 - y) - (c.1 - y) * (a.0 - x)) / t.area;
-                        let wc = 1.0 - wa - wb;
-                        if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
-                            continue;
-                        }
-                        let z = wa * a.2 + wb * b.2 + wc * c.2;
-                        if clip.is_some_and(|k| {
-                            z > k.near || k.far.is_some_and(|f| z < k.near - f) || x < k.x.0 || x > k.x.1 || y < k.y.0 || y > k.y.1
-                        }) || cut.is_some_and(|k| !k.keeps(x, y, z))
-                        {
-                            continue;
-                        }
-                        let z = z as f32;
-                        let global = py * w + px;
-                        if front.is_some_and(|f| f.get(global).is_some_and(|d| z <= *d)) {
-                            continue;
-                        }
-                        let k = (py - first) * w + px;
-                        if let (Some(d), Some(s)) = (depth.get_mut(k), hit.get_mut(k))
-                            && z > *d
-                        {
-                            (*d, *s) = (z, t.id);
-                            if let (Some([ka, kb, kc]), Some(slot)) = (t.corners, lit.get_mut(k)) {
-                                *slot = (wa * ka + wb * kb + wc * kc) as f32;
+            let stripe = |band: usize, (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32])| {
+                let first = band * ROWS;
+                let end = (first + ROWS).min(h);
+                for &i in &bins[band] {
+                    if cancelled() {
+                        return;
+                    }
+                    let t = &tris[i];
+                    let [a, b, c] = t.p;
+                    for py in t.y.0.max(first)..=t.y.1.min(end - 1) {
+                        for px in t.x.0..=t.x.1 {
+                            let (x, y) = (px as f64 + 0.5, py as f64 + 0.5);
+                            let wa = ((b.0 - x) * (c.1 - y) - (b.1 - y) * (c.0 - x)) / t.area;
+                            let wb = ((c.0 - x) * (a.1 - y) - (c.1 - y) * (a.0 - x)) / t.area;
+                            let wc = 1.0 - wa - wb;
+                            if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
+                                continue;
+                            }
+                            let z = wa * a.2 + wb * b.2 + wc * c.2;
+                            if clip.is_some_and(|k| {
+                                z > k.near || k.far.is_some_and(|f| z < k.near - f) || x < k.x.0 || x > k.x.1 || y < k.y.0 || y > k.y.1
+                            }) || cut.is_some_and(|k| !k.keeps(x, y, z))
+                            {
+                                continue;
+                            }
+                            let z = z as f32;
+                            let global = py * w + px;
+                            if front.is_some_and(|f| f.get(global).is_some_and(|d| z <= *d)) {
+                                continue;
+                            }
+                            let k = (py - first) * w + px;
+                            if let (Some(d), Some(s)) = (depth.get_mut(k), hit.get_mut(k))
+                                && z > *d
+                            {
+                                (*d, *s) = (z, t.id);
+                                if let (Some([ka, kb, kc]), Some(slot)) = (t.corners, lit.get_mut(k)) {
+                                    *slot = (wa * ka + wb * kb + wc * kc) as f32;
+                                }
                             }
                         }
                     }
                 }
+            };
+            // A persistent bounded pool; keep CPU capacity for input, autosave and the OS.
+            // If threads cannot be created (including restricted targets), render sequentially.
+            let pool = (w * h >= 256 * 256 && tris.len() >= 128).then(render_pool).flatten();
+            let size = w * ROWS;
+            if let Some(pool) = pool {
+                use rayon::prelude::*;
+                pool.install(|| {
+                    depth
+                        .par_chunks_mut(size)
+                        .zip(hit.par_chunks_mut(size))
+                        .zip(lit.par_chunks_mut(size))
+                        .enumerate()
+                        .for_each(|(i, ((d, h), l))| stripe(i, (d, h, l)))
+                });
+            } else {
+                for (i, ((d, h), l)) in depth.chunks_mut(size).zip(hit.chunks_mut(size)).zip(lit.chunks_mut(size)).enumerate() {
+                    stripe(i, (d, h, l));
+                }
             }
         };
-        // A persistent bounded pool; keep CPU capacity for input, autosave and the OS.
-        // If threads cannot be created (including restricted targets), render sequentially.
-        let pool = (w * h >= 256 * 256 && tris.len() >= 128).then(render_pool).flatten();
-        let size = w * ROWS;
-        if let Some(pool) = pool {
-            use rayon::prelude::*;
-            pool.install(|| {
-                depth
-                    .par_chunks_mut(size)
-                    .zip(hit.par_chunks_mut(size))
-                    .zip(lit.par_chunks_mut(size))
-                    .enumerate()
-                    .for_each(|(i, ((d, h), l))| stripe(i, (d, h, l)))
-            });
-        } else {
-            for (i, ((d, h), l)) in depth.chunks_mut(size).zip(hit.chunks_mut(size)).zip(lit.chunks_mut(size)).enumerate() {
-                stripe(i, (d, h, l));
+
+        // Reuse one batch in scene order so depth ties still keep the first triangle.
+        let project = cam.projector();
+        let mut tris = Vec::new();
+        let mut bins = vec![Vec::new(); h.div_ceil(ROWS)];
+        let mut triangles = self.tris.iter().enumerate();
+        loop {
+            let mut full = false;
+            for (i, t) in triangles.by_ref() {
+                if i % 256 == 0 && cancelled() {
+                    return;
+                }
+                if !keep(&t) || cut.is_some_and(|k| k.misses(&t)) {
+                    continue;
+                }
+                // In perspective, what is in front of the eye: a triangle, or the one or two its near part makes.
+                let (parts, count) = project.in_front(&t.p);
+                let lit = lights(i);
+                for part in parts.iter().take(count) {
+                    let [a, b, c] = weighed(&t.p, part).map(|p| project.at(p));
+                    let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+                    if area.is_nan() || area.abs() <= 1e-12 {
+                        continue;
+                    }
+                    let (x0, x1) = (a.0.min(b.0).min(c.0), a.0.max(b.0).max(c.0));
+                    let (y0, y1) = (a.1.min(b.1).min(c.1), a.1.max(b.1).max(c.1));
+                    if !(x1 >= 0.0 && x0 < w as f64 && y1 >= 0.0 && y0 < h as f64) {
+                        continue;
+                    }
+                    let x = (x0.max(0.0) as usize, x1.min(w as f64 - 1.0) as usize);
+                    let y = (y0.max(0.0) as usize, y1.min(h as f64 - 1.0) as usize);
+                    let corners = lit.map(|l| part.map(|w| w[0] * l[0] + w[1] * l[1] + w[2] * l[2]));
+                    let n = tris.len();
+                    tris.push(Projected { id: i as u32, p: [a, b, c], area, x, y, corners });
+                    for bin in bins.iter_mut().take(y.1 / ROWS + 1).skip(y.0 / ROWS) {
+                        bin.push(n);
+                    }
+                }
+                if tris.len() >= BATCH {
+                    full = true;
+                    break;
+                }
             }
+            draw(&tris, &bins, (depth, hit, lit));
+            if !full || cancelled() {
+                return;
+            }
+            tris.clear();
+            bins.iter_mut().for_each(Vec::clear);
         }
     }
 
@@ -3045,7 +3159,7 @@ impl Scene {
         (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32]),
     ) {
         for (i, t) in self.tris.iter().enumerate() {
-            if !keep(t) || cut.is_some_and(|k| k.misses(t)) {
+            if !keep(&t) || cut.is_some_and(|k| k.misses(&t)) {
                 continue;
             }
             let [a, b, c] = t.p.map(|p| cam.project(p));
@@ -3119,7 +3233,7 @@ impl Scene {
                 return None;
             }
             for k in 0..3 {
-                let (qa, qb) = (q(corner(t, k)), q(corner(t, k + 1)));
+                let (qa, qb) = (q(corner(&t, k)), q(corner(&t, k + 1)));
                 if qa != qb {
                     sides.push((qa.min(qb), qa.max(qb), i * 3 + k));
                 }
@@ -3146,7 +3260,7 @@ impl Scene {
             .filter_map(|on| {
                 let (i, k) = (on.first()?.2 / 3, on.first()?.2 % 3);
                 let t = self.tris.get(i)?;
-                Some((i, [corner(t, k), corner(t, k + 1)]))
+                Some((i, [corner(&t, k), corner(&t, k + 1)]))
             })
             .collect();
         drop(sides);
@@ -3321,7 +3435,15 @@ impl Scene {
         // A 3D view's section box keeps what lies inside it; a section has its own clip.
         let cut = look.section_box().filter(|_| clip.is_none()).map(|b| Boxed::new(cam, b));
         let cut = cut.as_ref();
-        self.raster_cancellable((cam, clip, cut), (w, h), opaque, None, &corner_light, (&mut depth, &mut hit, &mut curve_lit), cancelled);
+        self.raster_cancellable::<RASTER_BATCH>(
+            (cam, clip, cut),
+            (w, h),
+            opaque,
+            None,
+            &corner_light,
+            (&mut depth, &mut hit, &mut curve_lit),
+            cancelled,
+        );
         if cancelled() {
             return Image::empty();
         }
@@ -3339,7 +3461,7 @@ impl Scene {
         let first = self.tris.len();
         let dots = self.dots((cam, clip, cut), (w, h), |s| plain || look.shows(s.owner), plain, look, (&mut depth, &mut hit));
         // Only a picture with something in it to see through needs the second pass, and its buffers.
-        let through_any = self.tris.iter().any(|t| shown(t) && see_through(t));
+        let through_any = self.tris.par_any_unplaced(|t| shown(&t) && see_through(&t));
         let (mut seen, mut seen_lit, mut near) = (Vec::new(), Vec::new(), Vec::new());
         if through_any {
             near = vec![f32::NEG_INFINITY; w * h];
@@ -3348,15 +3470,11 @@ impl Scene {
             self.raster((cam, clip, cut), (w, h), clear, Some(&depth), &corner_light, (&mut near, &mut seen, &mut seen_lit));
         }
         // How lit each triangle is, as its face turns to the light; and its flat colour, which a section's is the paper's.
-        let light: Vec<f64> = self
-            .tris
-            .iter()
-            .map(|t| {
-                let n = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-                lit(if dot(n, toward(t.p[0])) < 0.0 { mul(n, -1.0) } else { n })
-            })
-            .collect();
-        let shade: Vec<Rgb> = self.tris.iter().zip(&light).map(|(t, l)| if flat { PAPER } else { paint(colour(t), *l) }).collect();
+        let light: Vec<f64> = self.tris.par_map(|_, t| {
+            let n = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
+            lit(if dot(n, toward(t.p[0])) < 0.0 { mul(n, -1.0) } else { n })
+        });
+        let shade: Vec<Rgb> = self.tris.par_map_unplaced(|i, t| if flat { PAPER } else { paint(colour(&t), light[i]) });
         // A textured triangle's colour at pixel `k`, where its surface lies `z` toward the camera: the texture at that point of
         // its plane, for a pixel's width of it. None for any other, or where the view colours it its own way, or in a section.
         let texturing = !flat && self.skins.iter().any(Option::is_some);
@@ -3367,10 +3485,10 @@ impl Scene {
             }
             let tri = self.tris.get(t)?;
             let sampler = self.skins.get(tri.texture() as usize)?.as_ref()?;
-            if !plain && colour(tri) != tri.color {
+            if !plain && colour(&tri) != tri.color {
                 return None;
             }
-            let [across, up] = basis(tri);
+            let [across, up] = basis(&tri);
             let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
             let at = cam.point_at((x, y), f64::from(z));
             Some(sampler.at(dot(at, across), dot(at, up), foot))
@@ -3384,7 +3502,7 @@ impl Scene {
             Some(match (skin, corners) {
                 (Some(c), Some(l)) => paint(c, f64::from(*l)),
                 (Some(c), None) => paint(c, *light.get(t)?),
-                (None, Some(l)) => paint(colour(tri), f64::from(*l)),
+                (None, Some(l)) => paint(colour(&tri), f64::from(*l)),
                 (None, None) => *shade.get(t)?,
             })
         };
@@ -3401,7 +3519,7 @@ impl Scene {
             // A surface's edge is where it meets another surface or nothing; a point is not one.
             let outline = outlined.as_ref().is_some_and(|o| o.get(k) == Some(&true));
             let edge = dot(k).is_none() && (outline || (edges && edge_at(k, (w, h), &plane, &|n| dot(n).is_some())));
-            let owner_at = |k: usize| tri(k).and_then(|t| self.tris.get(t)).map(|t| t.owner);
+            let owner_at = |k: usize| tri(k).and_then(|t| self.tris.owner(t));
             let tint = owner_at(k).and_then(|o| tints.get(&o));
             // An edge is drawn in the colour the view gives the edges of what it bounds.
             let edge_of = || [k, k + 1, k + w].into_iter().find_map(owner_at).map_or(EDGE, |o| look.edge(o, EDGE));
@@ -3771,15 +3889,21 @@ fn within(a: P3, b: P3, (lo, hi): (P3, P3)) -> Option<[P3; 2]> {
 /// Where `pts` lie as `cam` looks at them: the point in their middle, and how far they spread
 /// across the picture and up it, mm.
 fn extent(cam: &Camera, pts: &[P3]) -> Option<(P3, f64, f64)> {
-    let first = *pts.first()?;
-    let (lo, hi) = pts.iter().fold((first, first), |(lo, hi), p| {
+    extent_of(cam, || pts.iter().copied())
+}
+
+/// Fit a replayable sequence without retaining all of its points.
+fn extent_of<I: Iterator<Item = P3>>(cam: &Camera, pts: impl Fn() -> I) -> Option<(P3, f64, f64)> {
+    let mut points = pts();
+    let first = points.next()?;
+    let (lo, hi) = std::iter::once(first).chain(points).fold((first, first), |(lo, hi), p| {
         ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
     });
     let middle = mul(add(lo, hi), 0.5);
     let (_, right, up) = cam.axes();
     let (mut x, mut y) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
-    for p in pts {
-        let d = sub(*p, middle);
+    for p in pts() {
+        let d = sub(p, middle);
         let (px, py) = (dot(d, right), dot(d, up));
         (x, y) = ((x.0.min(px), x.1.max(px)), (y.0.min(py), y.1.max(py)));
     }
@@ -3870,7 +3994,7 @@ fn ambient(depth: &[f32], (w, h): (usize, usize), cam: &Camera) -> Vec<f32> {
 /// shows: wherever two neighbouring pixels are one on a surface and one on nothing, or on two surfaces [`OUTLINE_GAP`] pixels'
 /// worth apart in depth, each pixel whose square `width + 1` across (from `width / 2` before it) holds both is outlined. So a
 /// straight outline is `width` px wide, about the line between what stands in front and what is behind.
-fn outlines(depth: &[f32], plane: &dyn Fn(usize) -> Option<usize>, (w, h): (usize, usize), cam: &Camera, width: u32) -> Vec<bool> {
+fn outlines(depth: &[f32], plane: &dyn Fn(usize) -> Option<u32>, (w, h): (usize, usize), cam: &Camera, width: u32) -> Vec<bool> {
     let near = |k: usize| depth.get(k).copied().filter(|d| d.is_finite());
     let gap = |k: usize, n: usize| match (near(k), near(n)) {
         (Some(a), Some(b)) => plane(k) != plane(n) && f64::from((a - b).abs()) > cam.slack(OUTLINE_GAP, f64::from(a.max(b))),
@@ -3901,7 +4025,7 @@ fn outlines(depth: &[f32], plane: &dyn Fn(usize) -> Option<usize>, (w, h): (usiz
 /// surface two pixels across between others (a face seen nearly edge on, a door leaf's top under its head) is edge throughout:
 /// otherwise its own colour shows between its two lines a pixel here and there, as a broken line. `gpu.wgsl`'s `edge_at` is
 /// the same rule.
-fn edge_at(k: usize, (w, h): (usize, usize), plane: &dyn Fn(usize) -> Option<usize>, dot: &dyn Fn(usize) -> bool) -> bool {
+fn edge_at(k: usize, (w, h): (usize, usize), plane: &dyn Fn(usize) -> Option<u32>, dot: &dyn Fn(usize) -> bool) -> bool {
     let (px, py) = (k % w, k / w);
     let here = plane(k);
     let differs = |n: usize| !dot(n) && plane(n) != here;
@@ -4386,7 +4510,7 @@ pub struct Image {
     hit: Arc<Vec<u32>>,
     depth: Arc<Vec<f32>>,
     owners: Arc<Vec<Id>>,
-    faces: Arc<Vec<&'static str>>,
+    faces: Arc<Vec<FaceName>>,
     section_paint: Option<Arc<SectionPaint>>,
 }
 
@@ -4562,7 +4686,7 @@ impl Image {
     /// `bottom` for a floor's, a roof's or a ceiling's, `all` for another's; none where it's on no face that can be painted.
     pub fn face(&self, x: f64, y: f64) -> Option<&'static str> {
         let t = *self.hit.get(self.index(x, y)?)?;
-        self.faces.get(t as usize).copied().filter(|f| !f.is_empty())
+        self.faces.get(t as usize).copied().map(FaceName::name).filter(|f| !f.is_empty())
     }
 
     /// The elements the picture shows in the box from pixel `a` to `b`: those it shows only
@@ -4941,8 +5065,9 @@ mod tests {
         // Overlaps must not compensate for the missing surface inside the opening.
         let count = scene.tris.len();
         for i in 0..count {
-            let tri = &scene.tris[i];
-            scene.tris.push(Tri { p: tri.p, owner: tri.owner, color: tri.color, tex: tri.tex, curve: tri.curve, vis: tri.vis });
+            if let Some(tri) = scene.tris.get(i) {
+                scene.tris.push(tri);
+            }
             let face = scene.faces[i];
             Arc::make_mut(&mut scene.faces).push(face);
         }
@@ -5014,7 +5139,7 @@ mod tests {
             hit: Arc::new(vec![0, u32::MAX]),
             depth: Arc::new(vec![1.0, f32::INFINITY]),
             owners: Arc::new(vec![Id::MAX]),
-            faces: Arc::new(vec![""]),
+            faces: Arc::new(vec![FaceName::None]),
             section_paint: None,
         };
         assert!(image.covered(0.0, 0.0));
@@ -5065,7 +5190,15 @@ mod tests {
                     let keep = |t: &Tri| !t.owner.is_multiple_of(3);
                     let light = |i| Some([0.65 + (i % 7) as f64 * 0.01, 0.75, 0.95]);
                     scene.raster_reference((&cam, clipping, None), (w, h), keep, front, &light, (&mut rd, &mut rh, &mut rl));
-                    scene.raster((&cam, clipping, None), (w, h), keep, front, &light, (&mut d, &mut hit, &mut l));
+                    scene.raster_cancellable::<128>(
+                        (&cam, clipping, None),
+                        (w, h),
+                        keep,
+                        front,
+                        &light,
+                        (&mut d, &mut hit, &mut l),
+                        &|| false,
+                    );
                     assert_eq!(d, rd, "depth {w}x{h}");
                     assert_eq!(hit, rh, "picking {w}x{h}");
                     assert_eq!(l, rl, "lighting {w}x{h}");
@@ -5170,6 +5303,38 @@ mod tests {
         )
         .unwrap();
         s
+    }
+
+    #[test]
+    fn the_batch_scene_matches_the_flat_scene() {
+        let mut s = house();
+        s.script(
+            r##"material {"name":"White","color":"#fcfafa"}
+                paint {"ids":[100002],"face":"exterior","material":"White"}
+                wall {"points":[[10000,0],[16000,0]],"arc":90}"##,
+        )
+        .unwrap();
+        let m = &s.model;
+        let mut flat = Vec::new();
+        for solid in solids(m).into_iter().flat_map(|s| layered(m, s)) {
+            solid.tris(&mut flat);
+        }
+        let spans = spans_of(flat.iter().copied());
+        for span in &spans {
+            local_curves(&mut flat[span.at.clone()]);
+        }
+        let rules = rules_of(m, spans.iter().map(|s| s.id));
+        let faces: Vec<_> = flat.iter().map(|t| rules.get(&t.owner).map_or("", |r| r.face(&t.p))).collect();
+        painted(m, &mut flat, &faces);
+        let mut table = PlaneTable::default();
+        let planes: Vec<_> = flat.iter().map(|t| plane_number(table.assign(t))).collect();
+        let scene = Scene::new(m);
+        assert!(flat.iter().any(|t| t.curve.is_some()));
+        assert_eq!(scene.spans, spans);
+        assert!(scene.faces.iter().map(|f| f.name()).eq(faces));
+        assert_eq!(scene.planes, planes);
+        assert_eq!(scene.smooth, corner_normals(&flat));
+        assert_eq!(scene.tris.iter().collect::<Vec<_>>(), flat);
     }
 
     fn view(s: &Session) -> (Camera, Image) {
@@ -5577,8 +5742,8 @@ mod tests {
         let timber = s.model.materials["Timber"].color;
         assert_eq!(before.tris.len(), after.tris.len());
         let (mut painted, mut kept) = (0, 0);
-        for (i, (a, b)) in before.tris.iter().zip(&after.tris).enumerate() {
-            if a.owner == 100004 && after.faces[i] == "exterior" {
+        for (i, (a, b)) in before.tris.iter().zip(after.tris.iter()).enumerate() {
+            if a.owner == 100004 && after.faces[i].name() == "exterior" {
                 assert_eq!(b.color, Rgb(timber[0], timber[1], timber[2]), "triangle {i}");
                 painted += 1;
             } else {
@@ -5586,7 +5751,7 @@ mod tests {
                     (a.color, a.tex),
                     (b.color, b.tex),
                     "triangle {i}: the {:?} face of {} keeps what it was",
-                    after.faces[i],
+                    after.faces[i].name(),
                     a.owner
                 );
                 kept += usize::from(a.owner == 100004);
@@ -6013,7 +6178,7 @@ mod tests {
         let mut on: HashMap<(Corner, Corner), Vec<(usize, usize)>> = HashMap::new();
         for (i, t) in scene.tris.iter().enumerate() {
             for k in 0..3 {
-                let (qa, qb) = (q(corner(t, k)), q(corner(t, k + 1)));
+                let (qa, qb) = (q(corner(&t, k)), q(corner(&t, k + 1)));
                 if qa != qb {
                     on.entry((qa.min(qb), qa.max(qb))).or_default().push((i, k));
                 }
@@ -6023,7 +6188,9 @@ mod tests {
         let mut edges: Vec<(usize, [P3; 2])> = on
             .into_values()
             .filter(|on| !matches!(on.as_slice(), [(x, _), (y, _)] if plane(*x) == plane(*y)))
-            .map(|on| (on[0].0, [corner(&scene.tris[on[0].0], on[0].1), corner(&scene.tris[on[0].0], on[0].1 + 1)]))
+            .map(|on| {
+                (on[0].0, [corner(&scene.tris.get(on[0].0).unwrap(), on[0].1), corner(&scene.tris.get(on[0].0).unwrap(), on[0].1 + 1)])
+            })
             .collect();
         edges.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.partial_cmp(&y.1).unwrap()));
         edges

@@ -296,6 +296,9 @@ impl Model {
         if self.placed_by_points(c) {
             return upright;
         }
+        if let Some(wall_detector) = self.wall_detector_placement(c) {
+            return wall_detector;
+        }
         let Some(h) = c.host else { return upright };
         let Some(at) = self.host_at(&h) else { return upright };
         let always_vertical = self.families.get(&c.family).is_none_or(|f| f.always_vertical);

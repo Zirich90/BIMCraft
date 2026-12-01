@@ -466,8 +466,14 @@ fn catalogue_link(s: &mut Session, p: &Value) -> R {
         return Ok(json!({"path":null}));
     }
     require_catalogue_write(s)?;
-    let path = string("catalogue_link", p, "path")?.ok_or("catalogue_link: path is required")?;
-    let path = crate::ods::workbook_path(Path::new(&path))?;
+    let destination = string("catalogue_link", p, "path")?;
+    let path = match &destination {
+        Some(path) => crate::ods::workbook_path(Path::new(path))?,
+        None => s
+            .project_directory()
+            .map(|dir| crate::ods::workbook_path(&dir.join("equipment.ods")))
+            .ok_or("Open or save a project, or specify a catalogue path")??,
+    };
     if s.path.as_ref().and_then(|p| std::path::absolute(p).ok()).as_ref() == Some(&path) {
         return Err("Catalogue path must differ from the project file".into());
     }
@@ -475,6 +481,9 @@ fn catalogue_link(s: &mut Session, p: &Value) -> R {
     let current = s.catalogue_path();
     let already_linked = current == Some(path.as_path());
     let exists = crate::ods::workbook_exists(&path)?;
+    if destination.is_none() && exists {
+        return Err(format!("{} already exists. Use Link Existing to select it.", path.display()));
+    }
     // A project can retain pending edits from a legacy or unavailable approval.
     let resume_pending = current.is_none()
         && exists
@@ -704,7 +713,7 @@ pub(crate) const CATALOGUE_LINK: Command = edit_files(
     "catalogue_link",
     "Link Catalogue",
     &[],
-    "{path:string|null} bind an ODS catalogue (import existing or create new); null unlinks without deleting the file",
+    "{path?:string|null} bind an ODS catalogue (import existing or create new); omit path to create equipment.ods beside the source IFC or saved project; null unlinks without deleting the file",
     catalogue_link,
     Files::Conditional,
 );

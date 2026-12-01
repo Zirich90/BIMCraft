@@ -35,6 +35,9 @@ fn electrical_terminal(s: &mut Session, p: &Value) -> R {
         let Some(Element::ElectricalTerminal(t)) = s.model_mut().elements.get_mut(id) else {
             return Err(bad(c, "select an electrical terminal"));
         };
+        if t.network_port.is_some() {
+            return Err(bad(c, "numbered network ports are managed by Connect Ports"));
+        }
         if let Some(name) = name {
             t.name = name;
         }
@@ -61,6 +64,7 @@ fn electrical_terminal(s: &mut Session, p: &Value) -> R {
             address: address.unwrap_or_default(),
             load_ma,
             limit_ma,
+            network_port: None,
         }))
     };
     Ok(json!({"id":id}))
@@ -82,9 +86,25 @@ fn electrical_branches(c: &str, model: &Model, value: &Value) -> Result<Vec<crat
         .collect()
 }
 
-fn electrical_line(s: &mut Session, p: &Value) -> R {
+pub(super) fn electrical_line(s: &mut Session, p: &Value) -> R {
     let c = "electrical_line";
-    only(c, p, &["source", "devices", "branches", "segments", "terminals", "system", "profile", "mark_prefix"])?;
+    only(
+        c,
+        p,
+        &[
+            "source",
+            "devices",
+            "branches",
+            "segments",
+            "terminals",
+            "system",
+            "profile",
+            "mark_prefix",
+            "diagram_color",
+            "ugo_color",
+            "ring_to",
+        ],
+    )?;
     let source = s.model.guid(element_id(c, &s.model, &p["source"])?);
     let devices = guids_param(c, &s.model, &p["devices"], "devices")?;
     let segments = p.get("segments").map(|v| guids_param(c, &s.model, v, "segments")).transpose()?.unwrap_or_default();
@@ -93,10 +113,17 @@ fn electrical_line(s: &mut Session, p: &Value) -> R {
     let terminals = p.get("terminals").map(|v| guids_param(c, &s.model, v, "terminals")).transpose()?.unwrap_or_default();
     let branches = p.get("branches").map(|v| electrical_branches(c, &s.model, v)).transpose()?.unwrap_or_default();
     let system = string(c, p, "system")?.unwrap_or_default();
+    let profile = super::systems::param(&p["profile"]).map_err(|e| bad(c, e))?;
+    if profile == Some(super::systems::System::Sks) {
+        return Err(bad(c, "use sks_connect for numbered links"));
+    }
     let line = crate::model::ElectricalLine {
         source,
+        diagram_color: color_param(c, "diagram_color", &p["diagram_color"])?,
+        ugo_color: color_param(c, "ugo_color", &p["ugo_color"])?,
+        ring_to: ring_target(c, &s.model, &p["ring_to"])?,
         system,
-        profile: super::systems::param(&p["profile"]).map_err(|e| bad(c, e))?,
+        profile,
         devices,
         branches,
         segments,
@@ -111,12 +138,35 @@ fn electrical_line(s: &mut Session, p: &Value) -> R {
 
 fn electrical_line_edit(s: &mut Session, p: &Value) -> R {
     let c = "electrical_line_edit";
-    only(c, p, &["id", "devices", "branches", "segments", "terminals", "system", "profile", "mark_prefix"])?;
+    only(
+        c,
+        p,
+        &[
+            "id",
+            "devices",
+            "branches",
+            "segments",
+            "terminals",
+            "system",
+            "profile",
+            "mark_prefix",
+            "diagram_color",
+            "ugo_color",
+            "ring_to",
+        ],
+    )?;
     let id = element_id(c, &s.model, &p["id"])?;
     let Some(Element::ElectricalLine(line)) = s.model.elements.get(id) else { return Err(bad(c, "select an electrical line")) };
+    if super::sks::managed(line) || p["profile"] == "sks" {
+        return Err(bad(c, "use Connect Ports to manage numbered network links"));
+    }
+    let previous_end = line.devices.last().copied();
     let mut line = line.clone();
     if let Some(v) = p.get("devices") {
         line.devices = guids_param(c, &s.model, v, "devices")?;
+        if line.devices.last().copied() != previous_end {
+            line.ring_to = None;
+        }
     }
     if let Some(v) = p.get("branches") {
         line.branches = electrical_branches(c, &s.model, v)?;
@@ -138,11 +188,31 @@ fn electrical_line_edit(s: &mut Session, p: &Value) -> R {
     if let Some(value) = p.get("profile") {
         line.profile = super::systems::param(value).map_err(|e| bad(c, e))?;
     }
+    if let Some(value) = p.get("diagram_color") {
+        line.diagram_color = color_param(c, "diagram_color", value)?;
+    }
+    if let Some(value) = p.get("ugo_color") {
+        line.ugo_color = color_param(c, "ugo_color", value)?;
+    }
+    if let Some(value) = p.get("ring_to") {
+        line.ring_to = ring_target(c, &s.model, value)?;
+    }
     if let Some(prefix) = string(c, p, "mark_prefix")? {
         line.mark_prefix = prefix;
     }
     s.model_mut().elements.insert(id, Element::ElectricalLine(line));
     Ok(json!({"id":id}))
+}
+
+fn ring_target(command: &str, model: &Model, value: &Value) -> Result<Option<Guid>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(model.guid(element_id(command, model, value)?)))
+}
+
+fn color_param(command: &str, key: &str, value: &Value) -> Result<Option<[u8; 3]>, String> {
+    serde_json::from_value(value.clone()).map_err(|_| bad(command, format!("{key} must be [red, green, blue] (0 to 255) or null")))
 }
 
 fn electrical_line_inspect(s: &mut Session, p: &Value) -> R {
@@ -161,7 +231,7 @@ fn electrical_line_inspect(s: &mut Session, p: &Value) -> R {
         })
         .collect();
     Ok(
-        json!({"id":id,"ordered_devices":ordered_devices,"system":line.system,"profile":line.system_profile(),"requires_okl":line.system_profile().map(super::systems::System::requires_okl),"branches":line.branches,"source":line.source,"devices":line.devices,"segments":line.segments,"isolators":line.isolators,"terminals":line.terminals,"terminal_checks":terminal_checks,"marks":line.marks(&s.model),"locked_marks":line.locked_marks}),
+        json!({"id":id,"ordered_devices":ordered_devices,"system":line.system,"profile":line.system_profile(),"requires_okl":line.system_profile().map(super::systems::System::requires_okl),"branches":line.branches,"ring_to":line.ring_to,"diagram_color":line.diagram_color,"ugo_color":line.ugo_color,"source":line.source,"devices":line.devices,"segments":line.segments,"isolators":line.isolators,"terminals":line.terminals,"terminal_checks":terminal_checks,"marks":line.marks(&s.model),"locked_marks":line.locked_marks}),
     )
 }
 
@@ -303,7 +373,10 @@ fn fire_isolator_point(
 
 fn cable_journal(s: &mut Session, p: &Value) -> R {
     let c = "cable_journal";
-    only(c, p, &["id", "mode"])?;
+    only(c, p, &["id", "mode", "scope"])?;
+    if let Some(scope) = string(c, p, "scope")?.filter(|scope| scope != "line") {
+        return super::network_reports::scoped_journal(s, p, &scope);
+    }
     let m = &s.model;
     let id = element_id(c, m, &p["id"])?;
     let Some(Element::ElectricalLine(line)) = m.elements.get(id) else { return Err(bad(c, "select an electrical line")) };
@@ -389,7 +462,100 @@ fn electrical_line_mark(s: &mut Session, p: &Value) -> R {
     electrical_line_inspect(s, &json!({"id":id}))
 }
 
-fn wire(s: &mut Session, p: &Value) -> R {
+fn wire_in_carrier(s: &mut Session, p: &Value) -> R {
+    let c = "wire";
+    only(c, p, &["in_carrier", "entry", "exit", "type", "system", "cable", "reserve", "route", "compartment", "continue_at_entry"])?;
+    let id = element_id(c, &s.model, &p["in_carrier"])?;
+    let Some(element @ Element::CableCarrier(host)) = s.model.elements.get(id) else {
+        return Err(bad(c, "select a cable carrier"));
+    };
+    let g = s.model.run_geom(element).ok_or_else(|| bad(c, "carrier has no axis"))?;
+    let length = g.length();
+    let entry = num(c, p, "entry")?.unwrap_or(0.0);
+    let exit = num(c, p, "exit")?.unwrap_or(length);
+    if !(0.0..=length).contains(&entry) || !(0.0..=length).contains(&exit) || (entry - exit).abs() <= TOL {
+        return Err(bad(c, "entry and exit must be distinct distances within the carrier"));
+    }
+    let compartment = string(c, p, "compartment")?.unwrap_or_default();
+    let offset = if compartment.is_empty() && host.compartments.is_empty() {
+        0.0
+    } else {
+        host.compartments.get(&compartment).ok_or_else(|| bad(c, "select an existing carrier compartment"))?.offset
+    };
+    let origin = view3d::add(g.a, view3d::mul(g.frame().1, offset));
+    let point = |v| view3d::add(origin, view3d::mul(view3d::sub(g.b, g.a), v / length));
+    let (a, b) = (point(entry), point(exit));
+    let base = s.model.elevation(host.level);
+    let mut request = json!({"level":host.level,"offset":a[2]-base,"end_offset":b[2]-base,"points":[[a[0],a[1]],[b[0],b[1]]],"justify":"centre","system":host.system});
+    for key in ["type", "system", "cable", "reserve", "route"] {
+        if let Some(value) = p.get(key) {
+            request[key] = value.clone();
+        }
+    }
+    if flag(c, p, "continue_at_entry")? {
+        if p.get("route").is_some() {
+            return Err(bad(c, "choose route or continue_at_entry"));
+        }
+        request["route"] = json!(
+            wire_ending_at(&s.model, host.level, P2(a[0], a[1]), a[2])
+                .ok_or_else(|| bad(c, "select an entry with exactly one free cable end"))?
+        );
+    }
+    if let Some(route) = request.get("route") {
+        let wire_id = element_id(c, &s.model, route)?;
+        let head = route_head(&s.model, s.model.guid(wire_id));
+        let tail = cable_end_at(&s.model, host.level, P2(a[0], a[1]), a[2], Some(head))
+            .ok_or_else(|| bad(c, "the selected cable has no free end at the entry"))?;
+        if let Some(Element::Wire(incoming)) = s.model.elements.get(tail) {
+            if !incoming.system.is_empty() {
+                if (!host.system.is_empty() && host.system != incoming.system)
+                    || string(c, p, "system")?.is_some_and(|system| system != incoming.system)
+                {
+                    return Err(bad(c, "incoming cable and selected carrier have different systems"));
+                }
+                request["system"] = json!(incoming.system);
+            }
+            if string(c, p, "type")?.is_some_and(|kind| kind != incoming.type_name)
+                || string(c, p, "cable")?.is_some_and(|cable| cable != incoming.cable)
+                || num(c, p, "reserve")?.is_some_and(|reserve| reserve != incoming.reserve)
+            {
+                return Err(bad(c, "continuation must use the incoming cable type, designation and reserve"));
+            }
+            request["route"] = json!(tail);
+            request["type"] = json!(incoming.type_name);
+            request["cable"] = json!(incoming.cable);
+            request["reserve"] = json!(incoming.reserve);
+        }
+    }
+    let guid = s.model.guid(id);
+    let result = wire(s, &request)?;
+    let wire_id = result["ids"][0].as_u64().ok_or_else(|| bad(c, "missing cable segment"))?;
+    if !s.model.carrier_wire_candidates(id)?.contains(&wire_id) {
+        return Err(bad(c, "cable does not fit the selected carrier"));
+    }
+    if let Some(reason) = s.model.carrier_attachment_conflicts(id, &[wire_id]).get(&wire_id) {
+        return Err(bad(c, *reason));
+    }
+    let Some(Element::Wire(w)) = s.model_mut().elements.get_mut(wire_id) else {
+        return Err(bad(c, "missing wire"));
+    };
+    w.carrier = Some(guid);
+    w.local_offset = offset;
+    w.compartment = compartment;
+    if !carrier_fill_fits(&s.model, guid) {
+        return Err(bad(c, "the selected carrier cannot accommodate this cable"));
+    }
+    let percent = s.model.carrier_settings.as_ref().map_or(100.0, |policy| policy.fill_percent);
+    if let Some(note) = s.model.carrier_compartment_warnings(percent).get(&guid).and_then(|notes| notes.first()) {
+        return Err(bad(c, note));
+    }
+    Ok(result)
+}
+
+pub(super) fn wire(s: &mut Session, p: &Value) -> R {
+    if p.get("in_carrier").is_some() {
+        return wire_in_carrier(s, p);
+    }
     let (start, end, route) = (p.get("start_connection"), p.get("end_connection"), p.get("route"));
     let mut params = p.clone();
     if let Some(params) = params.as_object_mut() {
@@ -397,16 +563,32 @@ fn wire(s: &mut Session, p: &Value) -> R {
         params.remove("end_connection");
         params.remove("route");
     }
+    if let Some(route) = route {
+        let id = element_id("wire", &s.model, route)?;
+        if let Some(Element::Wire(wire)) = s.model.elements.get(id) {
+            for (key, value) in [("type", json!(wire.type_name)), ("cable", json!(wire.cable)), ("reserve", json!(wire.reserve))] {
+                if !params.as_object().is_some_and(|object| object.contains_key(key)) {
+                    params[key] = value;
+                }
+            }
+        }
+    }
     let result = chain(s, &params, "wire")?;
     link_route(s, &result, route)?;
     if let Some(connection) = start {
-        only("wire", connection, &["device", "point"])?;
-        wire_connect(s, &json!({"wire":result["ids"][0],"device":connection["device"],"point":connection["point"]}))?;
+        only("wire", connection, &["device", "point", "terminal"])?;
+        wire_connect(
+            s,
+            &json!({"wire":result["ids"][0],"device":connection["device"],"point":connection["point"],"terminal":connection["terminal"]}),
+        )?;
     }
     if let Some(connection) = end {
-        only("wire", connection, &["device", "point"])?;
+        only("wire", connection, &["device", "point", "terminal"])?;
         let last = result["ids"].as_array().and_then(|ids| ids.last()).cloned().ok_or_else(|| bad("wire", "missing created wire"))?;
-        wire_connect(s, &json!({"wire":last,"device":connection["device"],"end":1,"point":connection["point"]}))?;
+        wire_connect(
+            s,
+            &json!({"wire":last,"device":connection["device"],"end":1,"point":connection["point"],"terminal":connection["terminal"]}),
+        )?;
     }
     Ok(result)
 }
@@ -454,18 +636,45 @@ fn link_route(s: &mut Session, result: &Value, route: Option<&Value>) -> Result<
 
 /// The route whose last segment ends at `at` on `level` at `height`: a chain click continues that cable, without a gap.
 pub fn route_ending_at(m: &Model, level: Guid, at: P2, height: f64) -> Option<Guid> {
-    let mut found = None;
-    for (_, guid, element) in m.elements.with_guids() {
-        let Element::Wire(w) = element else { continue };
-        if w.feeder.is_some() || w.level != level || w.end.dist(at) > TOL {
-            continue;
-        }
-        if (m.elevation(level) + w.end_offset.unwrap_or(w.offset) - height).abs() > TOL {
-            continue;
-        }
-        found = Some(w.route.unwrap_or(guid));
+    wire_ending_at(m, level, at, height).map(|id| route_head(m, m.guid(id)))
+}
+
+/// The unique free downstream end at the point, before resolving its route head.
+pub fn wire_ending_at(m: &Model, level: Guid, at: P2, height: f64) -> Option<Id> {
+    cable_end_at(m, level, at, height, None)
+}
+
+/// Downstream ends that can be offered for manual selection at a shared entry.
+pub fn wire_ends_at(m: &Model, level: Guid, at: P2, height: f64) -> Vec<Id> {
+    cable_ends_at(m, level, at, height, None)
+}
+
+fn cable_end_at(m: &Model, level: Guid, at: P2, height: f64, route: Option<Guid>) -> Option<Id> {
+    match cable_ends_at(m, level, at, height, route).as_slice() {
+        [id] => Some(*id),
+        _ => None,
     }
-    found
+}
+
+fn cable_ends_at(m: &Model, level: Guid, at: P2, height: f64, route: Option<Guid>) -> Vec<Id> {
+    let base = m.elevation(level);
+    let mut starts = BTreeSet::new();
+    let mut ends = Vec::new();
+    let touches = |point: P2, offset: f64| point.dist(at) <= TOL && (base + offset - height).abs() <= TOL;
+    for (id, guid, element) in m.elements.with_guids() {
+        let Element::Wire(w) = element else { continue };
+        let head = w.route.unwrap_or(guid);
+        if w.feeder.is_some() || w.level != level || route.is_some_and(|route| route != head) {
+            continue;
+        }
+        if touches(w.start, w.offset) {
+            starts.insert(head);
+        }
+        if touches(w.end, w.end_offset.unwrap_or(w.offset)) && !w.connections.iter().any(|c| c.end == 1) {
+            ends.push((id, head));
+        }
+    }
+    ends.into_iter().filter_map(|(id, head)| (!starts.contains(&head)).then_some(id)).collect()
 }
 
 /// The head guid of the route a wire belongs to: its `route`, else itself.
@@ -610,6 +819,47 @@ fn wire_connect(s: &mut Session, p: &Value) -> R {
 }
 
 fn cable_carrier(s: &mut Session, p: &Value) -> R {
+    if let Some(value) = p.get("share_wire") {
+        let c = "cable_carrier";
+        only(c, p, &["share_wire", "type"])?;
+        let id = element_id(c, &s.model, value)?;
+        let chosen = string(c, p, "type")?;
+        let Some(Element::Wire(wire)) = s.model.elements.get(id) else {
+            return Err(bad(c, "share_wire must name an existing wire"));
+        };
+        if wire.feeder.is_some() || wire.carrier.is_some() {
+            return Ok(json!({"ids":[]}));
+        }
+        let level = wire.level;
+        let before = std::sync::Arc::clone(&s.model);
+        let opposed = RingSharing::for_model(&s.model);
+        if share_carrier(s.model_mut(), id, chosen.as_deref(), &opposed)
+            && let Some(Element::Wire(w)) = s.model.elements.get(id)
+            && let Some(carrier) = w.carrier.and_then(|guid| s.model.elements.id(guid))
+        {
+            return Ok(json!({"ids":[carrier]}));
+        }
+        let candidates: Vec<Id> = s
+            .model
+            .elements
+            .iter()
+            .filter_map(|(id, element)| {
+                matches!(element, Element::Wire(w) if w.feeder.is_none() && w.carrier.is_none() && w.level == level).then_some(*id)
+            })
+            .collect();
+        // Group the fresh wire with its parallel partners over their common envelope; a lone wire never gets its own carrier here.
+        if let Some(group) = parallel_wire_groups(&s.model, &candidates, &opposed).into_iter().find(|group| group.contains(&id))
+            && group.len() >= 2
+        {
+            match group_carrier(s, &group, chosen.as_deref()) {
+                Ok(carrier) => return Ok(json!({"ids":[carrier]})),
+                Err(_) => s.model = std::sync::Arc::clone(&before),
+            }
+        }
+        // Nothing to share: put the original snapshot back so no empty undo step is recorded.
+        s.model = before;
+        return Ok(json!({"ids":[]}));
+    }
     if let Some(scope) = p.get("from_wires") {
         let c = "cable_carrier";
         only(c, p, &["from_wires", "type"])?;
@@ -634,8 +884,10 @@ fn cable_carrier(s: &mut Session, p: &Value) -> R {
         }
         let mut ids = Vec::with_capacity(wires.len());
         let mut wires = wires;
+        let opposed = RingSharing::for_model(&s.model);
+        wires.retain(|&wire| !share_carrier(s.model_mut(), wire, chosen.as_deref(), &opposed));
         // Parallel wires share one carrier over their common envelope before any single-wire carrier is laid.
-        for group in parallel_wire_groups(&s.model, &wires) {
+        for group in parallel_wire_groups(&s.model, &wires, &opposed) {
             if group.len() < 2 {
                 continue;
             }
@@ -649,7 +901,7 @@ fn cable_carrier(s: &mut Session, p: &Value) -> R {
             }
         }
         for wire in wires {
-            if share_carrier(s.model_mut(), wire, chosen.as_deref()) {
+            if share_carrier(s.model_mut(), wire, chosen.as_deref(), &opposed) {
                 continue;
             }
             let result =
@@ -770,7 +1022,7 @@ fn cable_carrier(s: &mut Session, p: &Value) -> R {
     chain(s, p, "cablecarrier")
 }
 
-fn set_wire_axis(wire: &mut crate::model::Run, geometry: crate::runs::Geom, base: f64) {
+pub(super) fn set_wire_axis(wire: &mut crate::model::Run, geometry: crate::runs::Geom, base: f64) {
     wire.mount = None;
     wire.section_roll = geometry.roll;
     wire.square_ends = geometry.square_ends;
@@ -791,8 +1043,63 @@ fn carrier_fill_fits(m: &Model, carrier: Guid) -> bool {
         && m.carrier_type_fits(&run.type_name, envelope, profile)
 }
 
-/// Uncarried wires that may share one carrier: same level, system and mount, parallel axes, overlapping spans.
-fn parallel_wire_groups(m: &Model, wires: &[Id]) -> Vec<Vec<Id>> {
+/// Physical ring ends and explicitly closed lines with incomplete physical connections.
+#[derive(Default)]
+pub(super) struct RingSharing {
+    pub pairs: Vec<[Guid; 2]>,
+    pub unresolved: BTreeMap<Guid, BTreeSet<Id>>,
+    profiles: BTreeMap<Guid, BTreeSet<super::systems::System>>,
+}
+
+impl RingSharing {
+    pub fn for_model(model: &Model) -> Self {
+        let mut rings = Self::default();
+        for (&id, element) in model.elements.iter() {
+            let Element::ElectricalLine(line) = element else { continue };
+            if let Some(profile) = line.system_profile() {
+                for &segment in &line.segments {
+                    rings.profiles.entry(route_head(model, segment)).or_default().insert(profile);
+                }
+            }
+            if let Some(pair) = super::routing::ring_ends(model, line) {
+                rings.pairs.push(pair);
+            } else if line.ring_to.is_some() {
+                for &segment in &line.segments {
+                    rings.unresolved.entry(route_head(model, segment)).or_default().insert(id);
+                }
+            }
+        }
+        rings
+    }
+
+    pub(super) fn protected(&self, m: &Model, id: Id) -> Option<bool> {
+        let route = route_head(m, m.guid(id));
+        if let Some(profiles) = self.profiles.get(&route) {
+            return Some(profiles.iter().any(|p| p.requires_okl()));
+        }
+        let run = m.elements.get(id)?.run()?;
+        super::systems::System::named(&run.system).map(super::systems::System::requires_okl)
+    }
+
+    fn reason(&self, m: &Model, a: Id, b: Id) -> Option<&'static str> {
+        let (x, y) = (self.protected(m, a), self.protected(m, b));
+        if x != y && (x == Some(true) || y == Some(true)) {
+            return Some("Check fire protection and other circuits separately before sharing this carrier.");
+        }
+        let (a, b) = (route_head(m, m.guid(a)), route_head(m, m.guid(b)));
+        if self.unresolved.contains_key(&a) || self.unresolved.contains_key(&b) {
+            return Some("Ring connections are incomplete; verify the cable ends before sharing a carrier.");
+        }
+        self.pairs
+            .iter()
+            .any(|&pair| pair == [a, b] || pair == [b, a])
+            .then_some("Keep the departure and return of this ring in separate carriers.")
+    }
+}
+
+/// Uncarried wires that may share one carrier: same level and mount, compatible system (an empty/default system matches
+/// any, so freshly drawn cables group), parallel axes, overlapping spans.
+fn parallel_wire_groups(m: &Model, wires: &[Id], opposed: &RingSharing) -> Vec<Vec<Id>> {
     let mut groups: Vec<Vec<Id>> = Vec::new();
     for &id in wires {
         let Some(Element::Wire(wire)) = m.elements.get(id) else { continue };
@@ -804,7 +1111,10 @@ fn parallel_wire_groups(m: &Model, wires: &[Id]) -> Vec<Vec<Id>> {
             let Some(head_geometry) = m.elements.get(group[0]).and_then(|element| m.run_geom(element)) else { continue };
             let (head_axis, _, _) = head_geometry.frame();
             if head.level != wire.level
-                || head.system != wire.system
+                || group.iter().any(|&member| opposed.reason(m, id, member).is_some())
+                || (!wire.system.is_empty() && group.iter().any(|id| {
+                    matches!(m.elements.get(*id), Some(Element::Wire(member)) if !member.system.is_empty() && member.system != wire.system)
+                }))
                 || head.mount != wire.mount
                 || view3d::dot(axis, head_axis).abs() < 1.0 - 1e-8
             {
@@ -831,7 +1141,7 @@ fn parallel_wire_groups(m: &Model, wires: &[Id]) -> Vec<Vec<Id>> {
 
 /// One carrier around a group of parallel wires: its axis on the envelope centre, its span over their common reach.
 /// A mounted carrier keeps its contact on the mounting plane. The caller restores the model when the group does not fit.
-fn group_carrier(s: &mut Session, group: &[Id], chosen: Option<&str>) -> Result<Id, String> {
+pub(super) fn group_carrier(s: &mut Session, group: &[Id], chosen: Option<&str>) -> Result<Id, String> {
     let result = cable_carrier(s, &json!({"from_wire":group[0],"type":chosen}))?;
     let carrier = result["ids"][0].as_u64().ok_or("missing created carrier")?;
     let m = s.model_mut();
@@ -898,7 +1208,7 @@ fn group_carrier(s: &mut Session, group: &[Id], chosen: Option<&str>) -> Result<
     Ok(carrier)
 }
 
-fn share_carrier(m: &mut Model, id: Id, chosen: Option<&str>) -> bool {
+fn share_carrier(m: &mut Model, id: Id, chosen: Option<&str>, opposed: &RingSharing) -> bool {
     let Some(Element::Wire(original)) = m.elements.get(id).cloned() else { return false };
     let candidates: Vec<_> = m
         .elements
@@ -913,9 +1223,9 @@ fn share_carrier(m: &mut Model, id: Id, chosen: Option<&str>) -> bool {
         .collect();
     for carrier in candidates {
         let guid = m.guid(carrier);
-        let compatible = m.elements.values().all(|element| {
+        let compatible = m.elements.iter().all(|(&member, element)| {
             !matches!(element, Element::Wire(run)
-            if run.carrier == Some(guid) && run.system != original.system)
+            if run.carrier == Some(guid) && (run.system != original.system || opposed.reason(m, id, member).is_some()))
         });
         if !compatible || !m.carrier_wire_candidates(carrier).is_ok_and(|wires| wires.contains(&id)) {
             continue;
@@ -936,12 +1246,32 @@ fn share_carrier(m: &mut Model, id: Id, chosen: Option<&str>) -> bool {
     false
 }
 
+impl Model {
+    /// Review physical candidates against the circuits already occupying this carrier.
+    pub fn carrier_attachment_conflicts(&self, carrier: Id, candidates: &[Id]) -> BTreeMap<Id, &'static str> {
+        let sharing = RingSharing::for_model(self);
+        let guid = self.guid(carrier);
+        let members: Vec<_> =
+            self.elements.iter().filter_map(|(&id, e)| matches!(e,Element::Wire(w) if w.carrier==Some(guid)).then_some(id)).collect();
+        candidates
+            .iter()
+            .filter_map(|&id| members.iter().find_map(|&other| sharing.reason(self, id, other)).map(|reason| (id, reason)))
+            .collect()
+    }
+}
+
 fn cable_carrier_candidates(s: &mut Session, p: &Value) -> R {
     let c = "cable_carrier_candidates";
     only(c, p, &["carrier"])?;
     let carrier = element_id(c, &s.model, p.get("carrier").ok_or_else(|| bad(c, "carrier is required"))?)?;
     let wires = s.model.carrier_wire_candidates(carrier)?;
-    Ok(json!({"carrier":carrier,"ambiguous":wires.len()>1,"wires":wires}))
+    let conflicts = s.model.carrier_attachment_conflicts(carrier, &wires);
+    let wires: Vec<_> = wires.into_iter().filter(|id| !conflicts.contains_key(id)).collect();
+    let mut result = json!({"carrier":carrier,"ambiguous":wires.len()>1,"wires":wires});
+    if !conflicts.is_empty() {
+        result["blocked"] = json!(conflicts.into_iter().map(|(wire, reason)| json!({"wire":wire,"reason":reason})).collect::<Vec<_>>());
+    }
+    Ok(result)
 }
 
 fn carrier_section(s: &mut Session, p: &Value) -> R {
@@ -1331,6 +1661,11 @@ pub(crate) fn wire_loses_all_devices(w: &crate::model::Run, gone: &BTreeSet<Guid
 }
 
 pub(crate) fn electrical_after_delete(e: &Element, gone: &BTreeSet<Guid>) -> Option<Element> {
+    if let Element::ElectricalNode(node) = e
+        && e.refers_to(gone)
+    {
+        return Some(Element::ElectricalNode(node.without(gone)));
+    }
     if let Element::Link(link) = e
         && e.refs().iter().any(|id| gone.contains(id))
     {
@@ -1368,6 +1703,9 @@ pub(crate) fn electrical_after_delete(e: &Element, gone: &BTreeSet<Guid>) -> Opt
             predecessors.extend(
                 std::iter::once(start).chain(devices.iter().copied()).zip(devices.iter().copied()).map(|(parent, child)| (child, parent)),
             );
+        }
+        if line.ring().is_some_and(|(from, to)| gone.contains(&from) || gone.contains(&to)) {
+            line.ring_to = None;
         }
         line.devices.retain(|g| !gone.contains(g));
         for branch in &mut line.branches {
@@ -1453,7 +1791,7 @@ pub(crate) const CABLE_CARRIER: Command = edit(
          {from_wire: id|GUID, type?, placement?: centre|top|bottom, local_offset?: mm} creates a carrier around the wire's \
          physical axis and links that wire in one undo step, preserving the wire's heights and slope. A mounted wire transfers \
          its support to the carrier and requires centre placement and zero lateral offset. Placement and lateral \
-         offset must fit the section; already linked wires and owned equipment feeders are refused. Use mount: {host: id|GUID, face} with points to create a supported contact line. {from_wires: {level?: name|id|GUID}, type?: carrier type name} applies centre placement to all uncarried main wires on the given level, or throughout the project if level is omitted",
+         offset must fit the section; already linked wires and owned equipment feeders are refused. Use mount: {host: id|GUID, face} with points to create a supported contact line. {from_wires: {level?: name|id|GUID}, type?: carrier type name} applies centre placement to all uncarried main wires on the given level, or throughout the project if level is omitted. {share_wire: id|GUID, type?: carrier type name} shares one freshly placed wire with its parallel uncarried partners or an existing fitting carrier, keeping the fill rules, and never lays a carrier for a lone wire",
     cable_carrier,
 );
 pub(crate) const WIRE: Command = edit(
@@ -1463,7 +1801,7 @@ pub(crate) const WIRE: Command = edit(
     "{points: [[x,y],…], closed?, type?, level?, offset?, end_offset?, justify?: top|centre|bottom, system?, source?, devices?: [id,…], cable?, reserve?, along_walls?, carrier?, local_offset?} a wire (the one \
          physical and logical cable) for each segment of the points, as `pipe` lays them: round, `width` its outside diameter; `system` \
          names its circuit or shield; `source` and `devices` give the panel-to-device loop it carries; `carrier` is the cable carrier it runs in. \
-         Optional `start_connection: {device: id|GUID, point: [x,y,z]}` connects equipment at a local point to the first segment, `end_connection` likewise to the last segment's far end; mount: {host: id|GUID, face} defines a supported contact line as for cable_carrier",
+         Alternatively {in_carrier: id|GUID, entry?: mm from start, exit?: mm from start, type?, system?, cable?, reserve?, route?, compartment?, continue_at_entry?} draws directly along the selected carrier axis. Optional `start_connection: {device: id|GUID, point: [x,y,z]}` connects equipment at a local point to the first segment, `end_connection` likewise to the last segment's far end; mount: {host: id|GUID, face} defines a supported contact line as for cable_carrier",
     wire,
 );
 pub(crate) const ELECTRICAL_TERMINAL: Command = edit(
@@ -1477,14 +1815,14 @@ pub(crate) const ELECTRICAL_LINE: Command = edit(
     "electrical_line",
     "Electrical Line",
     &[],
-    "{source:id|GUID, devices:[id|GUID,…], branches?:[{from:id|GUID,devices:[id|GUID,…]}], segments?:[wire id|GUID,…], terminals?:[terminal id|GUID,…], system?:string, profile?:sps|soue_light|soue_sound|soue_voice|sot|skud|ots|mgn, mark_prefix?:string} create a line from its source and ordered devices",
+    "{source:id|GUID, devices:[id|GUID,…], branches?:[{from:id|GUID,devices:[id|GUID,…]}], segments?:[wire id|GUID,…], terminals?:[terminal id|GUID,…], system?:string, profile?:sps|soue_light|soue_sound|soue_voice|sot|skud|ots|mgn, mark_prefix?:string, diagram_color?:[r,g,b]|null, ugo_color?:[r,g,b]|null, ring_to?:source or earlier trunk device id|GUID|null} create a line from its source and ordered devices",
     electrical_line,
 );
 pub(crate) const ELECTRICAL_LINE_EDIT: Command = edit(
     "electrical_line_edit",
     "Edit Electrical Line",
     &[],
-    "{id:id|GUID, devices?:[id|GUID,…], branches?:[{from:id|GUID,devices:[id|GUID,…]}], segments?:[wire id|GUID,…], terminals?:[terminal id|GUID,…], system?:string, profile?:sps|soue_light|soue_sound|soue_voice|sot|skud|ots|mgn, mark_prefix?:string} update the supplied properties and recalculate automatic marks",
+    "{id:id|GUID, devices?:[id|GUID,…], branches?:[{from:id|GUID,devices:[id|GUID,…]}], segments?:[wire id|GUID,…], terminals?:[terminal id|GUID,…], system?:string, profile?:sps|soue_light|soue_sound|soue_voice|sot|skud|ots|mgn, mark_prefix?:string, diagram_color?:[r,g,b]|null, ugo_color?:[r,g,b]|null, ring_to?:source or earlier trunk device id|GUID|null} update the supplied properties and recalculate automatic marks",
     electrical_line_edit,
 );
 pub(crate) const ELECTRICAL_LINE_INSPECT: Command = other(
@@ -1509,7 +1847,7 @@ pub(crate) const FIRE_ISOLATOR: Command = edit(
 pub(crate) const CABLE_JOURNAL: Command = other(
     "cable_journal",
     "Cable Journal",
-    "{id:line id|GUID, mode?:segments|line} measured cable lengths in mm including owned leads and reserve",
+    "{id?: line id|GUID or level name|id|GUID, scope?: line|level|project, mode?: segments|line} measured cable lengths in mm including owned leads and reserve; level and project include system, OKL and physical carrier metres",
     cable_journal,
 );
 pub(crate) const ELECTRICAL_LINE_MARK: Command = edit(
@@ -1546,6 +1884,13 @@ pub(crate) const WIRE_CONNECT: Command = edit(
 #[serde(deny_unknown_fields)]
 pub struct ElectricalLine {
     pub source: Guid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagram_color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ugo_color: Option<[u8; 3]>,
+    /// Explicit logical connection from the last trunk device to this earlier node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_to: Option<Guid>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1586,6 +1931,8 @@ pub struct ElectricalTerminal {
     pub load_ma: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_ma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_port: Option<super::sks::NetworkPort>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1596,6 +1943,16 @@ pub struct ElectricalMark {
 }
 
 impl ElectricalLine {
+    pub(crate) fn ring(&self) -> Option<(Guid, Guid)> {
+        let (&from, earlier) = self.devices.split_last()?;
+        let to = self.ring_to?;
+        (to == self.source || earlier.contains(&to)).then_some((from, to))
+    }
+
+    pub(crate) fn structural_color(&self) -> Option<[u8; 3]> {
+        self.diagram_color.or_else(|| self.system_profile().and_then(super::systems::System::ugo_color))
+    }
+
     pub fn system_profile(&self) -> Option<super::systems::System> {
         self.profile.or_else(|| super::systems::System::named(&self.system))
     }
@@ -1685,6 +2042,9 @@ pub(super) fn check(m: &Model) -> Result<(), String> {
         {
             return Err("Electrical line needs distinct placed components as source and devices".into());
         }
+        if line.ring_to.is_some_and(|_| line.ring().is_none()) {
+            return Err("Electrical line ring must return from the trunk end to the source or an earlier trunk device".into());
+        }
         if line.order(m).len() != devices.len() {
             return Err("Electrical line branches must connect to the source without cycles".into());
         }
@@ -1753,6 +2113,7 @@ macro_rules! visit_line {
         let f = $f;
                 for terminal in & $($m)? line.terminals { f(terminal); }
                 f(& $($m)? line.source);
+                if let Some(to) = & $($m)? line.ring_to { f(to); }
                 for device in & $($m)? line.devices { f(device); }
                 for branch in & $($m)? line.branches {
                     f(& $($m)? branch.from);

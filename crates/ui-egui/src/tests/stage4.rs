@@ -1347,3 +1347,25 @@ fn equipment_height_by_bottom_survives_the_settings_file() {
     restored.use_settings(path);
     assert!(restored.height_by_bottom);
 }
+
+#[test]
+fn a_detector_clicked_on_a_wall_in_3d_fits_its_mounting_base_to_the_face() {
+    let mut h = app(r#"wall {"points":[[0,0],[8000,0]],"height":3000}"#);
+    press(&mut h, "Default 3D View");
+    h.state_mut().set_tool(Tool::Component);
+    h.state_mut().component = Some(("Smoke Detector".into(), "3000".into()));
+    h.state_mut().height_by_bottom = true;
+    h.run();
+    press(&mut h, "Place on Face");
+    stage4_click_world(&mut h, [4000.0, -100.0, 2200.0], true);
+    let id = ids(&h, "component")[0];
+    let model = &h.state().session.model;
+    let Some(Element::Component(c)) = model.elements.get(id) else { panic!("expected smoke detector") };
+    assert!(c.mount.is_some());
+    let pieces = model.component_pieces(c);
+    let bottom = pieces.iter().map(|piece| piece.bottom).min_by(f64::total_cmp).unwrap();
+    assert!((bottom - 2200.0).abs() < 15.0, "wall-mounted bottom: {bottom}");
+    let points: Vec<_> = pieces.iter().flat_map(|piece| piece.tris.iter().flatten()).collect();
+    assert!(points.iter().all(|p| p[1] <= -100.0 + 0.001));
+    assert!(points.iter().any(|p| p[1] < -110.0));
+}

@@ -13,7 +13,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::{
-    P3, Scene, ShapeKey, Span, Tri, bounds, corner_normals, layered, local_curves, painted, rules_of, skins_for, solids_in, whole_model,
+    P3, Scene, ShapeKey, Span, Tri, Tris, bounds, corner_normals, layered, local_curves, painted, rules_of, skins_for, solids_in,
+    whole_model,
 };
 use crate::component_geometry::ComponentInstance;
 use crate::ids::Changed;
@@ -51,7 +52,7 @@ impl Scene {
             return Made::Whole;
         }
         let (old, new) = (before.lookup(), after.lookup());
-        let index = crate::walls::Index::new(after);
+        let index = after.wall_index();
         let thickest =
             [before, after].iter().flat_map(|m| m.types.wall.values().map(|t| t.thickness)).filter(|t| t.is_finite()).fold(0.0, f64::max);
         // What the scene draws that has no triangles yet: what touches it may give it some.
@@ -92,7 +93,7 @@ impl Scene {
             for id in wanted.iter().filter(|id| !made.contains_key(id)) {
                 let own = tris.get(id).map(Vec::as_slice).unwrap_or_default();
                 let was = self.span(*id).and_then(|s| self.tris.get(s.at.clone())).unwrap_or_default();
-                if changed.contains(id) || own != was {
+                if changed.contains(id) || own != was.as_ref() {
                     regions.extend(self.span(*id).map(|s| s.bounds));
                     regions.extend(bounds(own.iter().flat_map(|t| t.p)));
                     regions.extend(shaft_reach(before, *id));
@@ -136,13 +137,14 @@ impl Scene {
         let mut table = self.table.clone();
         let n = self.tris.len() + made.values().map(Vec::len).sum::<usize>();
         let mut out = Parts {
-            tris: Vec::with_capacity(n),
+            tris: Tris::default(),
             planes: Vec::with_capacity(n),
             smooth: Vec::with_capacity(n),
             faces: Vec::with_capacity(n),
             placements: Vec::with_capacity(self.placements.len()),
             spans: Vec::with_capacity(self.spans.len()),
         };
+        let mut shared = super::tris::Shared::default();
         let mut keys = self.shape_keys.clone();
         let mut shapes = self.shapes.clone();
         let copies: HashMap<usize, &ComponentInstance> = self.placements.iter().map(|(at, c)| (*at, c)).collect();
@@ -152,20 +154,21 @@ impl Scene {
             }
             let start = out.tris.len();
             if let Some(own) = made.remove(id) {
-                let faces: Vec<&'static str> = own.iter().map(|t| rules.get(&t.owner).map_or("", |r| r.face(&t.p))).collect();
                 out.smooth.extend(corner_normals(&own));
-                out.planes.extend(own.iter().map(|t| table.assign(t)));
-                out.faces.extend(faces);
-                out.tris.extend(own);
-                let own = out.tris.get(start..).unwrap_or_default();
+                out.planes.extend(own.iter().map(|t| super::plane_number(table.assign(t))));
+                out.faces
+                    .extend(own.iter().map(|t| rules.get(&t.owner).map_or(super::FaceName::None, |r| super::FaceName::of(r.face(&t.p)))));
                 if let Some(copy) = copy_of(after, *id, e, &mut keys, &mut shapes)
-                    && shapes.get(copy.shape).is_some_and(|local| placed(local, &copy, own))
+                    && let Some(local) = shapes.get(copy.shape).filter(|local| placed(local, &copy, &own))
                 {
+                    out.tris.extend_placed(&own, copy, local, &mut shared);
                     out.placements.push((start, copy));
+                } else {
+                    out.tris.extend(own);
                 }
             } else if let Some(span) = self.span(*id) {
                 let at = span.at.clone();
-                out.tris.extend_from_slice(self.tris.get(at.clone())?);
+                out.tris.extend_from(&self.tris, at.clone());
                 out.planes.extend_from_slice(self.planes.get(at.clone())?);
                 out.smooth.extend_from_slice(self.smooth.get(at.clone())?);
                 out.faces.extend_from_slice(self.faces.get(at.clone())?);
@@ -177,7 +180,7 @@ impl Scene {
             }
             let end = out.tris.len();
             if end > start {
-                let bounds = bounds(out.tris[start..end].iter().flat_map(|t| t.p)).unwrap_or_default();
+                let bounds = bounds(out.tris.get(start..end)?.iter().flat_map(|t| t.p)).unwrap_or_default();
                 out.spans.push(Span { id: *id, at: start..end, bounds });
             }
         }
@@ -277,10 +280,10 @@ enum Made {
 /// A scene's lists, gathered element by element.
 #[derive(Default)]
 struct Parts {
-    tris: Vec<Tri>,
-    planes: Vec<usize>,
+    tris: Tris,
+    planes: Vec<u32>,
     smooth: Vec<Option<Arc<[P3; 3]>>>,
-    faces: Vec<&'static str>,
+    faces: Vec<super::FaceName>,
     placements: Vec<(usize, ComponentInstance)>,
     spans: Vec<Span>,
 }
@@ -411,7 +414,7 @@ mod tests {
     fn same(a: &Scene, b: &Scene, what: &str) {
         let differ: Vec<(Id, usize, usize)> = {
             let ids: BTreeSet<Id> = a.spans.iter().chain(&b.spans).map(|s| s.id).collect();
-            fn own(x: &Scene, id: Id) -> &[Tri] {
+            fn own(x: &Scene, id: Id) -> std::borrow::Cow<'_, [Tri]> {
                 x.span(id).and_then(|s| x.tris.get(s.at.clone())).unwrap_or_default()
             }
             ids.into_iter().filter(|id| own(a, *id) != own(b, *id)).map(|id| (id, own(a, id).len(), own(b, id).len())).collect()
@@ -421,7 +424,9 @@ mod tests {
                 let (x, y) = (a.span(*id), b.span(*id));
                 eprintln!("{id}: {x:?} {y:?}");
                 if let (Some(x), Some(y)) = (x, y) {
-                    for (p, q) in a.tris[x.at.clone()].iter().zip(&b.tris[y.at.clone()]) {
+                    for (p, q) in
+                        a.tris.get(x.at.clone()).unwrap_or_default().iter().zip(b.tris.get(y.at.clone()).unwrap_or_default().iter())
+                    {
                         if p != q {
                             eprintln!("  {p:?}\n  {q:?}");
                             break;
@@ -446,7 +451,7 @@ mod tests {
             assert_eq!((i, c.owner, c.at, c.axes), (j, d.owner, d.at, d.axes), "{what}: a copy");
             assert_eq!(a.shapes.get(c.shape), b.shapes.get(d.shape), "{what}: a copy's shape");
         }
-        for t in &b.tris {
+        for t in b.tris.iter() {
             let k = t.texture() as usize;
             assert_eq!(a.skins.get(k).is_some_and(Option::is_some), b.skins.get(k).is_some_and(Option::is_some), "{what}: texture {k}");
         }

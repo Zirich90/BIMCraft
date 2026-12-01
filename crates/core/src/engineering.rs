@@ -39,7 +39,9 @@ pub fn system_of_category(category: Category) -> Option<System> {
         | Category::Earthing
         | Category::InspectionBox
         | Category::Lighting => Some(System::Electrical),
-        Category::DataOutlet | Category::VoiceOutlet | Category::PatchPanel | Category::Rack => Some(System::Data),
+        Category::DataOutlet | Category::VoiceOutlet | Category::PatchPanel | Category::NetworkSwitch | Category::Rack => {
+            Some(System::Data)
+        }
         Category::AlarmPanel
         | Category::SmokeDetector
         | Category::HeatDetector

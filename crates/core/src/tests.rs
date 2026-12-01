@@ -3217,6 +3217,48 @@ fn text_notes_go_in_plans_sections_and_sheets() {
 }
 
 #[test]
+fn annotation_symbols_keep_their_view_and_paper_size() {
+    let mut s = Session::new();
+    house(&mut s);
+    run(
+        &mut s,
+        "family",
+        json!({"name": "Alarm symbol", "category": "annotation", "types": {"Standard": {}},
+        "symbols": [{"line": [[0, 0], [4, 2]]}]}),
+    );
+    let plan = 100000;
+    let p = run(&mut s, "annotation", json!({"family": "Alarm symbol", "view": plan, "at": [2000, 3000]}));
+    let id = p["id"].as_u64().unwrap();
+    assert_eq!(p["size"], json!([4.0, 2.0]));
+    assert_eq!(element(&mut s, id)["size_model"], json!([400.0, 200.0]));
+    assert!(crate::render::plan(&s.model, plan, 800, 600).owners.contains(&Some(id)));
+    assert!(!crate::render::plan(&s.model, 100001, 800, 600).owners.contains(&Some(id)));
+    run(&mut s, "scale", json!({"view": plan, "scale": 50}));
+    assert_eq!(element(&mut s, id)["size_model"], json!([200.0, 100.0]));
+    let guid = s.model.guid(id);
+    run(&mut s, "move", json!({"ids": [id], "by": [500, 0]}));
+    assert_eq!(element(&mut s, id)["at"], json!([2500.0, 3000.0]));
+    run(&mut s, "undo", json!({}));
+    assert_eq!(element(&mut s, id)["at"], json!([2000.0, 3000.0]));
+
+    let sheet = run(&mut s, "sheet", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "place", json!({"sheet": sheet, "view": plan}));
+    let p = run(&mut s, "annotation", json!({"family": "Alarm symbol", "sheet": sheet, "at": [30, 40]}));
+    let on_sheet = p["id"].as_u64().unwrap();
+    assert_eq!(element(&mut s, on_sheet)["size_model"], json!([4.0, 2.0]));
+    assert!(crate::sheet::draw(&s.model, sheet).unwrap().owners.contains(&Some(on_sheet)));
+    let text = s.model.to_json().unwrap();
+    let (loaded, skipped) = Model::read(&text).unwrap();
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(loaded.guid(id), guid);
+    assert_eq!(loaded.annotation_plan(loaded.elements.get(id).unwrap()), Some(loaded.guid(plan)));
+    let path = temp("annotations.pdf");
+    run(&mut s, "save", json!({"path": path}));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn dimensions_measure_to_wall_ends_and_openings() {
     let mut s = Session::new();
     let ids = house(&mut s);
@@ -6528,21 +6570,19 @@ fn a_file_from_before_guids_opens_with_guids_and_six_digit_ids() {
 }
 
 #[test]
-fn a_file_of_the_family_editors_unreleased_formats_29_to_32_is_refused_as_newer() {
-    // The Family Editor took the format from 17 to 32 a step at a time before it was released, and none of that was. 0.12's
-    // format is 20, which the fork reads as its own 28 (the low-voltage steps 21 to 28), so a file of those builds stamped 20
-    // opens as one of 0.12's, and 29 to 32 are refused as any newer file is.
+fn a_file_above_the_current_format_is_refused_as_newer() {
     use crate::model::{FORMAT, Model};
-    assert_eq!(FORMAT, 28);
     let mut s = Session::new();
     house(&mut s);
     let v = serde_json::to_value(&*s.model).unwrap();
-    for old in 29..=32 {
+    for old in [FORMAT + 1, FORMAT + 3] {
         let mut was = v.clone();
         was["format"] = json!(old);
         let e = Model::read(&was.to_string()).unwrap_err();
         assert!(
-            e.contains("saved by a newer BIMCraft") && e.contains(&format!("file format {old}")) && e.contains("reads up to 28"),
+            e.contains("saved by a newer BIMCraft")
+                && e.contains(&format!("file format {old}"))
+                && e.contains(&format!("reads up to {FORMAT}")),
             "{old}: {e}"
         );
     }

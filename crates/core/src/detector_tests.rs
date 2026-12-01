@@ -1351,3 +1351,35 @@ fn sp484_high_heat_requires_a_supported_class_and_temperature_evidence() {
     assert_eq!(result["ids"], placed["ids"]);
     assert_eq!(result["changed"].as_array().unwrap().len(), placed["ids"].as_array().unwrap().len());
 }
+
+#[test]
+fn round_detectors_mount_their_base_to_either_side_of_a_rotated_wall() {
+    let mut s = Session::new();
+    let wall = run(&mut s, "wall", json!({"points":[[1000,2000],[5000,5000]],"height":3000}))["ids"][0].as_u64().unwrap();
+    let host = s.model.guid(wall);
+    for (family, face) in [("Smoke Detector", "exterior"), ("Heat Detector", "interior")] {
+        let mount = crate::model::RunMount { host, face: face.into() };
+        let (origin, tangent, normal) = s.model.run_mount_frame(&mount).unwrap();
+        let contact = crate::view3d::add(crate::view3d::add(origin, crate::view3d::mul(tangent, 1800.0)), [0.0, 0.0, 2200.0]);
+        let placed = run(&mut s, "component", json!({"family":family,"at":[contact[0],contact[1]],"offset":-800.0,"mount":mount}));
+        let id = placed["id"].as_u64().unwrap();
+        let Some(Element::Component(detector)) = s.model.elements.get(id) else { panic!("missing detector") };
+        let pose = s.model.component_placement(detector);
+        assert!(!pose.upright);
+        let base = [0.0, 0.0, s.model.component_contact_height(detector, "bottom")];
+        for point in [pose.place(base), s.model.fixed_wire_contact(detector, base)] {
+            let [x, y, z] = crate::view3d::sub(point, contact);
+            assert!(x.hypot(y).hypot(z) < 1e-6, "{point:?} != {contact:?}");
+        }
+        let distances: Vec<_> = s
+            .model
+            .component_pieces(detector)
+            .iter()
+            .flat_map(|piece| piece.tris.iter().flatten())
+            .map(|&point| crate::view3d::dot(crate::view3d::sub(point, contact), normal))
+            .collect();
+        assert!(distances.iter().all(|&d| d >= -1e-6));
+        assert!(distances.iter().any(|&d| d > 10.0));
+    }
+    assert_eq!(s.model.check(), Ok(()));
+}

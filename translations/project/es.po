@@ -16,7 +16,7 @@ msgstr "Terminal aéreo"
 msgid "Area"
 msgstr "Área"
 
-#: crates/core/src/family.rs:3330
+#: crates/core/src/family.rs:3333
 msgid "Arm Width"
 msgstr "Ancho del brazo"
 
@@ -24,15 +24,15 @@ msgstr "Ancho del brazo"
 msgid "Article"
 msgstr ""
 
-#: crates/core/src/family.rs:3374
+#: crates/core/src/family.rs:3377
 msgid "Base Cabinet"
 msgstr "Mueble bajo"
 
-#: crates/core/src/family.rs:3428
+#: crates/core/src/family.rs:3431
 msgid "Bathtub"
 msgstr "Bañera"
 
-#: crates/core/src/family.rs:3315
+#: crates/core/src/family.rs:3318
 msgid "Bed"
 msgstr "Cama"
 
@@ -52,12 +52,12 @@ msgstr "Ladrillo 225 x 75"
 msgid "Cable"
 msgstr ""
 
-#: crates/core/src/commands.rs:5851
-#: crates/core/src/fixtures.rs:589
+#: crates/core/src/commands.rs:5864
+#: crates/core/src/fixtures.rs:600
 msgid "Camera"
 msgstr "Cámara"
 
-#: crates/core/src/family.rs:3617
+#: crates/core/src/family.rs:3620
 msgid "Casement Window"
 msgstr "Ventana abatible"
 
@@ -69,11 +69,11 @@ msgstr ""
 msgid "Ceiling Luminaire"
 msgstr "Luminaria de techo"
 
-#: crates/core/src/render.rs:3770
+#: crates/core/src/render.rs:3787
 msgid "Ceiling Plan"
 msgstr "Plano de cielo raso"
 
-#: crates/core/src/fixtures.rs:564
+#: crates/core/src/fixtures.rs:575
 msgid "Ceiling Speaker"
 msgstr ""
 
@@ -89,7 +89,7 @@ msgstr "Líneas de eje"
 msgid "Ceramic tile"
 msgstr "Baldosa cerámica"
 
-#: crates/core/src/family.rs:3300
+#: crates/core/src/family.rs:3303
 msgid "Chair"
 msgstr "Silla"
 
@@ -99,7 +99,7 @@ msgstr "Silla"
 msgid "Classification"
 msgstr ""
 
-#: crates/core/src/family.rs:3239
+#: crates/core/src/family.rs:3242
 msgid "Concrete"
 msgstr "Hormigón"
 
@@ -120,7 +120,7 @@ msgstr ""
 msgid "Copper"
 msgstr "Cobre"
 
-#: crates/core/src/commands.rs:2059
+#: crates/core/src/commands.rs:2065
 msgid "Copy"
 msgstr "Copia"
 
@@ -132,7 +132,7 @@ msgstr "Recuento"
 msgid "Crosshatch"
 msgstr "Sombreado cruzado"
 
-#: crates/core/src/render.rs:4775
+#: crates/core/src/render.rs:4792
 msgid "DN"
 msgstr "BAJA"
 
@@ -144,7 +144,7 @@ msgstr "Trazos"
 msgid "Dash Dot"
 msgstr "Trazo y punto"
 
-#: crates/core/src/fixtures.rs:469
+#: crates/core/src/fixtures.rs:470
 msgid "Data Outlet"
 msgstr "Punto de datos"
 
@@ -153,11 +153,11 @@ msgstr "Punto de datos"
 msgid "Demand Factor"
 msgstr ""
 
-#: crates/core/src/commands.rs:13687
+#: crates/core/src/commands.rs:13700
 msgid "Dependent"
 msgstr "Dependiente"
 
-#: crates/core/src/family.rs:3237
+#: crates/core/src/family.rs:3240
 msgid "Depth"
 msgstr "Profundidad"
 
@@ -167,7 +167,7 @@ msgstr "Profundidad"
 msgid "Description"
 msgstr ""
 
-#: crates/core/src/family.rs:3346
+#: crates/core/src/family.rs:3349
 msgid "Desk"
 msgstr "Escritorio"
 
@@ -208,7 +208,7 @@ msgstr "Tabla de puertas"
 msgid "Dot"
 msgstr "Puntos"
 
-#: crates/core/src/family.rs:3524
+#: crates/core/src/family.rs:3527
 msgid "Double Door"
 msgstr "Puerta doble"
 
@@ -232,7 +232,7 @@ msgstr "Este"
 msgid "Elbow 90"
 msgstr "Codo 90"
 
-#: crates/core/src/graphics.rs:998
+#: crates/core/src/graphics.rs:1006
 msgid "Electrical Ceiling"
 msgstr "Cielo raso eléctrico"
 
@@ -241,7 +241,7 @@ msgstr "Cielo raso eléctrico"
 msgid "Electrical Equipment and Material Specification"
 msgstr ""
 
-#: crates/core/src/graphics.rs:997
+#: crates/core/src/graphics.rs:1004
 msgid "Electrical Lighting"
 msgstr "Iluminación eléctrica"
 
@@ -249,13 +249,13 @@ msgstr "Iluminación eléctrica"
 msgid "Electrical Line Diagram"
 msgstr ""
 
-#: crates/core/src/graphics.rs:996
+#: crates/core/src/graphics.rs:1003
 msgid "Electrical Power"
 msgstr "Fuerza eléctrica"
 
-#: crates/core/src/commands.rs:13434
-#: crates/core/src/commands.rs:13449
-#: crates/core/src/commands.rs:18054
+#: crates/core/src/commands.rs:13447
+#: crates/core/src/commands.rs:13462
+#: crates/core/src/commands.rs:18067
 msgid "Elevation"
 msgstr "Elevación"
 
@@ -272,11 +272,11 @@ msgstr ""
 msgid "Existing"
 msgstr "Existente"
 
-#: crates/core/src/fixtures.rs:587
+#: crates/core/src/fixtures.rs:598
 msgid "Exit Sign"
 msgstr ""
 
-#: crates/core/src/family.rs:3239
+#: crates/core/src/family.rs:3242
 msgid "Fabric"
 msgstr "Tela"
 
@@ -284,7 +284,7 @@ msgstr "Tela"
 msgid "Family"
 msgstr "Familia"
 
-#: crates/core/src/fixtures.rs:542
+#: crates/core/src/fixtures.rs:553
 msgid "Fire Alarm Panel"
 msgstr ""
 
@@ -292,7 +292,7 @@ msgstr ""
 msgid "Fixed"
 msgstr "Fija"
 
-#: crates/core/src/family.rs:3592
+#: crates/core/src/family.rs:3595
 msgid "Fixed Window"
 msgstr "Ventana fija"
 
@@ -308,15 +308,15 @@ msgstr "Tabla de pisos"
 msgid "Folding"
 msgstr "Plegable"
 
-#: crates/core/src/family.rs:3464
+#: crates/core/src/family.rs:3467
 msgid "Frame Depth"
 msgstr "Profundidad del marco"
 
-#: crates/core/src/family.rs:3466
+#: crates/core/src/family.rs:3469
 msgid "Frame Material"
 msgstr "Material del marco"
 
-#: crates/core/src/family.rs:3464
+#: crates/core/src/family.rs:3467
 msgid "Frame Width"
 msgstr "Ancho del marco"
 
@@ -324,7 +324,7 @@ msgstr "Ancho del marco"
 msgid "Gate Valve"
 msgstr "Válvula de compuerta"
 
-#: crates/core/src/family.rs:3466
+#: crates/core/src/family.rs:3469
 #: crates/core/src/view3d.rs:1315
 msgid "Glass"
 msgstr "Vidrio"
@@ -341,15 +341,15 @@ msgstr "Placa de yeso"
 msgid "Hairline"
 msgstr "Línea capilar"
 
-#: crates/core/src/family.rs:3308
+#: crates/core/src/family.rs:3311
 msgid "Headboard Height"
 msgstr "Altura del cabecero"
 
-#: crates/core/src/fixtures.rs:563
+#: crates/core/src/fixtures.rs:574
 msgid "Heat Detector"
 msgstr ""
 
-#: crates/core/src/family.rs:293
+#: crates/core/src/family.rs:296
 msgid "Height"
 msgstr "Altura"
 
@@ -381,23 +381,23 @@ msgstr "Interno"
 msgid "Kitchen Sink"
 msgstr "Fregadero de cocina"
 
-#: crates/core/src/family.rs:3466
+#: crates/core/src/family.rs:3469
 msgid "Leaf Material"
 msgstr "Material de la hoja"
 
-#: crates/core/src/family.rs:3464
+#: crates/core/src/family.rs:3467
 msgid "Leaf Thickness"
 msgstr "Espesor de la hoja"
 
-#: crates/core/src/family.rs:3238
+#: crates/core/src/family.rs:3241
 msgid "Leg Width"
 msgstr "Ancho de la pata"
 
-#: crates/core/src/family.rs:3237
+#: crates/core/src/family.rs:3240
 msgid "Length"
 msgstr "Longitud"
 
-#: crates/core/src/commands.rs:8427
+#: crates/core/src/commands.rs:8440
 #: crates/core/src/model.rs:4042
 msgid "Level"
 msgstr "Nivel"
@@ -430,7 +430,7 @@ msgstr "Trazo largo"
 msgid "Mains"
 msgstr ""
 
-#: crates/core/src/fixtures.rs:585
+#: crates/core/src/fixtures.rs:596
 msgid "Manual Call Point"
 msgstr ""
 
@@ -446,7 +446,7 @@ msgstr "Marca"
 msgid "Masking"
 msgstr "Máscara"
 
-#: crates/core/src/commands.rs:10889
+#: crates/core/src/commands.rs:10902
 msgid "Mass"
 msgstr "Masa"
 
@@ -466,14 +466,14 @@ msgstr "Líneas medias"
 msgid "Membrane"
 msgstr "Lámina impermeable"
 
-#: crates/core/src/commands.rs:3702
-#: crates/core/src/commands.rs:16547
-#: crates/core/src/family.rs:3466
+#: crates/core/src/commands.rs:3709
+#: crates/core/src/commands.rs:16560
+#: crates/core/src/family.rs:3469
 #: crates/core/src/model.rs:5768
 msgid "Metal"
 msgstr "Metal"
 
-#: crates/core/src/fixtures.rs:588
+#: crates/core/src/fixtures.rs:599
 msgid "Motion Detector"
 msgstr ""
 
@@ -490,6 +490,10 @@ msgstr "NO DELIMITADA"
 #: crates/core/src/schedule.rs:518
 msgid "Name"
 msgstr "Nombre"
+
+#: crates/core/src/fixtures.rs:501
+msgid "Network Switch"
+msgstr ""
 
 #: crates/core/src/phasing.rs:117
 msgid "New Construction"
@@ -535,7 +539,7 @@ msgstr "PVC"
 msgid "Panel"
 msgstr ""
 
-#: crates/core/src/fixtures.rs:490
+#: crates/core/src/fixtures.rs:491
 msgid "Patch Panel"
 msgstr "Panel de parcheo"
 
@@ -581,7 +585,7 @@ msgstr "Enlucido"
 msgid "Poles"
 msgstr ""
 
-#: crates/core/src/family.rs:3239
+#: crates/core/src/family.rs:3242
 msgid "Porcelain"
 msgstr "Porcelana"
 
@@ -593,11 +597,11 @@ msgstr ""
 msgid "Profile"
 msgstr ""
 
-#: crates/core/src/commands.rs:3982
+#: crates/core/src/commands.rs:3989
 msgid "Project"
 msgstr "Proyecto"
 
-#: crates/core/src/commands.rs:9158
+#: crates/core/src/commands.rs:9171
 msgid "Property Line"
 msgstr ""
 
@@ -609,7 +613,7 @@ msgstr ""
 msgid "REDUNDANT"
 msgstr "REDUNDANTE"
 
-#: crates/core/src/family.rs:174
+#: crates/core/src/family.rs:177
 msgid "Rack"
 msgstr "Rack"
 
@@ -633,7 +637,7 @@ msgstr ""
 msgid "Roof tiles"
 msgstr "Tejas"
 
-#: crates/core/src/commands.rs:11114
+#: crates/core/src/commands.rs:11127
 msgid "Room"
 msgstr "Habitación"
 
@@ -665,12 +669,12 @@ msgstr "Arena"
 msgid "Screed"
 msgstr "Recrecido"
 
-#: crates/core/src/family.rs:3238
+#: crates/core/src/family.rs:3241
 msgid "Seat Height"
 msgstr "Altura del asiento"
 
-#: crates/core/src/commands.rs:13369
-#: crates/core/src/commands.rs:18053
+#: crates/core/src/commands.rs:13382
+#: crates/core/src/commands.rs:18066
 msgid "Section"
 msgstr "Sección"
 
@@ -726,7 +730,7 @@ msgstr "Ducha"
 msgid "Sill"
 msgstr "Antepecho"
 
-#: crates/core/src/family.rs:3502
+#: crates/core/src/family.rs:3505
 msgid "Single Door"
 msgstr "Puerta simple"
 
@@ -734,11 +738,11 @@ msgstr "Puerta simple"
 msgid "Sliding"
 msgstr "Corredera"
 
-#: crates/core/src/family.rs:3551
+#: crates/core/src/family.rs:3554
 msgid "Sliding Door"
 msgstr "Puerta corredera"
 
-#: crates/core/src/family.rs:3648
+#: crates/core/src/family.rs:3651
 msgid "Sliding Window"
 msgstr "Ventana corredera"
 
@@ -751,11 +755,11 @@ msgstr "Pendiente"
 msgid "Slot"
 msgstr ""
 
-#: crates/core/src/fixtures.rs:562
+#: crates/core/src/fixtures.rs:573
 msgid "Smoke Detector"
 msgstr ""
 
-#: crates/core/src/family.rs:3332
+#: crates/core/src/family.rs:3335
 msgid "Sofa"
 msgstr "Sofá"
 
@@ -767,7 +771,7 @@ msgstr "Negro sólido"
 msgid "Solid fill"
 msgstr "Relleno sólido"
 
-#: crates/core/src/fixtures.rs:586
+#: crates/core/src/fixtures.rs:597
 msgid "Sounder"
 msgstr ""
 
@@ -787,7 +791,7 @@ msgstr ""
 msgid "Spare"
 msgstr ""
 
-#: crates/core/src/commands.rs:15814
+#: crates/core/src/commands.rs:15827
 msgid "Specification Items"
 msgstr ""
 
@@ -803,7 +807,7 @@ msgstr "Interruptor"
 msgid "System"
 msgstr ""
 
-#: crates/core/src/family.rs:3279
+#: crates/core/src/family.rs:3282
 msgid "Table"
 msgstr "Mesa"
 
@@ -811,7 +815,7 @@ msgstr "Mesa"
 msgid "Tee"
 msgstr "Te"
 
-#: crates/core/src/family.rs:3238
+#: crates/core/src/family.rs:3241
 msgid "Thickness"
 msgstr "Espesor"
 
@@ -827,7 +831,7 @@ msgstr "Tomacorriente trifásico"
 msgid "Tile 300"
 msgstr "Baldosa 300"
 
-#: crates/core/src/family.rs:3239
+#: crates/core/src/family.rs:3242
 msgid "Timber"
 msgstr "Madera"
 
@@ -848,7 +852,7 @@ msgstr ""
 msgid "Type"
 msgstr "Tipo"
 
-#: crates/core/src/render.rs:4775
+#: crates/core/src/render.rs:4792
 msgid "UP"
 msgstr "SUBE"
 
@@ -864,7 +868,7 @@ msgstr ""
 msgid "Unit"
 msgstr ""
 
-#: crates/core/src/commands.rs:13858
+#: crates/core/src/commands.rs:13871
 msgid "Unnamed"
 msgstr "Sin nombre"
 
@@ -876,7 +880,7 @@ msgstr ""
 msgid "Vertical"
 msgstr "Vertical"
 
-#: crates/core/src/fixtures.rs:479
+#: crates/core/src/fixtures.rs:480
 msgid "Voice Outlet"
 msgstr "Punto de voz"
 
@@ -889,7 +893,7 @@ msgstr ""
 msgid "Volume"
 msgstr "Volumen"
 
-#: crates/core/src/family.rs:3388
+#: crates/core/src/family.rs:3391
 msgid "WC"
 msgstr "Inodoro"
 
@@ -901,11 +905,11 @@ msgstr "Muro"
 msgid "Wall Schedule"
 msgstr "Tabla de muros"
 
-#: crates/core/src/family.rs:3360
+#: crates/core/src/family.rs:3363
 msgid "Wardrobe"
 msgstr "Armario"
 
-#: crates/core/src/family.rs:3407
+#: crates/core/src/family.rs:3410
 msgid "Washbasin"
 msgstr "Lavabo"
 
@@ -926,7 +930,7 @@ msgstr "Oeste"
 msgid "Wide Lines"
 msgstr "Líneas gruesas"
 
-#: crates/core/src/family.rs:292
+#: crates/core/src/family.rs:295
 msgid "Width"
 msgstr "Ancho"
 
@@ -934,7 +938,7 @@ msgstr "Ancho"
 msgid "Window Schedule"
 msgstr "Tabla de ventanas"
 
-#: crates/core/src/family.rs:3372
+#: crates/core/src/family.rs:3375
 msgid "Worktop"
 msgstr "Encimera"
 
@@ -954,3 +958,40 @@ msgstr "aseo"
 msgid "wc"
 msgstr "sanitario"
 
+#: crates/core/src/low_voltage/coverage.rs:10
+msgid "Coverage Range"
+msgstr "Alcance de cobertura"
+
+#: crates/core/src/low_voltage/coverage.rs:11
+msgid "Horizontal Field of View"
+msgstr "Campo de visión horizontal"
+
+msgid "Video Recorder"
+msgstr ""
+
+msgid "Door Controller"
+msgstr ""
+
+msgid "Card Reader"
+msgstr ""
+
+msgid "Electric Lock"
+msgstr ""
+
+msgid "Request to Exit Button"
+msgstr ""
+
+msgid "Intrusion Control Panel"
+msgstr ""
+
+msgid "Magnetic Door Contact"
+msgstr ""
+
+msgid "Voice Evacuation Amplifier"
+msgstr ""
+
+msgid "Accessible Call Station"
+msgstr ""
+
+msgid "Emergency Communication Station"
+msgstr ""

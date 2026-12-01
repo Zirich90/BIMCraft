@@ -44,7 +44,7 @@ fn run() -> Result<(), String> {
             "--report" => report_path = Some(value),
             "--storeys" => storeys = Some(value.parse::<u32>().map_err(|e| format!("storeys: {e}"))?),
             "--fixture" => fixture = value.clone(),
-            // Steps to leave out, by name (inspect, rooms, plan, scene, sections, ifc, reopen): what doesn't finish at a size.
+            // Steps to leave out: inspect, rooms, plan, scene, sections, ifc, reopen, after_edit.
             "--skip" => skip = value.split(',').map(str::to_string).collect(),
             "--rooms" => room_sample = value.parse().map_err(|e| format!("rooms: {e}"))?,
             // The tower with its plans detailed: about 2,000 2D elements a storey.
@@ -135,16 +135,10 @@ fn run() -> Result<(), String> {
             let (mut edits, mut undos) = (Vec::new(), Vec::new());
             // A wall slides along itself, its doors with it: the walls joined to its ends stretch along their own lines,
             // so they stay parallel to the walls dimensions measure them with (moved across, the corner walls would turn).
-            let by = match s.model.elements.get(id) {
-                Some(Element::Wall(w)) => {
-                    let d = (w.end - w.start).unit() * 10.0;
-                    json!([d.0.round(), d.1.round()])
-                }
-                _ => json!([10, 10]),
-            };
+            let params = small_move(&s, id);
             for _ in 0..repeats {
                 let start = Instant::now();
-                s.execute("move", &json!({"ids": [id], "by": by}))?;
+                s.execute("move", &params)?;
                 edits.push(start.elapsed().as_secs_f64() * 1000.0);
                 let start = Instant::now();
                 s.execute("undo", &json!({}))?;
@@ -171,6 +165,11 @@ fn run() -> Result<(), String> {
             undos.sort_by(f64::total_cmp);
             report["ms"]["dimension_median"] = json!(made[made.len() / 2]);
             report["ms"]["dimension_undo_median"] = json!(undos[undos.len() / 2]);
+        }
+        if !skipped("after_edit")
+            && let Some(id) = editable
+        {
+            measure_after_edit(&mut report, &mut s, id, repeats, skipped("plan"), skipped("inspect"))?;
         }
         if sheets {
             measure_sheets(&mut report, &mut s, repeats, skipped("scene"))?;
@@ -309,6 +308,58 @@ fn measure_section(report: &mut Value, s: &Session, name: &str, id: u64) -> Resu
     // What the picture is, to the pixel, and what is drawn over it: the same before and after a change that only speeds it.
     report[format!("{name}_picture_hash")] = json!(hash(&mut picture.rgba.iter().copied()));
     report[format!("{name}_drawing_hash")] = json!(hash(&mut render::png(&d)?.into_iter()));
+    Ok(())
+}
+
+fn small_move(s: &Session, id: u64) -> Value {
+    let by = match s.model.elements.get(id) {
+        Some(Element::Wall(w)) => {
+            let offset = (w.end - w.start).unit() * 10.0;
+            json!([offset.0.round(), offset.1.round()])
+        }
+        _ => json!([10, 10]),
+    };
+    json!({"ids": [id], "by": by})
+}
+
+/// Time the redraw, door schedule and inspection in order after a local move, with undo between samples.
+fn measure_after_edit(
+    report: &mut Value,
+    s: &mut Session,
+    id: u64,
+    repeats: usize,
+    skip_plan: bool,
+    skip_inspect: bool,
+) -> Result<(), String> {
+    let level = s.model.levels().first().map(|(id, _)| *id).ok_or("no levels")?;
+    let view = (!skip_plan).then(|| render::plan(&s.model, level, 1280, 720).view);
+    let params = small_move(s, id);
+    let (mut plans, mut tables, mut inspections) = (Vec::new(), Vec::new(), Vec::new());
+    let elapsed_ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+    for _ in 0..repeats {
+        s.execute("move", &params)?;
+        if let Some(view) = view {
+            let start = Instant::now();
+            black_box(render::draw(&s.model, level, view));
+            plans.push(elapsed_ms(start));
+        }
+        let start = Instant::now();
+        let (_, schedule) = bimcraft_core::schedule::standard(&s.model, "door");
+        black_box(bimcraft_core::schedule::table(&s.model, &schedule)?);
+        tables.push(elapsed_ms(start));
+        if !skip_inspect {
+            let start = Instant::now();
+            black_box(s.execute("inspect", &json!({}))?);
+            inspections.push(elapsed_ms(start));
+        }
+        s.execute("undo", &json!({}))?;
+    }
+    for (name, mut samples) in [("plan_redraw_after_edit", plans), ("door_table_after_edit", tables), ("inspect_after_edit", inspections)] {
+        if !samples.is_empty() {
+            samples.sort_by(f64::total_cmp);
+            report["ms"][format!("{name}_median")] = json!(samples[samples.len() / 2]);
+        }
+    }
     Ok(())
 }
 

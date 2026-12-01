@@ -1,0 +1,411 @@
+//! Structural overview with floor bands, source symbols and quantities grouped by type.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ids::{Guid, Id};
+use crate::model::{Element, Model};
+use crate::render::{Drawing, Rgb, View};
+
+use super::diagram_layout::{
+    Band, Diagram, Row, check_effort, color_for_line, colored_stroke, natural_label, px, rectangle, stroke, symbol_at_size, text,
+};
+use super::spds::{FIELD_BOTTOM, a3};
+
+const INK: Rgb = Rgb(25, 25, 25);
+const TOP: f32 = 12.0;
+const BLOCK_X: f32 = 134.0;
+const BLOCK_W: f32 = 132.0;
+const GROUPS: usize = 7;
+
+struct Block<'a> {
+    row: &'a Row,
+    groups: Vec<PlottedGroup<'a>>,
+}
+
+struct PlottedGroup<'a> {
+    id: Id,
+    mark: Option<&'a str>,
+    devices: Vec<Id>,
+}
+
+struct LeftDevice {
+    id: Id,
+    mark: String,
+    lines: Vec<Id>,
+    node: Option<(Id, String)>,
+}
+
+struct Strip<'a> {
+    band: &'a Band,
+    rows: Vec<Vec<Block<'a>>>,
+    heads: Vec<&'a LeftDevice>,
+    height: f32,
+}
+
+pub(super) fn draw(m: &Model, diagram: &Diagram) -> Result<Vec<Drawing>, String> {
+    let multiline: BTreeMap<_, _> =
+        diagram.bands.iter().flat_map(|band| &band.rows).fold(BTreeMap::<Id, usize>::new(), |mut counts, row| {
+            *counts.entry(row.line).or_default() += 1;
+            counts
+        });
+    let left = left_devices(m, diagram);
+    let mut drawn: BTreeSet<_> = left.values().flatten().map(|entry| entry.id).collect();
+    let mut layout: Vec<Vec<Strip<'_>>> = Vec::new();
+    let mut page = Vec::new();
+    let mut bottom = TOP;
+    for band in &diagram.bands {
+        let mut blocks = Vec::new();
+        let mut rows: Vec<_> = band.rows.iter().collect();
+        rows.sort_by_key(|row| multiline.get(&row.line).is_none_or(|count| *count <= 1));
+        for row in rows {
+            let mut groups = Vec::new();
+            for group in &row.groups {
+                let mut members = group.ids.iter().copied().zip(&group.marks).filter(|(id, _)| drawn.insert(*id));
+                if let Some((id, mark)) = members.next() {
+                    groups.push(PlottedGroup {
+                        id,
+                        mark: mark.as_deref(),
+                        devices: std::iter::once(id).chain(members.map(|(id, _)| id)).collect(),
+                    });
+                }
+            }
+            let mut remaining = groups.into_iter();
+            loop {
+                let groups: Vec<_> = remaining.by_ref().take(GROUPS).collect();
+                if groups.is_empty() {
+                    break;
+                }
+                blocks.push(Block { row, groups });
+            }
+        }
+        let heads = left.get(&band.level).map_or(&[][..], Vec::as_slice);
+        let mut heads = heads.chunks(14).peekable();
+        let mut combinations = blocks.into_iter();
+        let mut lines = Vec::new();
+        loop {
+            let pair: Vec<_> = combinations.by_ref().take(2).collect();
+            if pair.is_empty() {
+                break;
+            }
+            lines.push(pair);
+        }
+        let mut lines = lines.into_iter().peekable();
+        let mut first = true;
+        while first || lines.peek().is_some() || heads.peek().is_some() {
+            let source = heads.next().unwrap_or_default();
+            let mut strip = Strip { band, rows: Vec::new(), heads: source.iter().collect(), height: 0.0 };
+            let head_height = 10.0 + source.len() as f32 * 13.0;
+            // Reserve the source column independently of the device counts.
+            strip.height = head_height.max(26.0);
+            let mut used = 8.0;
+            while let Some(row) = lines.peek() {
+                let height = row_height(row);
+                if used + height > FIELD_BOTTOM - TOP {
+                    break;
+                }
+                if let Some(row) = lines.next() {
+                    strip.rows.push(row);
+                }
+                used += height;
+            }
+            strip.height = strip.height.max(used);
+            if bottom + strip.height > FIELD_BOTTOM && !page.is_empty() {
+                if layout.len() == 64 {
+                    return Err("Electrical overview needs more than 64 A3 sheets".into());
+                }
+                layout.push(std::mem::take(&mut page));
+                bottom = TOP;
+            }
+            bottom += strip.height;
+            page.push(strip);
+            first = false;
+        }
+    }
+    if !page.is_empty() {
+        layout.push(page);
+    }
+    if layout.len() > 64 {
+        return Err("Electrical overview needs more than 64 A3 sheets".into());
+    }
+    let mut risers: Vec<_> = layout.iter().flatten().flat_map(|strip| strip.rows.iter().flatten()).map(|block| block.row.line).collect();
+    risers.sort_unstable();
+    risers.dedup();
+    risers.sort_by(|&a, &b| natural_label(&line_name(m, a), &line_name(m, b)));
+    let lanes =
+        risers.iter().enumerate().map(|(i, &line)| (line, 112.0 + 16.0 * (i as f32) / risers.len() as f32)).collect::<BTreeMap<_, _>>();
+    let (mut work, mut primitives, mut vertices) = (0, 0, 0);
+    let mut drawings = Vec::new();
+    for (i, strips) in layout.iter().enumerate() {
+        let mut d = Drawing::new(View { scale: 5.0, cx: 210.0, cy: 148.5, width: 2100, height: 1485, angle: 0.0 });
+        a3(&mut d, m, "Структурная схема слаботочных систем", i + 1, layout.len());
+        let mut y = TOP;
+        let mut tracks = BTreeMap::<Id, Vec<f32>>::new();
+        let mut taps = Vec::new();
+        for strip in strips {
+            d.own(None);
+            stroke(&mut d, &[(20.0, y), (415.0, y)], false);
+            stroke(&mut d, &[(36.0, y), (36.0, y + strip.height)], false);
+            let name = &strip.band.name;
+            let size = fit(&d, name, strip.height - 5.0, 2.6);
+            d.text_turned(name, px(27.0, y + strip.height / 2.0), size * 5.0, -std::f32::consts::FRAC_PI_2, INK);
+
+            let mut moved_heads = BTreeSet::new();
+            let mut row_y = y + 7.0;
+            for row in &strip.rows {
+                for (column, block) in row.iter().enumerate() {
+                    let x = BLOCK_X + column as f32 * (BLOCK_W + 8.0);
+                    let center = row_y + 9.0;
+                    let line = block.row.line;
+                    let color = color_for_line(m, line);
+                    if let Some(&x0) = lanes.get(&line) {
+                        let takeoff = if column == 0 { center } else { row_y - 2.0 };
+                        let end = if column == 0 { x } else { x - 3.0 };
+                        taps.push((line, x0, end, takeoff));
+                        tracks.entry(line).or_default().push(takeoff);
+                        if column != 0 {
+                            d.own(Some(line));
+                            colored_stroke(&mut d, &[(end, takeoff), (end, center), (x, center)], false, color);
+                        }
+                    }
+                    group(&mut d, m, block, x, row_y, color, &mut work)?;
+                    if row.len() == 1 {
+                        inline_head(&mut d, m, block, row_y, &strip.heads, &mut moved_heads, &mut work)?;
+                    }
+                }
+                row_y += row_height(row);
+            }
+            let mut head_y = y + 13.0;
+            for cluster in strip.heads.chunk_by(|a, b| a.node.is_some() && a.node == b.node) {
+                if let Some((id, name)) = &cluster[0].node {
+                    let members: Vec<_> = cluster.iter().map(|head| head.id).collect();
+                    if let Some(exits) = super::nodes::compact_overview(&mut d, m, *id, &members, head_y - 9.0, &mut work)? {
+                        for (line, port_y) in exits {
+                            if let Some(&lane) = lanes.get(&line) {
+                                taps.push((line, 109.4, lane, port_y));
+                                tracks.entry(line).or_default().push(port_y);
+                            }
+                        }
+                        head_y += 13.0 * cluster.len() as f32;
+                        continue;
+                    }
+                    d.own(None);
+                    rectangle(&mut d, 38.0, head_y - 10.0, 54.0, 13.0 * cluster.len() as f32 + 4.0);
+                    let size = fit(&d, name, 50.0, 2.4);
+                    text(&mut d, name, 40.0, head_y - 7.2, size, INK);
+                }
+                for head in cluster {
+                    if moved_heads.contains(&head.id) {
+                        continue;
+                    }
+                    let main = head
+                        .lines
+                        .iter()
+                        .copied()
+                        .find(|id| multiline.get(id).is_some_and(|count| *count > 1))
+                        .or_else(|| head.lines.first().copied());
+                    let color = main.map_or(Rgb(196, 25, 34), |id| color_for_line(m, id));
+                    d.own(Some(head.id));
+                    symbol_at_size(&mut d, m, head.id, (45.0, head_y), color, 7.0, &mut work)?;
+                    d.own(None);
+                    let size = fit(&d, &head.mark, 34.0, 2.4);
+                    text(&mut d, &head.mark, 52.0, head_y - 3.0, size, INK);
+                    let label = super::nodes::device_name(m, head.id);
+                    let size = fit(&d, label, 37.0, 2.1);
+                    text(&mut d, label, 52.0, head_y + 3.0, size, INK);
+                    let connected: Vec<_> = head.lines.iter().filter_map(|id| lanes.get(id).map(|&x| (*id, x))).collect();
+                    for (i, (line, x)) in connected.iter().enumerate() {
+                        let offset = 4.0 * ((i as f32 + 0.5) / connected.len() as f32 - 0.5);
+                        taps.push((*line, 49.0, *x, head_y + offset));
+                        tracks.entry(*line).or_default().push(head_y + offset);
+                    }
+                    head_y += 13.0;
+                }
+            }
+            y += strip.height;
+        }
+        d.own(None);
+        stroke(&mut d, &[(20.0, y), (415.0, y)], false);
+        let spans: Vec<_> = tracks
+            .iter()
+            .filter_map(|(id, ys)| {
+                let x = *lanes.get(id)?;
+                let a = ys.iter().copied().reduce(f32::min)?;
+                let b = ys.iter().copied().reduce(f32::max)?;
+                Some((*id, x, a, b))
+            })
+            .collect();
+        for &(line, x, a, b) in &spans {
+            d.own(Some(line));
+            colored_stroke(&mut d, &[(x, a), (x, b)], false, color_for_line(m, line));
+        }
+        for (line, a, b, y) in taps {
+            d.own(Some(line));
+            let mut crossings: Vec<_> = spans
+                .iter()
+                .filter_map(|&(other, x, top, bottom)| (other != line && a < x && x < b && top <= y && y <= bottom).then_some(x))
+                .collect();
+            crossings.sort_by(f32::total_cmp);
+            let color = color_for_line(m, line);
+            let mut from = a;
+            for to in crossings {
+                colored_stroke(&mut d, &[(from, y), (to - 0.6, y)], false, color);
+                from = to + 0.6;
+            }
+            colored_stroke(&mut d, &[(from, y), (b, y)], false, color);
+        }
+        super::diagram_layout::foreground_symbols(&mut d, m);
+        check_effort(&d, &mut primitives, &mut vertices)?;
+        drawings.push(d);
+    }
+    Ok(drawings)
+}
+
+fn left_devices(m: &Model, diagram: &Diagram) -> BTreeMap<Guid, Vec<LeftDevice>> {
+    let mut all = BTreeMap::<Id, (Guid, LeftDevice)>::new();
+    for head in &diagram.heads {
+        all.insert(head.id, (head.level, LeftDevice { id: head.id, mark: head.mark.clone(), lines: head.lines.clone(), node: None }));
+    }
+    let mut candidates = BTreeMap::new();
+    for band in &diagram.bands {
+        for row in &band.rows {
+            for group in &row.groups {
+                for (&id, mark) in group.ids.iter().zip(&group.marks) {
+                    candidates.entry(id).or_insert((band.level, mark));
+                }
+            }
+        }
+    }
+    let mut left = BTreeMap::<Guid, Vec<LeftDevice>>::new();
+    for (&node_id, e) in &m.elements {
+        let Element::ElectricalNode(node) = e else { continue };
+        for member in &node.devices {
+            let Some(id) = m.elements.id(*member) else { continue };
+            let value = all.remove(&id).or_else(|| {
+                let &(level, mark) = candidates.get(&id)?;
+                Some((level, LeftDevice { id, mark: mark.clone().unwrap_or_else(|| id.to_string()), lines: Vec::new(), node: None }))
+            });
+            if let Some((level, mut device)) = value {
+                candidates.remove(&id);
+                device.node = Some((node_id, node.name.clone()));
+                left.entry(level).or_default().push(device);
+            }
+        }
+    }
+    for (level, device) in all.into_values() {
+        left.entry(level).or_default().push(device);
+    }
+    left
+}
+
+fn row_height(blocks: &[Block<'_>]) -> f32 {
+    20.0 + 4.0 * blocks.iter().map(|block| block.groups.len()).max().unwrap_or(0) as f32
+}
+
+fn line_name(m: &Model, id: Id) -> String {
+    match m.elements.get(id) {
+        Some(Element::ElectricalLine(line)) if !line.mark_prefix.is_empty() => line.mark_prefix.clone(),
+        _ => id.to_string(),
+    }
+}
+
+fn fit(d: &Drawing, value: &str, max: f32, size: f32) -> f32 {
+    let width = d.text_width(value, size * 5.0) / 5.0;
+    if width > max { size * max / width } else { size }
+}
+
+fn inline_head(
+    d: &mut Drawing,
+    m: &Model,
+    block: &Block<'_>,
+    top: f32,
+    heads: &[&LeftDevice],
+    moved: &mut BTreeSet<Id>,
+    work: &mut usize,
+) -> Result<(), String> {
+    let Some(Element::ElectricalLine(line)) = m.elements.get(block.row.line) else { return Ok(()) };
+    for branch in &line.branches {
+        let Some(parent) = m.elements.id(branch.from) else { continue };
+        if !block.groups.iter().any(|group| group.devices.contains(&parent)) {
+            continue;
+        }
+        let [device] = branch.devices.as_slice() else { continue };
+        let Some(id) = m.elements.id(*device) else { continue };
+        let Some(head) = heads.iter().find(|head| head.id == id && head.node.is_none()) else { continue };
+        let mut outputs: Vec<_> = head
+            .lines
+            .iter()
+            .filter_map(|&id| match m.elements.get(id) {
+                Some(Element::ElectricalLine(other))
+                    if other.source == *device && other.devices.is_empty() && !other.segments.is_empty() =>
+                {
+                    Some((id, other))
+                }
+                _ => None,
+            })
+            .collect();
+        if outputs.is_empty() || !moved.insert(id) {
+            continue;
+        }
+        outputs.sort_by(|(a, _), (b, _)| natural_label(&line_name(m, *a), &line_name(m, *b)));
+        let y = top + 9.0;
+        let x = 290.0;
+        // The overview aggregates the field devices into one row. Place its terminal relay inline.
+        let last = group_symbol_x(BLOCK_X, block.groups.len() - 1, block.groups.len());
+        d.own(Some(block.row.line));
+        colored_stroke(d, &[(last, y), (x, y)], false, color_for_line(m, block.row.line));
+        d.own(Some(id));
+        symbol_at_size(d, m, id, (x, y), Rgb(28, 93, 164), 7.0, work)?;
+        d.own(None);
+        text(d, &head.mark, x - 4.0, y - 5.0, 2.4, INK);
+        text(d, super::nodes::device_name(m, id), x - 4.0, y + 6.0, 2.2, INK);
+        let label = outputs.iter().map(|(id, _)| line_name(m, *id)).collect::<Vec<_>>().join(", ");
+        let output_color = color_for_line(m, outputs[0].0);
+        colored_stroke(d, &[(x, y), (x + 23.0, y)], false, output_color);
+        text(d, &label, x + 5.0, y - 2.0, fit(d, &label, 99.0, 2.2), output_color);
+        let purposes: BTreeSet<_> = outputs
+            .iter()
+            .flat_map(|(_, line)| &line.terminals)
+            .filter_map(|guid| match m.elements.get(*guid) {
+                Some(Element::ElectricalTerminal(terminal)) if terminal.device == *device && !terminal.purpose.trim().is_empty() => {
+                    Some(terminal.purpose.trim())
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(purpose) = purposes.first().filter(|_| purposes.len() == 1) {
+            text(d, purpose, x + 5.0, y + 11.0, fit(d, purpose, 99.0, 2.2), INK);
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn group_symbol_x(left: f32, index: usize, count: usize) -> f32 {
+    left + BLOCK_W * (index as f32 + 0.5) / count as f32
+}
+
+fn group(d: &mut Drawing, m: &Model, block: &Block<'_>, x: f32, y: f32, color: Rgb, work: &mut usize) -> Result<(), String> {
+    d.own(Some(block.row.line));
+    rectangle(d, x, y, BLOCK_W, 17.0 + 4.0 * block.groups.len() as f32);
+    let size = fit(d, &block.row.label, BLOCK_W - 4.0, 2.3);
+    text(d, &block.row.label, x + 2.0, y + 3.3, size, INK);
+    let wire_y = y + 9.0;
+    let symbol_x = |i| group_symbol_x(x, i, block.groups.len());
+    colored_stroke(d, &[(x, wire_y), (symbol_x(block.groups.len() - 1), wire_y)], false, color);
+    for (i, group) in block.groups.iter().enumerate() {
+        let at = symbol_x(i);
+        let id = group.id;
+        d.own(Some(id));
+        symbol_at_size(d, m, id, (at, wire_y), color, 7.0, work)?;
+        d.own(Some(block.row.line));
+        let mark = group.mark.unwrap_or("");
+        let role = mark.trim_start_matches(|c: char| c.is_ascii_digit()).split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+        d.text(role, px(at, y + 14.5), fit(d, role, 12.0, 1.8) * 5.0, INK);
+        let table_y = y + 17.0 + i as f32 * 4.0;
+        stroke(d, &[(x, table_y), (x + BLOCK_W, table_y)], false);
+        let value = format!("{} — {} шт.", super::nodes::device_name(m, group.id), group.devices.len());
+        let size = fit(d, &value, BLOCK_W - 4.0, 2.2);
+        text(d, &value, x + 2.0, table_y + 2.8, size, INK);
+    }
+    Ok(())
+}

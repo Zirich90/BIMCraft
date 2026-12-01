@@ -140,6 +140,15 @@ pub(crate) const FIXTURES: &[FixtureTool] = &[
         icon: Icon::Rack,
     },
     FixtureTool {
+        key: "networkswitch",
+        kinds: &[Category::NetworkSwitch],
+        letters: "NW",
+        label: msg!("Network Switch"),
+        title: msg!("Place Network Switch"),
+        tip: msg!("Network Switch (NW): an Ethernet switch with numbered copper ports"),
+        icon: Icon::PatchPanel,
+    },
+    FixtureTool {
         key: "patchpanel",
         kinds: &[Category::PatchPanel],
         letters: "PB",
@@ -328,16 +337,19 @@ impl BimApp {
     /// The Data tab (lógica, dados e voz, NBR 14565): its outlets, its rack and panels, and the trays and cabling between.
     pub(crate) fn data_tab(&mut self, ui: &mut Ui) {
         self.tools(ui, "Select", &[(Icon::Modify, "Modify", "Modify (MD): select elements", Tool::Modify)]);
-        panel(ui, msg!("Outlets & Equipment"), |ui| {
-            self.buttons(
-                ui,
-                &[
-                    Self::fixture_button("dataoutlet"),
-                    Self::fixture_button("voiceoutlet"),
-                    Self::fixture_button("rack"),
-                    Self::fixture_button("patchpanel"),
-                ],
-            );
+        panel(ui, msg!("Wiring Devices"), |ui| {
+            self.buttons(ui, &[Self::fixture_button("dataoutlet"), Self::fixture_button("voiceoutlet")]);
+        });
+        panel(ui, msg!("Cabinets and Equipment"), |ui| {
+            self.buttons(ui, &[Self::fixture_button("rack"), Self::fixture_button("networkswitch"), Self::fixture_button("patchpanel")]);
+        });
+        panel(ui, msg!("Connections"), |ui| {
+            if ui.button(t(msg!("Connect Ports"))).clicked() {
+                self.open_sks(false);
+            }
+            if ui.button(t(msg!("Structured Cabling Diagram"))).clicked() {
+                self.open_sks(true);
+            }
         });
         panel(ui, "Cabling", |ui| {
             let carrier = (

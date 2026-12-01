@@ -415,6 +415,9 @@ impl BimApp {
                 }
             }
             (Some(q), Tool::Text) => self.write_note(id, at(q)),
+            (Some(q), Tool::Component) if self.placing_annotation().is_some() => {
+                self.place_annotation(id, at(q));
+            }
             (Some(q), Tool::Spot) => {
                 self.run("spot", json!({"at": [at(q).0, at(q).1], "view": id}));
             }

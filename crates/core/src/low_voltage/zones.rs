@@ -389,11 +389,11 @@ fn hidden_detector_space<'a>(c: &str, p: &Value, m: &'a Model) -> Result<Option<
     Ok(Some(HiddenDetectorSpace { kind, lower, upper, bottom, top }))
 }
 
-struct DetectorLimits {
-    radius: f64,
+pub(crate) struct DetectorLimits {
+    pub(crate) radius: f64,
     height: f64,
     clause: &'static str,
-    heat: bool,
+    pub(crate) heat: bool,
 }
 
 impl HeatEvidence {
@@ -423,7 +423,7 @@ impl HeatEvidence {
 }
 
 /// SP 484.1311500.2020 Amendment 1, approved by MChS order 252 of 2025-03-27.
-fn detector_limits(category: crate::family::Category) -> Option<DetectorLimits> {
+pub(crate) fn detector_limits(category: crate::family::Category) -> Option<DetectorLimits> {
     use crate::family::Category::{HeatDetector, SmokeDetector};
 
     match category {

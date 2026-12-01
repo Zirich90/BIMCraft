@@ -42,6 +42,7 @@ fn built(e: &Element) -> bool {
             | Element::Sheet(_)
             | Element::Viewport(_)
             | Element::Text(_)
+            | Element::Annotation(_)
             | Element::DetailLine(_)
             | Element::FilledRegion(_)
             | Element::DetailGroup(_)
@@ -107,11 +108,14 @@ pub fn placement(to: &Model, l: &crate::model::Link, from: &Model) -> (P2, f64, 
 /// The model the views draw: `m`, with what each of its loaded links builds. The model itself where it links nothing.
 /// A link that can't be brought in is left out.
 pub fn seen(m: &Arc<Model>) -> Arc<Model> {
-    let links: Vec<(&crate::model::Link, &Arc<Model>)> = m
-        .elements
-        .values()
-        .filter_map(|e| match e {
-            Element::Link(l) => m.loaded.get(&l.path).map(|other| (l, other)),
+    if m.loaded.is_empty() {
+        return Arc::clone(m);
+    }
+    let links: Vec<_> = m
+        .rare("link")
+        .into_iter()
+        .filter_map(|id| match m.elements.get(id) {
+            Some(Element::Link(l)) => m.loaded.get(&l.path).map(|other| (l, other)),
             _ => None,
         })
         .collect();
@@ -380,6 +384,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(walls(&s.model).is_empty(), "the project has no wall of its own");
         let seen = seen(&s.model);
+        let _lookup = s.model.lookup();
+        assert_eq!(*seen, *super::seen(&s.model));
         let linked = walls(&seen);
         assert_eq!(linked.len(), 4);
         assert!(linked.iter().all(|(id, _)| is_linked(*id)), "{linked:?}");

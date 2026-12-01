@@ -1433,7 +1433,42 @@ impl BimApp {
     /// Where a point picked at pixel `at` lands, including temporary alignment guides.
     pub(crate) fn snap_point(&self, m: &Model, level: Id, v: &View, at: (f32, f32), from: &[P2], square: bool) -> P2 {
         let f = self.snap(m, level, v, at, from, square);
-        self.alignments_for(m, level, v, &f, from).first().map_or(f.at, |a| a.snapped_point)
+        let p = self.alignments_for(m, level, v, &f, from).first().map_or(f.at, |a| a.snapped_point);
+        self.wire_face_snap(m, level, p, f64::from(PICK) / v.scale, f.kind)
+    }
+
+    /// A wire or cable carrier drawn in a plan snaps to the face of a straight wall under the cursor: its endpoint lands on
+    /// the nearer face line, parallel to the wall, so the cable runs along the wall. Only a free or centre-line snap moves;
+    /// precise point snaps and structural runs keep their ordinary behaviour.
+    fn wire_face_snap(&self, m: &Model, level: Id, p: P2, reach: f64, kind: Kind) -> P2 {
+        if !matches!(self.tool, Tool::Run("wire" | "cablecarrier", _)) || !matches!(kind, Kind::Nearest | Kind::Free) {
+            return p;
+        }
+        let level_guid = m.guid(level);
+        let mut best: Option<(f64, P2)> = None;
+        for e in m.elements.values() {
+            let Element::Wall(w) = e else { continue };
+            if w.level != level_guid || w.arc.abs() > 1e-9 {
+                continue;
+            }
+            let dir = w.end - w.start;
+            let len = dir.length();
+            if len <= 1e-9 {
+                continue;
+            }
+            let along = dir.unit();
+            let n = along.perp();
+            let half = m.thickness(w) / 2.0;
+            let t = (p - w.start).dot(along).clamp(0.0, len);
+            let foot = w.start + along * t;
+            let side = if (p - foot).dot(n) >= 0.0 { 1.0 } else { -1.0 };
+            let face = foot + n * (side * half);
+            let d = p.dist(face);
+            if d <= reach + half && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, face));
+            }
+        }
+        best.map_or(p, |(_, face)| face)
     }
 
     /// What a pick at pixel `q` would land on, shown: its marker and what it is, and the guide it
@@ -1463,6 +1498,7 @@ impl BimApp {
             f.at = first.snapped_point;
             self.show_alignments(sc, &alignments);
         }
+        f.at = self.wire_face_snap(sc.m, sc.level, f.at, f64::from(PICK) / sc.v.scale, f.kind);
         self.show_snap(sc, &f);
         self.canvas.found.set(Some(f));
         f.at
@@ -1607,7 +1643,9 @@ impl BimApp {
         let under_at = |q: (f32, f32)| match &tool {
             Tool::Modify if sketching => None,
             Tool::Modify => d.pick(q, PICK),
-            Tool::Run("wire", None) => d.pick_all(q, PICK).into_iter().find(|id| match model.elements.get(*id) {
+            // With the wire in hand, a component or main cable under the cursor: where the wire starts, and the device
+            // its end drops to.
+            Tool::Run("wire", _) => d.pick_all(q, PICK).into_iter().find(|id| match model.elements.get(*id) {
                 Some(Element::Component(_)) => true,
                 Some(Element::Wire(w)) => w.feeder.is_none(),
                 _ => false,
@@ -1700,6 +1738,24 @@ impl BimApp {
 
         // While a note is written here, the pointer is its editor's.
         let writing = self.writing_in(key);
+        if !up
+            && !writing
+            && let Some(id) = self.electrical_node_placing
+            && let Some(at) = self.clicked_at(&response)
+        {
+            let q = (at.x - rect.min.x, at.y - rect.min.y);
+            if self.run("electrical_node", json!({"id":id,"view":key,"at":point(view.mm(q))})).is_some() {
+                self.electrical_node_placing = None;
+            }
+            return;
+        }
+        if response.double_clicked()
+            && !writing
+            && let Some(id) = hovered.filter(|id| matches!(model.elements.get(*id), Some(Element::ElectricalNode(_))))
+        {
+            self.open_electrical_node_diagram(id);
+            return;
+        }
         let crop = self.crop_grips(ui, &response, rect, &view, key);
         let dragged = self.sketch_drag(ui, &response, rect, &view, level);
         self.canvas.found.set(None);
@@ -1833,7 +1889,9 @@ impl BimApp {
         }
         // A click on a shape point's height label is the label's.
         let on_label = |at: &Pos2| self.shape_label_rects.iter().any(|r| r.contains(*at));
-        if let Some(at) = self.clicked_at(&response).filter(|at| !dragged && !writing && !on_label(at)) {
+        let picking_tray = self.picking_tray_span();
+        let click = self.clicked_at(&response).filter(|at| !dragged && !writing && !on_label(at));
+        if let Some(at) = click.filter(|_| !picking_tray) {
             let q = (at.x - rect.min.x, at.y - rect.min.y);
             // What lay under the press, which the hand may have left by the time the button came up.
             let found = if Some(q) == local { hovered } else { under_at(q) };
@@ -1892,6 +1950,7 @@ impl BimApp {
         if !kept {
             paint(&p, place, &d, &marked, painted_hover, self.thin, &pictures);
         }
+        self.tray_span_on_plan(model.guid(level), view, rect.min, local, click.map(|at| (at.x - rect.min.x, at.y - rect.min.y)), &p);
         let kind = if up { "ceiling" } else { "plan" };
         crate::cowork::paint_plan(&p, &self.cowork, &self.cowork_seen, &model, (kind, key), rect, &view, (&d.drawing, d.place));
         // The working aid: which view this is. On the screen only; no drawing is made of it. (Where the project's 0, 0 is, is
@@ -2332,13 +2391,15 @@ impl BimApp {
             | Tool::Section(_)
             | Tool::Camera(_)
             | Tool::Run(..) => {
-                if self.start_wire_at_device(level, hovered) {
+                // A fixture's centre is a snap while its symbol is thin: a wire starts or ends at either.
+                let picked = hovered.or_else(|| self.snap(m, level, v, at, &[], false).source);
+                if self.start_wire_at_device(level, picked) {
                     return;
                 }
                 if self.start_wire_at_wire(level, hovered, v.mm(at), None) {
                     return;
                 }
-                if self.end_wire_at_device(level, hovered) {
+                if self.end_wire_at_device(level, picked) {
                     return;
                 }
                 let chain: Vec<P2> = match &self.tool {
@@ -2623,7 +2684,9 @@ impl BimApp {
                     self.adaptive_click(m, level, v, at);
                 } else {
                     let at = self.snap_point(m, level, v, at, &[], false);
-                    self.place_component(level, at, mods.shift);
+                    if !self.place_annotation(key, at) {
+                        self.place_component(level, at, mods.shift);
+                    }
                 }
             }
             &Tool::Stand(category) => {
@@ -3264,15 +3327,8 @@ impl BimApp {
 
     pub(crate) fn place_component(&mut self, level: Id, at: P2, shift: bool) {
         if let Some((family, ty)) = self.placing() {
-            if let Some(mut offset) = self.session.model.units.parse(&self.component_offset) {
-                let m = &self.session.model;
-                if shift {
-                    if let Some(normative) = self.normative_placement_offset(m, m.guid(level)) {
-                        offset = normative;
-                    }
-                } else if self.height_by_bottom {
-                    offset -= self.placing_bottom(m, m.guid(level));
-                }
+            let m = &self.session.model;
+            if let Some(offset) = self.placement_offset(m, m.guid(level), shift) {
                 let z = m.elevation(m.guid(level)) + offset;
                 let params = json!({"family":family,"type":ty,"at":point(at),"level":level,
                     "angle":self.component_angle,"offset":offset});
@@ -4834,6 +4890,19 @@ impl BimApp {
                 return;
             }
             Tool::Component | Tool::Fixture(_) => {
+                if let Some((family, type_name)) = self.placing_annotation() {
+                    let at = self.found(sc, q, &[], false);
+                    sketched(&Element::Annotation(bimcraft_core::model::Annotation {
+                        view: m.guid(key),
+                        family: family.into(),
+                        type_name: type_name.into(),
+                        at,
+                        angle: self.component_angle,
+                        mirrored: false,
+                        params: Default::default(),
+                    }));
+                    return;
+                }
                 // An adaptive instance shows only the points clicked for it (`adaptive_overlay`), until its last places it.
                 if self.adaptive_count().is_none()
                     && let Some((family, type_name)) = self.placing()
@@ -4847,7 +4916,7 @@ impl BimApp {
                         level: m.guid(level),
                         at,
                         angle,
-                        offset: 0.0,
+                        offset: self.placement_offset(m, m.guid(level), shift).unwrap_or(0.0),
                         mirrored: false,
                         params: Default::default(),
                         provision: None,
@@ -4872,6 +4941,25 @@ impl BimApp {
                     sketched(&e);
                 }
                 label(cursor, m.units.length(start.dist(end)));
+                if matches!(category, "wire" | "cablecarrier") {
+                    // The snapped start and end, and the routing height the click will stand the cable at.
+                    p.circle_filled(sc.screen(start), 3.0, pal().accent);
+                    p.circle_stroke(sc.screen(end), 4.0, stroke);
+                    if let Some(offset) = m.units.parse(&self.beam_offset) {
+                        tag(p, sc.screen(end) + vec2(12.0, 12.0), Align2::LEFT_TOP, m.units.with_unit(offset));
+                    }
+                    // Hovering a connected device: the terminal the cable drops (or rises) to. A fixture's centre is a
+                    // snap while its symbol is thin, so the snap's element counts as hovering it.
+                    if category == "wire"
+                        && let Some(id) = hovered.or_else(|| self.canvas.found.get().and_then(|f| f.source))
+                        && let Some(Element::Component(device)) = m.elements.get(id)
+                        && device.is_placed()
+                    {
+                        let mounting = crate::structure::mounting_height(m, device).unwrap_or_default();
+                        dashed(sc.screen(end), sc.screen(device.at));
+                        tag(p, sc.screen(device.at) + vec2(12.0, 12.0), Align2::LEFT_TOP, m.units.with_unit(mounting));
+                    }
+                }
                 return;
             }
             // The structural column or footing a click would put down, and how far it stands from the walls.

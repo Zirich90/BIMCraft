@@ -240,3 +240,31 @@ fn odt_set_refuses_broken_links_before_writing() {
     assert!(err.contains("missing section"));
     assert!(!out.exists());
 }
+
+#[test]
+fn project_defaults_put_odt_and_catalogue_beside_imported_ifc() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("Проект IFC");
+    std::fs::create_dir(&project).unwrap();
+    let ifc = project.join("Коридор.ifc");
+    let template = temp.path().join("Info.odt");
+    let output = project.join("Info.odt");
+    std::fs::write(&template, archive(CONTENT, 0)).unwrap();
+
+    let mut s = Session::new();
+    s.execute("save", &json!({"path":ifc})).unwrap();
+    s.execute("open", &json!({"path":ifc})).unwrap();
+    assert!(s.path.is_none());
+    s.execute("odt_template", &json!({"template":template,"fields":{"Shifr":"P-2"}})).unwrap();
+    let contents = std::fs::read(&output).unwrap();
+    assert!(String::from_utf8(entry(&contents, "content.xml")).unwrap().contains("P-2"));
+    assert!(s.execute("odt_template", &json!({"template":template,"fields":{"Shifr":"P-3"}})).is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), contents);
+
+    s.execute("catalogue_link", &json!({})).unwrap();
+    assert_eq!(s.catalogue_path(), Some(project.join("equipment.ods").as_path()));
+    s.execute("open", &json!({"path":ifc,"read_only":true})).unwrap();
+    assert!(s.execute("catalogue_link", &json!({})).is_err());
+    s.execute("new", &json!({})).unwrap();
+    assert!(s.project_directory().is_none());
+}

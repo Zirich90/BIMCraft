@@ -10,6 +10,9 @@ pub(crate) use connections::bend_fits;
 impl Model {
     pub(crate) fn fixed_wire_contact(&self, component: &Component, [x, y, z]: P3) -> P3 {
         let y = if component.mirrored { -y } else { y };
+        if let Some(wall_detector) = self.wall_detector_placement(component) {
+            return wall_detector.place([x, y, z]);
+        }
         let (sin, cos) = component.angle.to_radians().sin_cos();
         [component.at.0 + x * cos - y * sin, component.at.1 + x * sin + y * cos, self.elevation(component.level) + component.offset + z]
     }

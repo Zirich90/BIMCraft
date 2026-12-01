@@ -4,14 +4,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn odt_template(_s: &mut Session, p: &Value) -> R {
+fn odt_template(s: &mut Session, p: &Value) -> R {
     let c = "odt_template";
     if !p.is_object() {
         return Err(bad(c, "parameters must be an object"));
     }
     only(c, p, &["template", "path", "fields"])?;
     let template = string(c, p, "template")?.ok_or_else(|| bad(c, "template is required"))?;
-    let path = string(c, p, "path")?.ok_or_else(|| bad(c, "path is required"))?;
+    let destination = string(c, p, "path")?;
     let values = p.get("fields").and_then(Value::as_object).ok_or_else(|| bad(c, "fields must be an object of text values"))?;
     let mut fields = BTreeMap::new();
     for (name, value) in values {
@@ -19,13 +19,34 @@ fn odt_template(_s: &mut Session, p: &Value) -> R {
         fields.insert(name.clone(), value.to_owned());
     }
     let template = crate::low_voltage::odt::template_path(Path::new(&template)).map_err(|e| bad(c, e))?;
-    let path = crate::low_voltage::odt::template_path(Path::new(&path)).map_err(|e| bad(c, e))?;
+    let path = match &destination {
+        Some(path) => Path::new(path).to_path_buf(),
+        None => s
+            .project_directory()
+            .zip(template.file_name())
+            .map(|(dir, name)| dir.join(name))
+            .ok_or_else(|| bad(c, "open or save a project, or specify an output path"))?,
+    };
+    let path = crate::low_voltage::odt::template_path(&path).map_err(|e| bad(c, e))?;
     if crate::low_voltage::odt::same_file(&template, &path) {
         return Err(bad(c, "path must differ from the template"));
     }
     let input = crate::low_voltage::odt::read_template(&template).map_err(|e| bad(c, e))?;
     let output = crate::low_voltage::odt::fill(&input, &fields).map_err(|e| bad(c, e))?;
-    crate::autosave::atomic_write_bytes(&path, &output).map_err(|e| bad(c, e))?;
+    if destination.is_some() {
+        crate::autosave::atomic_write_bytes(&path, &output).map_err(|e| bad(c, e))?;
+    } else {
+        use std::io::Write;
+        let create = || -> Result<(), Box<dyn std::error::Error>> {
+            let parent = path.parent().ok_or("ODT path needs a parent directory")?;
+            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+            staged.write_all(&output)?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&path)?;
+            Ok(())
+        };
+        create().map_err(|e| bad(c, format!("{}: {e}", path.display())))?;
+    }
     Ok(json!({"template":template,"path":path,"fields":fields.len()}))
 }
 
@@ -71,7 +92,7 @@ fn odt_set(_s: &mut Session, p: &Value) -> R {
 pub(crate) const ODT_TEMPLATE: Command = other_files(
     "odt_template",
     "Fill ODT Template",
-    "{template:ODT, path:ODT, fields:{name:string,…}} copy one ODT and replace only existing text:variable-set values. Every named variable must occur exactly once; computed text:formula fields are left untouched. Other XML, styles, images, links and manual text are preserved; the template and project are unchanged. Writes atomically; at most 256 fields, 256 ZIP entries, 32 MiB content.xml and 256 MiB input/output",
+    "{template:ODT, path?:ODT, fields:{name:string,…}} copy one ODT (without a path, create under the template name beside the source IFC or saved project, preserving existing files) and replace only existing text:variable-set values. Every named variable must occur exactly once; computed text:formula fields are left untouched. Other XML, styles, images, links and manual text are preserved; the template and project are unchanged. Writes atomically; at most 256 fields, 256 ZIP entries, 32 MiB content.xml and 256 MiB input/output",
     odt_template,
     Files::Write,
 );
@@ -145,7 +166,7 @@ fn electrical_design_pdf(s: &mut Session, p: &Value) -> R {
     }
     for section in sections {
         let (drawings, _) =
-            super::diagrams::section_pages(m, None, system.as_deref(), Some(section), "full").map_err(|error| bad(C, error))?;
+            super::diagrams::section_pages(m, None, system.as_deref(), Some(section), "overview").map_err(|error| bad(C, error))?;
         if pages.len() + drawings.len() > 61 {
             return Err(bad(C, "design PDF exceeds its 64-page limit"));
         }

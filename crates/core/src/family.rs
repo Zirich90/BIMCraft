@@ -18,6 +18,7 @@ use crate::geom::P2;
 use crate::model::{MAX_COORD, MAX_TEXT};
 use crate::view3d::{P3, add, cross, mul};
 
+pub mod annotation;
 mod bounds;
 pub mod constraints;
 pub mod forms;
@@ -80,6 +81,7 @@ pub enum Category {
     VoiceOutlet,
     /// A patch panel.
     PatchPanel,
+    NetworkSwitch,
     /// A rack.
     Rack,
     /// A fire alarm control panel (ППК).
@@ -102,12 +104,22 @@ pub enum Category {
     Camera,
     Door,
     Window,
+    /// A two-dimensional family drawn in a flat view or on a sheet.
+    Annotation,
+}
+
+/// The coordinate space in which a family is authored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Space {
+    Model,
+    Annotation,
 }
 
 impl Category {
     /// The categories a component may be of (a door's or a window's family is placed in a wall), in the order an import reads
     /// them.
-    pub const PLACED: [Category; 27] = [
+    pub const PLACED: [Category; 28] = [
         Category::Furniture,
         Category::Casework,
         Category::Plumbing,
@@ -125,6 +137,7 @@ impl Category {
         Category::DataOutlet,
         Category::VoiceOutlet,
         Category::PatchPanel,
+        Category::NetworkSwitch,
         Category::Rack,
         Category::AlarmPanel,
         Category::SmokeDetector,
@@ -171,6 +184,7 @@ impl Category {
             Category::DataOutlet => ("IFCOUTLET", ".DATAOUTLET.", None),
             Category::VoiceOutlet => ("IFCOUTLET", ".TELEPHONEOUTLET.", None),
             Category::PatchPanel => ("IFCCOMMUNICATIONSAPPLIANCE", ".NETWORKAPPLIANCE.", None),
+            Category::NetworkSwitch => ("IFCCOMMUNICATIONSAPPLIANCE", ".NETWORKAPPLIANCE.", Some("NetworkSwitch")),
             Category::Rack => ("IFCBUILDINGELEMENTPROXY", ".USERDEFINED.", Some(msg!("Rack"))),
             Category::AlarmPanel => ("IFCUNITARYCONTROLELEMENT", ".ALARMPANEL.", None),
             Category::SmokeDetector => ("IFCSENSOR", ".SMOKESENSOR.", None),
@@ -186,6 +200,8 @@ impl Category {
             Category::InspectionBox => ("IFCBUILDINGELEMENTPROXY", ".USERDEFINED.", Some("InspectionBox")),
             Category::Lighting => ("IFCLIGHTFIXTURE", OPEN, None),
             Category::Generic | Category::Door | Category::Window => ("IFCBUILDINGELEMENTPROXY", OPEN, None),
+            // Annotation is no product and never reaches IFC; the empty class says so where a caller asks.
+            Category::Annotation => ("", "", None),
         }
     }
 
@@ -271,8 +287,14 @@ impl Category {
         match self {
             Category::Door => "door",
             Category::Window => "window",
+            Category::Annotation => "annotation",
             other => crate::graphics::component_category(other).unwrap_or(crate::graphics::COMPONENT),
         }
+    }
+
+    /// Whether it is a two-dimensional annotation family rather than a component.
+    pub fn is_annotation(self) -> bool {
+        self == Category::Annotation
     }
 }
 
@@ -658,6 +680,26 @@ impl Align {
     }
 }
 
+/// Where a label's point sits in its lettering: above it, in its middle, or below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VAlign {
+    Top,
+    #[default]
+    Middle,
+    Bottom,
+}
+
+/// A filled area of an annotation symbol: closed rings (holes are rings inside rings), filled as the project's filled
+/// region type `type` says; none, `Solid Black` (a mask with `Masking`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fill {
+    pub rings: Vec<Vec<[Expr; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub type_name: Option<String>,
+}
+
 /// A label a symbol letters: capitals `height` mm tall, `at` the middle of the line of text vertically, where `{Parameter Name}` in `value` reads
 /// that parameter of the family, started, centred or ended (`align`) at `at`; it is drawn upright and unmirrored whatever the component does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -668,6 +710,21 @@ pub struct Label {
     pub value: String,
     #[serde(default, skip_serializing_if = "Align::is_left")]
     pub align: Align,
+    /// The project's text type its lettering is drawn in; none, the family's own stroke lettering as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_type: Option<String>,
+    /// Where `at` sits in its lettering; the middle of the line unless it says.
+    #[serde(default, skip_serializing_if = "VAlign::is_middle")]
+    pub valign: VAlign,
+    /// A width, in the family's units, past which its text wraps; none, it never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<Expr>,
+}
+
+impl VAlign {
+    fn is_middle(&self) -> bool {
+        *self == VAlign::Middle
+    }
 }
 
 /// A mark a family's plan draws in its own axes, sized by its parameters: the polyline of a `line` or an `arc`, a solid
@@ -713,6 +770,12 @@ pub struct Symbol {
     pub text: Option<Label>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dot: Option<Circle>,
+    /// A filled area of an annotation family (a mask, a solid block or a hatch); none for a line, an arc, a text or a dot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
+    /// The project's line style its line or arc is drawn in; none, `Thin Lines`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<Expr>,
     /// The subcategory of its family's category it is drawn in, by its English name (`Opening`: a door's swing, a window's
@@ -1087,6 +1150,10 @@ pub struct Family {
     pub adaptive: Option<crate::adaptive::Definition>,
     #[serde(default)]
     pub category: Category,
+    /// An annotation family's Scale with View: its millimetres are its paper's and grow with the view (on, the default), or
+    /// the model's and stay as they are. Components never read it.
+    #[serde(default = "options::yes", skip_serializing_if = "options::is_yes")]
+    pub scale_with_view: bool,
     /// Which fixture or fitting of its category it is (`wc`, `bend`…), one of [`Category::kinds`]: IFC writes its
     /// components' predefined type from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1160,6 +1227,7 @@ impl Default for Family {
         Family {
             adaptive: None,
             category: Category::default(),
+            scale_with_view: true,
             kind: None,
             ifc: None,
             parameters: Vec::new(),
@@ -1833,6 +1901,16 @@ fn renamed_in_label(value: &str, from: &str, to: &str) -> String {
 }
 
 impl Family {
+    /// Whether it is a two-dimensional annotation family, drawn on sheets and flat views.
+    pub fn is_annotation(&self) -> bool {
+        self.category.is_annotation()
+    }
+
+    /// Whether its millimetres are its paper's or the model's.
+    pub fn space(&self) -> Space {
+        if self.is_annotation() { Space::Annotation } else { Space::Model }
+    }
+
     /// Each material it names, given to `f`, which may put another in its place: its material parameters' values, its
     /// types' values of them, and its forms' materials (a form made of a material parameter names that, which is no
     /// material's name).
@@ -1929,8 +2007,11 @@ impl Family {
                 a.centre.iter_mut().chain([&mut a.radius, &mut a.from, &mut a.to]).for_each(&mut expr);
             }
             if let Some(l) = &mut sym.text {
-                l.at.iter_mut().chain([&mut l.height]).for_each(&mut expr);
+                l.at.iter_mut().chain([&mut l.height]).chain(&mut l.wrap).for_each(&mut expr);
                 l.value = renamed_in_label(&l.value, old, new);
+            }
+            if let Some(fill) = &mut sym.fill {
+                fill.rings.iter_mut().flatten().flatten().for_each(&mut expr);
             }
             if let Some(d) = &mut sym.dot {
                 d.centre.iter_mut().chain([&mut d.radius]).for_each(&mut expr);
@@ -2185,6 +2266,30 @@ impl Family {
         if self.types.is_empty() {
             return Err("it needs a type: add one to `types`".into());
         }
+        if self.is_annotation() {
+            if !self.forms.is_empty() {
+                return Err("an annotation family is two-dimensional: it has no forms or connectors".into());
+            }
+            for (what, present) in [
+                ("connectors", !self.connectors.is_empty()),
+                ("adaptive", self.adaptive.is_some()),
+                ("operation", self.operation.is_some()),
+                ("nested", !self.nested.is_empty() || !self.nested_instances.is_empty()),
+                ("work_plane_based", self.work_plane_based),
+                ("default_elevation", self.default_elevation != 0.0),
+                ("cut_with_voids_when_loaded", self.cut_with_voids_when_loaded),
+            ] {
+                if present {
+                    return Err(format!("an annotation family is two-dimensional: it has no `{what}`"));
+                }
+            }
+        } else if self.symbols.iter().any(|s| {
+            s.fill.is_some()
+                || s.style.is_some()
+                || s.text.as_ref().is_some_and(|l| l.text_type.is_some() || !l.valign.is_middle() || l.wrap.is_some())
+        }) {
+            return Err("fills, line styles, text types, vertical alignment and wrapping require an annotation family".into());
+        }
         if let Some(kind) = &self.kind {
             let kinds = self.category.kinds();
             if !kinds.iter().any(|(k, _)| k == kind) {
@@ -2356,6 +2461,9 @@ impl Family {
                 v.check_symbol().map_err(|e| format!("symbol {}: {e}", i + 1))?;
             }
         }
+        if self.is_annotation() {
+            annotation::check(self)?;
+        }
         self.check_options()?;
         self.check_connectors()?;
         self.check_nested(has_material, chain, total)?;
@@ -2367,7 +2475,11 @@ impl Family {
             let pieces = self
                 .values(t, &BTreeMap::new())
                 .and_then(|v| {
-                    self.marks_metered(&v, None, &mut meter)?;
+                    if self.is_annotation() {
+                        annotation::marks(self, &v)?;
+                    } else {
+                        self.marks_metered(&v, None, &mut meter)?;
+                    }
                     self.check_dimensions_for(&v)?;
                     self.check_pivot_values(&v)?;
                     // Its dimensions solved for the type: what they hold built where they put it.
@@ -2950,6 +3062,11 @@ impl Family {
 
 /// `e` as a number: itself, or its formula worked out over `values`; `read`, the formulas as read already.
 /// The names between braces in a label's `value`: `{Circuit}` reads the parameter `Circuit`.
+/// The parameters a label's value names in `{...}`, in the order it reads them; why it isn't a label's value, if it isn't.
+pub fn label_parameters(value: &str) -> Result<Vec<&str>, String> {
+    fields(value)
+}
+
 fn fields(value: &str) -> Result<Vec<&str>, String> {
     let (mut out, mut rest) = (Vec::new(), value);
     while let Some(open) = rest.find('{') {
@@ -2965,6 +3082,15 @@ fn fields(value: &str) -> Result<Vec<&str>, String> {
 /// A label's `value` with each `{Parameter}` replaced by that parameter's value: a number as plainly as it reads (3, 2.5), an
 /// area in m² and a volume in m³, words (a material's name, text) as they are.
 fn said_text(value: &str, values: &BTreeMap<String, Val>, parameters: &[Parameter]) -> Result<String, String> {
+    said_text_in(value, values, parameters, true)
+}
+
+/// Annotation labels may be empty when their parameter has no text yet.
+fn said_annotation_text(value: &str, values: &BTreeMap<String, Val>, parameters: &[Parameter]) -> Result<String, String> {
+    said_text_in(value, values, parameters, false)
+}
+
+fn said_text_in(value: &str, values: &BTreeMap<String, Val>, parameters: &[Parameter], filled: bool) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = value;
     for name in fields(value)? {
@@ -2991,7 +3117,7 @@ fn said_text(value: &str, values: &BTreeMap<String, Val>, parameters: &[Paramete
         }
     }
     out.push_str(rest);
-    if out.trim().is_empty() {
+    if filled && out.trim().is_empty() {
         return Err("its text is empty; give it a `value` with something to letter".into());
     }
     if out.chars().count() > MAX_TEXT {
@@ -3665,6 +3791,40 @@ fn hosted_library(language: crate::language::Language) -> Vec<(String, Value)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn annotation_family_checks_geometry_and_preserves_legacy_defaults() {
+        let mut source = json!({"category": "annotation", "types": {"Standard": {}}, "symbols": [
+            {"line": [[0, 0], [4, 2]], "style": "Thin Lines"},
+            {"fill": {"rings": [[[0, 0], [4, 0], [4, 2]]], "type": "Masking"}},
+            {"text": {"at": [0, 0], "height": 2, "value": "A", "text_type": "2.5mm", "valign": "top", "wrap": 4}}
+        ]});
+        let family: Family = serde_json::from_value(source.clone()).unwrap();
+        family.check(&|_| true).unwrap();
+        let values = family.values("Standard", &BTreeMap::new()).unwrap();
+        let marks = annotation::marks(&family, &values).unwrap();
+        assert!(matches!(
+            &marks[..],
+            [annotation::PaperMark::Line { .. }, annotation::PaperMark::Fill { .. }, annotation::PaperMark::Label { .. }]
+        ));
+        assert_eq!(family.options_json()["scale_with_view"], true);
+        let saved = serde_json::to_value(&family).unwrap();
+        assert!(saved.get("scale_with_view").is_none());
+        assert_eq!(serde_json::from_value::<Family>(saved).unwrap(), family);
+
+        source["symbols"][1]["fill"]["rings"][0][0][0] = json!("Missing");
+        let invalid: Family = serde_json::from_value(source).unwrap();
+        assert!(invalid.check(&|_| true).unwrap_err().contains("Missing"));
+
+        let legacy: Family = serde_json::from_value(json!({"types": {"Standard": {}}, "symbols": [
+            {"text": {"at": [0, 0], "height": 2, "value": "A"}}
+        ]}))
+        .unwrap();
+        legacy.check(&|_| true).unwrap();
+        let written = serde_json::to_value(legacy).unwrap();
+        assert!(written.get("scale_with_view").is_none());
+        assert_eq!(written["symbols"][0]["text"], json!({"at": [0.0, 0.0], "height": 2.0, "value": "A"}));
+    }
 
     fn with<'a>(values: &'a [(&'a str, f64)]) -> impl FnMut(&str) -> Result<f64, String> + 'a {
         move |n: &str| values.iter().find(|(k, _)| *k == n).map(|(_, v)| *v).ok_or_else(|| format!("no `{n}`"))

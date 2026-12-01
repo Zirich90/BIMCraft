@@ -29,6 +29,27 @@ impl Model {
         }
     }
 
+    /// A ceiling-type detector has its mounting base on the local +z face. A vertical wall
+    /// puts that face against the host, with the sensing head pointing out into the room.
+    pub(crate) fn wall_detector_placement(&self, c: &Component) -> Option<crate::hosting::Placement> {
+        let mount = c.mount.as_ref()?;
+        let category = self.families.get(&c.family)?.category;
+        if !matches!(mount.face.as_str(), "exterior" | "interior")
+            || !matches!(category, crate::family::Category::SmokeDetector | crate::family::Category::HeatDetector)
+        {
+            return None;
+        }
+        let (_, _, normal) = self.run_mount_frame(mount).ok()?;
+        let z = mul(normal, -1.0);
+        let tangent = [-normal[1], normal[0], 0.0];
+        let (sin, cos) = c.angle.to_radians().sin_cos();
+        let yaw = [cos, sin, 0.0];
+        let x = add(mul(tangent, dot(yaw, tangent)), mul(cross(z, tangent), -dot(yaw, normal)));
+        let surface = self.component_contact(c, &mount.face);
+        let local_base = self.component_contact_height(c, "bottom");
+        Some(crate::hosting::Placement { origin: add(surface, mul(normal, local_base)), axes: [x, cross(z, x), z], upright: false })
+    }
+
     fn component_contact(&self, c: &Component, face: &str) -> P3 {
         [c.at.0, c.at.1, self.elevation(c.level) + c.offset + self.component_contact_height(c, face)]
     }

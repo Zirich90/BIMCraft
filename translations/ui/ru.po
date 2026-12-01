@@ -1,0 +1,268 @@
+msgid ""
+msgstr ""
+"Language: ru\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "Apply"
+msgstr "Применить"
+
+msgid "Auto-route Wires"
+msgstr "Автопрокладка кабеля"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Equipment Coverage"
+msgstr "Зона действия оборудования"
+
+msgid "Low Voltage"
+msgstr "Слаботочные системы"
+
+msgid "Routing Height"
+msgstr "Высота трассы"
+
+msgid "Select at least two devices on one level in route order."
+msgstr "Выберите не менее двух приборов на одном этаже в порядке прокладки."
+
+msgid "Wire"
+msgstr "Кабель"
+
+msgid "Wire (EW): click its start and its end; a chain of clicks makes a wire for each step"
+msgstr "Кабель (EW): щёлкайте точки трассы. При включённой цепочке кабель продолжается после каждой точки."
+
+msgid "Wires"
+msgstr "Кабели"
+
+msgid "Low Voltage Equipment"
+msgstr "Слаботочное оборудование"
+
+msgid "Create Electrical Line"
+msgstr "Создать электрическую линию"
+
+msgid "Only Draw Cables"
+msgstr "Только нарисовать кабели"
+
+msgid "Structured Cabling"
+msgstr "СКС"
+
+msgid "Fire Alarm"
+msgstr "Пожарная сигнализация"
+
+msgid "Visual Evacuation Alert"
+msgstr "Световое СОУЭ"
+
+msgid "Sound Evacuation Alert"
+msgstr "Звуковое СОУЭ"
+
+msgid "Voice Evacuation Alert"
+msgstr "Речевое СОУЭ"
+
+msgid "CCTV"
+msgstr "Видеонаблюдение"
+
+msgid "Access Control"
+msgstr "СКУД"
+
+msgid "Intrusion Alarm"
+msgstr "Охранная сигнализация"
+
+msgid "Accessible Emergency Communication"
+msgstr "Связь МГН"
+
+msgid "Fire Alarm Panel"
+msgstr "Приёмно-контрольный прибор"
+
+msgid "Exit Sign"
+msgstr "Световое табло «Выход»"
+
+msgid "Sounder"
+msgstr "Звуковой оповещатель"
+
+msgid "Ceiling Speaker"
+msgstr "Потолочный громкоговоритель"
+
+msgid "Camera"
+msgstr "Камера"
+
+msgid "Motion Detector"
+msgstr "Извещатель движения"
+
+msgid "Video Recorder"
+msgstr "Видеорегистратор"
+
+msgid "Door Controller"
+msgstr "Контроллер СКУД"
+
+msgid "Card Reader"
+msgstr "Считыватель карт"
+
+msgid "Electric Lock"
+msgstr "Электрозамок"
+
+msgid "Request to Exit Button"
+msgstr "Кнопка выхода"
+
+msgid "Intrusion Control Panel"
+msgstr "Панель охранной сигнализации"
+
+msgid "Magnetic Door Contact"
+msgstr "Магнитоконтактный извещатель"
+
+msgid "Voice Evacuation Amplifier"
+msgstr "Усилитель СОУЭ"
+
+msgid "Accessible Call Station"
+msgstr "Кнопка вызова МГН"
+
+msgid "Emergency Communication Station"
+msgstr "Пульт связи МГН"
+
+msgid "Electrical Line Diagram"
+msgstr "Структурная схема"
+
+msgid "Page"
+msgstr "Лист"
+
+msgid "Zoom"
+msgstr "Масштаб"
+
+msgid "None yet"
+msgstr "Пока нет данных"
+
+msgid "Electrical Equipment Nodes"
+msgstr "Узлы оборудования"
+
+msgid "Create Node from Selection"
+msgstr "Создать узел из выделения"
+
+msgid "Move Node Symbol"
+msgstr "Перенести УГО узла"
+
+msgid "Place Node Symbol"
+msgstr "Поставить УГО узла"
+
+msgid "Click the plan to place the node symbol."
+msgstr "Укажите точку УГО узла на плане."
+
+msgid "Shared sections: review circuit compatibility and project rules before applying."
+msgstr "Совместная прокладка: перед применением проверьте совместимость цепей и требования проекта."
+
+msgid "Length"
+msgstr "Длина"
+
+msgid "Cables"
+msgstr "Кабели"
+
+msgid "System"
+msgstr "Система"
+
+msgid "Carrier Type"
+msgstr "Тип КНС"
+
+msgid "Fill (%)"
+msgstr "Заполнение (%)"
+
+msgid "Carrier Layout"
+msgstr "Раскладка КНС"
+
+msgid "Sections without a fitting type: {}"
+msgstr "Участков без подходящего типоразмера: {}"
+
+msgid "No Fitting Type"
+msgstr "Нет типоразмера"
+
+msgid "Merge Distance"
+msgstr "Расстояние объединения"
+
+msgid "Box Fill (%)"
+msgstr "Заполнение короба (%)"
+
+msgid "Tray Fill (%)"
+msgstr "Заполнение лотка (%)"
+
+msgid "Conduit Fill (%)"
+msgstr "Заполнение трубы (%)"
+
+msgid "Box"
+msgstr "Короб"
+
+msgid "Tray"
+msgstr "Лоток"
+
+msgid "Conduit"
+msgstr "Труба"
+
+msgid "Automatic"
+msgstr "Автоматически"
+
+msgid "Preview"
+msgstr "Предпросмотр"
+
+msgid "Level"
+msgstr "Уровень"
+
+msgid "Project"
+msgstr "Проект"
+
+msgid "Ring connections are incomplete; verify the cable ends before sharing a carrier."
+msgstr "У кольца отсутствуют физические привязки. Проверьте концы указанных кабелей перед совместной прокладкой."
+
+msgid "Check fire protection and other circuits separately before sharing this carrier."
+msgstr "Проверьте назначение цепей СПЗ и остальных цепей перед совместной прокладкой."
+
+msgid "Keep the departure and return of this ring in separate carriers."
+msgstr "Для прямой и обратной ветвей кольца укажите разные КНС."
+
+msgid "Attach Existing Wire"
+msgstr "Привязать существующий кабель"
+
+msgid "Overlapping wires: select a wire and confirm the attachment."
+msgstr "Выберите подходящий участок кабеля и подтвердите привязку к КНС."
+
+msgid "Attach Selected Wire"
+msgstr "Привязать выбранный кабель"
+
+msgid "Wire {}"
+msgstr "Кабель {}"
+
+msgid "No cable mark"
+msgstr "Марка не задана"
+
+msgid "Line {}"
+msgstr "Линия {}"
+
+msgid "Draw Cable in Carrier"
+msgstr "Проложить кабель в КНС"
+
+msgid "Entry from carrier start"
+msgstr "Вход от начала КНС"
+
+msgid "Exit from carrier start"
+msgstr "Выход от начала КНС"
+
+msgid "Continue the cable ending at entry"
+msgstr "Продолжить кабель, подходящий к входу"
+
+msgid "Place Cable"
+msgstr "Проложить кабель"
+
+msgid "Compartment"
+msgstr "Отсек"
+
+msgid "Pick Entry and Exit on Plan"
+msgstr "Указать вход и выход на плане"
+
+msgid "Click the cable entry on the tray"
+msgstr "Укажите вход кабеля на лотке"
+
+msgid "Click the cable exit on the tray"
+msgstr "Укажите выход кабеля на лотке"
+
+msgid "Length in carrier: {}"
+msgstr "Длина в КНС: {}"
+
+msgid "Choose an entry with a compatible free cable end."
+msgstr "Укажите вход со свободным концом кабеля подходящей системы."
+
+msgid "Select the cable to continue"
+msgstr "Выберите кабель для продолжения"

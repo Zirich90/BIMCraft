@@ -166,6 +166,8 @@ pub struct Session {
     revision_snapshot: Option<(Weak<Model>, crate::ids::Guid)>,
     /// Where the model was opened from or last saved to.
     pub path: Option<PathBuf>,
+    /// The source IFC of an import, which remains an untitled project until Save As.
+    pub(crate) ifc_source: Option<PathBuf>,
     /// The phase, and the design option (`set: option`), what a command makes is made in; none: the
     /// project's first phase, and no option. Not the model's: set with `phase` and `option`.
     pub phase: Option<String>,
@@ -274,6 +276,7 @@ impl Session {
             model: Arc::new(Model::new("Project")),
             revision_snapshot: None,
             path: None,
+            ifc_source: None,
             phase: None,
             option: None,
             undo: Vec::new(),
@@ -352,6 +355,14 @@ impl Session {
         Arc::new(model)
     }
 
+    pub fn project_directory(&self) -> Option<&Path> {
+        self.ifc_source
+            .as_deref()
+            .or(self.path.as_deref())?
+            .parent()
+            .map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+    }
+
     pub fn catalogue_path(&self) -> Option<&Path> {
         match &self.path {
             Some(project) => self.catalogue_for(project),
@@ -388,6 +399,7 @@ impl Session {
     pub fn reset(&mut self, model: Model, path: Option<PathBuf>) {
         self.model = Arc::new(model);
         self.path = path;
+        self.ifc_source = None;
         self.catalogue_untitled = None;
         self.catalogue_read_only = false;
         (self.phase, self.option) = (None, None);
@@ -912,6 +924,7 @@ impl Session {
     pub fn transaction<T>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
         let before = Arc::clone(&self.model);
         let checked = self.verified.as_ref().is_some_and(|v| Arc::ptr_eq(v, &before));
+        let ifc_source = self.ifc_source.clone();
         let (path, phase, option) = (self.path.clone(), self.phase.clone(), self.option.clone());
         let (mut undo, redo, resets) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo), self.resets);
         let catalogue_owned = self.catalogue_owned.clone();
@@ -926,6 +939,7 @@ impl Session {
                 let binding_changed =
                     self.path != path || self.catalogue_untitled != catalogue_untitled || self.catalogue_bindings != catalogue_bindings;
                 (self.model, self.path, self.phase, self.option) = (before, path, phase, option);
+                self.ifc_source = ifc_source;
                 (self.undo, self.redo) = (undo, redo);
                 self.catalogue_untitled = catalogue_untitled;
                 self.catalogue_bindings = catalogue_bindings;

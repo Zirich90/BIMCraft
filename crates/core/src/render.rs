@@ -22,7 +22,7 @@ use tiny_skia::{Color, FillRule, IntSize, LineCap, LineJoin, Paint, PathBuilder,
 use crate::engineering::{self, System};
 use crate::geom::{self, P2};
 use crate::graphics::{Detail, Look, engineering_of, scale_of};
-use crate::model::Guid;
+use crate::model::{Annotation, Guid};
 use crate::model::{
     CEILING_CUT, Ceiling, DetailLine, DimKind, Dimension, Element, FilledRegion, Floor, Function, Id, Key, Layer, Model, Note, Opening,
     Pattern, PlanRange, Railing, Ramp, Roof, Section, Shaft, Stair, TOL, Tag, View3D, Wall,
@@ -266,6 +266,7 @@ pub struct Drawing {
     regions: regions::Layers,
     /// What it could not draw as asked, in English (a fill pattern too dense, or unsupported lettering): for a front end to say.
     pub notes: Vec<String>,
+    pub(crate) text_override: Option<crate::text::TextType>,
     /// What the pens draw in this view, mm on paper: the project's line weights at its scale.
     pub(crate) weights: Weights,
     /// The element being drawn now, and the part of it.
@@ -294,6 +295,7 @@ impl Drawing {
         d.parts = self.parts.clone();
         d.pens = self.pens.clone();
         d.notes = self.notes.clone();
+        d.text_override = self.text_override.clone();
         d
     }
 
@@ -308,6 +310,7 @@ impl Drawing {
             subs: Vec::new(),
             regions: regions::Layers::default(),
             notes: Vec::new(),
+            text_override: None,
             weights: Weights::default(),
             owner: None,
             part: Part::Projection,
@@ -417,7 +420,11 @@ impl Drawing {
     /// What a link builds, first, so what the project draws lies over it: each kept in the order it was drawn in.
     pub(crate) fn linked_under(&mut self) {
         let under = |o: &Option<Id>| o.is_some_and(crate::link::is_linked);
-        if !self.owners.iter().any(under) {
+        self.owners_under(under);
+    }
+
+    pub(crate) fn owners_under(&mut self, under: impl Fn(&Option<Id>) -> bool) {
+        if !self.owners.iter().any(&under) {
             return;
         }
         let subs = self.take_subs();
@@ -537,6 +544,17 @@ impl Drawing {
         }
     }
 
+    fn typed_layout(&self, text: &str, height: f32) -> Option<crate::text::Layout> {
+        let mut kind = self.text_override.clone()?;
+        kind.size = f64::from(height);
+        let styles = crate::text::styles(&kind, text, false, &[]);
+        Some(crate::text::layout(&kind, text, &styles))
+    }
+
+    pub(crate) fn text_width(&self, text: &str, height: f32) -> f32 {
+        self.typed_layout(text, height).map_or_else(|| font::width(text, height), |l| l.width as f32)
+    }
+
     /// `text` centred on `at` px, capitals `height` px tall.
     pub(crate) fn text(&mut self, text: &str, at: (f32, f32), height: f32, color: Rgb) {
         self.text_turned(text, at, height, 0.0, color);
@@ -562,6 +580,13 @@ impl Drawing {
     /// `text` centred on `(x, y)` px, capitals `height` px tall, turned `angle` radians clockwise
     /// on screen (y runs down).
     pub(crate) fn text_turned(&mut self, text: &str, (x, y): (f32, f32), height: f32, angle: f32, color: Rgb) {
+        if let Some(layout) = self.typed_layout(text, height) {
+            let (sin, cos) = angle.sin_cos();
+            let half = (layout.width / 2.0) as f32;
+            let at = (x - half * cos + height / 2.0 * sin, y - half * sin - height / 2.0 * cos);
+            lettering(self, &layout, NoteFrame { at, k: 1.0, angle }, color);
+            return;
+        }
         // Only this lettering path substitutes '?' directly. Notes have their own font fallback.
         for ch in text.chars() {
             if self.notes.len() >= 32 {
@@ -841,7 +866,7 @@ fn plan_candidates<'a>(
         out.extend(lookup.referrers(p));
     }
     out.extend(lookup.referrers(&level));
-    out.extend(tags_of_level(m, &lookup, level));
+    out.extend(tags_of_level(m, &lookup, level).iter().copied());
     out.extend(lookup.rare("column"));
     out.extend(lookup.rare("structuralcolumn"));
     out.extend(additional_fire_zones(m, level));
@@ -857,7 +882,11 @@ fn additional_fire_zones(m: &Model, level: Guid) -> impl Iterator<Item = Id> + '
 /// The tags that may be in plan `key` of `level` with no view of their own, by id: those of what is of the level
 /// (`Model::level_of`), what points at it, the doors and windows in its walls, the railings on its stairs and ramps, and
 /// the annotation in its plan views.
-fn tags_of_level(m: &Model, lookup: &crate::derived::Lookup, level: Guid) -> std::collections::BTreeSet<Id> {
+fn tags_of_level(m: &Model, lookup: &crate::derived::Lookup, level: Guid) -> std::sync::Arc<std::collections::BTreeSet<Id>> {
+    m.derived.level_tags(&m.elements, level, || find_tags_of_level(m, lookup, level))
+}
+
+fn find_tags_of_level(m: &Model, lookup: &crate::derived::Lookup, level: Guid) -> std::collections::BTreeSet<Id> {
     let mut hosts: Vec<Id> = lookup.referrers(&level).collect();
     let mut more = Vec::new();
     for &id in &hosts {
@@ -902,6 +931,8 @@ fn plan_filter<'a>(
             // A 3D view's own dimension shows in no plan.
             Element::Dimension3D(_) => false,
             Element::Text(_)
+            | Element::Annotation(_)
+            | Element::ElectricalNode(_)
             | Element::DetailLine(_)
             | Element::FilledRegion(_)
             | Element::Dimension(_)
@@ -944,21 +975,25 @@ fn style_of(m: &Model, owner: Option<Id>, sub: Option<&'static str>) -> ObjectSt
 /// Whether what `owner` is draws in the annotation's pens: a dimension, a tag, text, a spot elevation, a grid, a level, a
 /// room's tag, the mark of a section or an elevation. The rest is the model's.
 fn annotates(m: &Model, owner: Option<Id>) -> bool {
-    matches!(
-        owner.and_then(|id| m.elements.get(id)),
+    // An annotation family that doesn't grow with the view is drawn in the model's line weights, as its size is the
+    // model's too; on a sheet every symbol is annotation, which the sheet's own draw says.
+    match owner.and_then(|id| m.elements.get(id)) {
+        Some(Element::Annotation(a)) => m.families.get(&a.family).is_none_or(|f| f.scale_with_view),
         Some(
             Element::Dimension(_)
-                | Element::Tag(_)
-                | Element::Text(_)
-                | Element::Spot(_)
-                | Element::Grid(_)
-                | Element::Level(_)
-                | Element::Room(_)
-                | Element::FireZone(_)
-                | Element::Section(_)
-                | Element::Elevation(_)
-        )
-    )
+            | Element::Tag(_)
+            | Element::ElectricalNode(_)
+            | Element::Text(_)
+            | Element::Spot(_)
+            | Element::Grid(_)
+            | Element::Level(_)
+            | Element::Room(_)
+            | Element::FireZone(_)
+            | Element::Section(_)
+            | Element::Elevation(_),
+        ) => true,
+        _ => false,
+    }
 }
 
 /// What of each cut outline is the edge of what the view cuts, as runs of points: its edges, but for the stretches
@@ -1263,9 +1298,9 @@ fn plan_shows_among(m: &Model, key: Guid, among: bool) -> Vec<P2> {
     let engineering = engineering_of(m, key);
     let index = match m.derived.made(&m.elements) {
         Some(_) if among => None,
-        _ => Some(walls::Index::new(m)),
+        _ => Some(m.wall_index()),
     };
-    let index = index.as_ref();
+    let index = index.as_deref();
     let mut components = crate::component_geometry::Components::new(m);
     let elements: Vec<(Id, &Element)> =
         if among { plan_elements(m, key, level, &r, false, &mut components) } else { m.elements.iter().map(|(id, e)| (*id, e)).collect() };
@@ -1289,7 +1324,7 @@ fn plan_shows_among(m: &Model, key: Guid, among: bool) -> Vec<P2> {
         let lookup = m.lookup();
         let mut ids: std::collections::BTreeSet<Id> = lookup.other().collect();
         ids.extend(lookup.referrers(&level));
-        ids.extend(tags_of_level(m, &lookup, level));
+        ids.extend(tags_of_level(m, &lookup, level).iter().copied());
         ids.extend(additional_fire_zones(m, level));
         ids.extend(lookup.referrers(&key));
         if let Some(Element::PlanView(crate::model::PlanView { parent: Some(p), .. })) = m.elements.get(key) {
@@ -1350,7 +1385,12 @@ fn plan_shows_among(m: &Model, key: Guid, among: bool) -> Vec<P2> {
             Element::Railing(rl) if m.level_of(e) == Some(level) => extent.extend(stairs::railing(m, rl).into_iter().map(|(p, _)| p)),
             crate::model::run_arm!(_) if m.level_of(e) == Some(level) => extent.extend(crate::runs::outline_in(m, *id, index)),
             Element::Roof(r) if r.level == level || m.level_above(level) == Some(r.level) => extent.extend(m.roof_outline(r)),
+            Element::ElectricalNode(n) if m.annotation_in(e, key) => extent.extend(n.placement.as_ref().map(|p| p.at)),
             Element::Text(n) if m.annotation_in(e, key) => extent.extend([Some(n.at), n.leader].into_iter().flatten()),
+            Element::Annotation(a) if m.annotation_in(e, key) => {
+                extent.push(a.at);
+                extent.extend(annotation_corners(m, a));
+            }
             Element::DetailLine(l) if m.annotation_in(e, key) => extent.extend(l.curve.points()),
             Element::FilledRegion(r) if m.annotation_in(e, key) => extent.extend(r.sketch.iter().flat_map(|l| l.points())),
             Element::DetailGroup(g) if m.annotation_in(e, key) => extent.push(g.at),
@@ -1377,6 +1417,7 @@ pub fn sketch(m: &Model, view: View, id: Id, e: &Element) -> Drawing {
         Element::Dimension(dm) => dimension(&mut d, m, dm),
         Element::Tag(t) => tag(&mut d, m, t, &crate::rooms::Rooms::new(m)),
         Element::Text(n) => note(&mut d, m, n),
+        Element::Annotation(a) => annotation_symbol(&mut d, m, a, false),
         Element::DetailLine(l) => detail_line(&mut d, m, l),
         Element::FilledRegion(r) => filled_region(&mut d, m, r),
         Element::DetailGroup(g) => detail_group(&mut d, m, g),
@@ -1402,7 +1443,7 @@ pub fn sketch(m: &Model, view: View, id: Id, e: &Element) -> Drawing {
         Element::Component(c) => {
             component(&mut d, m, &m.component_pieces(c));
             if d.detail != Detail::Coarse {
-                marks(&mut d, &m.component_marks(c));
+                marks(&mut d, &m.component_marks(c), component_ugo_color(m, c, None));
             }
         }
         // Drawn at its sill, where the cut plane would pass through it whatever the plan's cut is.
@@ -2285,6 +2326,7 @@ impl SectionOverlay {
             subs: b.subs.clone(),
             regions: regions::Layers::new(b.regions.end(), Some(self.id)),
             notes: b.notes.clone(),
+            text_override: b.text_override.clone(),
             weights: b.weights,
             owner: None,
             part: b.part,
@@ -2923,6 +2965,7 @@ fn section_finish_cancellable(m: &Model, id: Id, mut d: Drawing, cancelled: &(dy
         d.owner = Some(nid);
         match e {
             Element::Text(n) if m.same(n.view, id) => note(&mut d, m, n),
+            Element::Annotation(a) if m.same(a.view, id) => annotation_symbol(&mut d, m, a, false),
             Element::DetailLine(l) if m.same(l.view, id) => detail_line(&mut d, m, l),
             Element::DetailGroup(g) if m.same(g.view, id) => detail_group(&mut d, m, g),
             Element::RepeatingDetail(r) if m.same(r.view, id) => r.groups().iter().for_each(|g| detail_group(&mut d, m, g)),
@@ -3197,13 +3240,14 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
     let level = m.plan_level(key).map_or(key, |l| m.guid(l));
     let index = match m.derived.made(&m.elements) {
         Some(_) if among => None,
-        _ => Some(walls::Index::new(m)),
+        _ => Some(m.wall_index()),
     };
-    let index = index.as_ref();
+    let index = index.as_deref();
     let mut d = Drawing::new(view);
     (d.k, d.paper, d.detail, d.weights) = (k, paper_of(n, view.scale), detail_of(m, key), m.line_weights().at(n));
     let look = Look::of(m, key);
-    let shown = |id: Id| look.shows(id);
+    let node_members = if up { Default::default() } else { crate::low_voltage::nodes::plan_members(m, key, |id| look.shows(id)) };
+    let shown = |id: Id| look.shows(id) && !node_members.contains(&id);
     // Engineering Level Mode: the engineering systems whole by their level, the architecture a pale backdrop.
     let eng_mode = engineering_of(m, key);
     let eng = |id: Id| eng_mode && m.elements.get(id).is_some_and(|e| engineering::system_of(m, e).is_some());
@@ -3309,6 +3353,7 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
     if coloured {
         d.solid_fills_under(under);
     }
+    let ugo_colors = crate::low_voltage::systems::plan_ugo_colors(m);
     // Components it sees, in projection, as Revit draws furniture: whole while any of one is under
     // the cut plane and over the view depth; and the symbols of those on its level.
     for (&id, e) in all().filter(|(id, _)| shown(**id)) {
@@ -3331,7 +3376,7 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
         // the detail levels their Visibility Settings say (Medium and Fine, unless they say).
         if c.level == level {
             let shown = m.component_marks_in(c, d.detail);
-            marks(&mut d, &shown);
+            marks(&mut d, &shown, component_ugo_color(m, c, ugo_colors.get(&m.guid(id)).copied()));
         }
     }
     // Walls and columns below the cut plane, as seen from it; past the bottom, faint.
@@ -3670,7 +3715,16 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
         }
     }
     if eng_mode {
-        engineering_overlay(&mut d, m, &mut components, level);
+        engineering_overlay(&mut d, m, &mut components, level, &ugo_colors, &node_members);
+    }
+    if eng_mode || graphics.detector_coverage {
+        for coverage in
+            crate::low_voltage::coverage::equipment_coverage(m, |id, floor, at| !node_members.contains(&id) && floor == level && inside(at))
+        {
+            let ink = if coverage.directional { Rgb(50, 115, 155) } else { Rgb(180, 65, 50) };
+            d.owner = Some(coverage.id);
+            d.dashed(&coverage.ring, Pen::PROJECTION, ink, true);
+        }
     }
     // Property text waits for room bounds, independent of element creation order. Hidden,
     // other-level and cropped-out room tags never take space here.
@@ -3719,6 +3773,15 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
             // A circuit, on the plan of its board's level, which is none of an annotation's own views.
             Element::Circuit(c) if !up && m.level_of(e) == Some(level) => circuit_mark(&mut d, m, c),
             Element::Text(n) if m.annotation_in(e, key) && inside(n.at) => note(&mut d, m, n),
+            Element::Annotation(a) if m.annotation_in(e, key) && inside(a.at) => annotation_symbol(&mut d, m, a, false),
+            Element::ElectricalNode(node) if !up && m.annotation_in(e, key) => {
+                if let Some(p) = &node.placement
+                    && inside(p.at)
+                {
+                    let scale = d.k * crate::sheet::DENSITY as f32;
+                    crate::low_voltage::nodes::plan_symbol(&mut d, m, node, p.at, scale);
+                }
+            }
             Element::DetailLine(l) if m.annotation_in(e, key) => detail_line(&mut d, m, l),
             Element::DetailGroup(g) if m.annotation_in(e, key) => detail_group(&mut d, m, g),
             Element::RepeatingDetail(r) if m.annotation_in(e, key) => r.groups().iter().for_each(|g| detail_group(&mut d, m, g)),
@@ -3748,6 +3811,7 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
                         | Element::Tag(_)
                         | Element::Circuit(_)
                         | Element::Text(_)
+                        | Element::Annotation(_)
                         | Element::Spot(_)
                         | Element::Elevation(_)
                 )
@@ -3777,7 +3841,14 @@ fn draw_plan_among(m: &Model, key: Guid, view: View, up: bool, k: f32, n: f64, t
 
 /// In Engineering Level Mode: the engineering systems of `level` drawn whole, whatever the cut plane and the view depth:
 /// each route thick in its system's colour, its wires as a plan labels them, and its devices over them.
-fn engineering_overlay(d: &mut Drawing, m: &Model, components: &mut crate::component_geometry::Components, level: crate::ids::Guid) {
+fn engineering_overlay(
+    d: &mut Drawing,
+    m: &Model,
+    components: &mut crate::component_geometry::Components,
+    level: crate::ids::Guid,
+    ugo_colors: &std::collections::BTreeMap<crate::ids::Guid, Rgb>,
+    node_members: &std::collections::BTreeSet<Id>,
+) {
     d.part(Part::Projection);
     // Routes first, so the devices lie over them.
     for (&id, e) in &m.elements {
@@ -3799,11 +3870,12 @@ fn engineering_overlay(d: &mut Drawing, m: &Model, components: &mut crate::compo
     // The devices over their routes.
     for (&id, e) in &m.elements {
         let Element::Component(c) = e else { continue };
-        if engineering::system_of(m, e).is_none() || c.level != level {
+        if engineering::system_of(m, e).is_none() || c.level != level || node_members.contains(&id) {
             continue;
         }
         d.owner = Some(id);
         component(d, m, &components.pieces(c));
+        marks(d, &m.component_marks_in(c, d.detail), component_ugo_color(m, c, ugo_colors.get(&m.guid(id)).copied()));
     }
     d.owner = None;
 }
@@ -3834,15 +3906,24 @@ fn engineering_backdrop(d: &mut Drawing, m: &Model) {
     }
 }
 
-/// A family's plan marks, in the model's axes: its lines and lettering in the category's pen, its dots solid ink.
-fn marks(d: &mut Drawing, marks: &[crate::family::Mark]) {
+fn component_ugo_color(m: &Model, c: &crate::model::Component, assigned: Option<Rgb>) -> Rgb {
+    assigned
+        .or_else(|| {
+            let family = m.families.get(&c.family)?;
+            crate::low_voltage::systems::unassigned_ugo_color(family.category)
+        })
+        .unwrap_or(INK)
+}
+
+/// A family's plan marks in the category's pen and the component's symbol colour.
+fn marks(d: &mut Drawing, marks: &[crate::family::Mark], color: Rgb) {
     use crate::family::Mark;
     for mark in marks {
         match mark {
-            Mark::Line(pts) => d.line(pts, BY_CATEGORY, INK, false),
+            Mark::Line(pts) => d.line(pts, BY_CATEGORY, color, false),
             Mark::Label { at, height, text, align } => {
                 for line in crate::family::lettering(text, *at, *height, *align) {
-                    d.line(&line, BY_CATEGORY, INK, false);
+                    d.line(&line, BY_CATEGORY, color, false);
                 }
             }
             Mark::Dot { centre, radius } => {
@@ -3853,7 +3934,7 @@ fn marks(d: &mut Drawing, marks: &[crate::family::Mark]) {
                         P2(centre.0 + radius * c, centre.1 + radius * s)
                     })
                     .collect::<Vec<_>>();
-                d.fill(&[ring], INK);
+                d.fill(&[ring], color);
             }
         }
     }
@@ -4608,7 +4689,7 @@ fn opening(d: &mut Drawing, m: &Model, e: &Element, o: &Opening, w: &Wall, cut: 
                 continue;
             }
             d.sub(sub);
-            marks(d, std::slice::from_ref(&mark));
+            marks(d, std::slice::from_ref(&mark), INK);
         }
         d.sub(None);
         d.part(Part::Cut);
@@ -5280,6 +5361,191 @@ pub(crate) fn note(d: &mut Drawing, m: &Model, n: &Note) {
     }
 }
 
+/// Where an annotation instance's own millimetres land: its `at`, turned and, mirrored, reflected, and how many model (or
+/// paper) millimetres one of its own is. Its labels stay readable: `text` places them without the mirror.
+#[derive(Clone, Copy)]
+struct AnnotationPlace {
+    at: P2,
+    angle: f64,
+    mirrored: bool,
+    k: f64,
+}
+
+impl AnnotationPlace {
+    fn point(self, q: P2) -> P2 {
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let q = P2(q.0, if self.mirrored { -q.1 } else { q.1 });
+        P2(self.at.0 + (q.0 * cos - q.1 * sin) * self.k, self.at.1 + (q.0 * sin + q.1 * cos) * self.k)
+    }
+
+    /// A label's lettering point: turned with the instance but never mirrored, so it reads.
+    fn upright(self, q: P2, at: P2) -> P2 {
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let d = q - at;
+        let anchor = self.point(at);
+        P2(anchor.0 + (d.0 * cos - d.1 * sin) * self.k, anchor.1 + (d.0 * sin + d.1 * cos) * self.k)
+    }
+}
+
+/// An annotation family's instance: its fills, lines, arcs, dots and labels, laid out in the family's millimetres. On a
+/// sheet one of them is a paper millimetre; in a view it is `scale_with_view`: a paper millimetre, grown by the view's
+/// scale, or a model millimetre as it is.
+pub(crate) fn annotation_symbol(d: &mut Drawing, m: &Model, a: &Annotation, sheet: bool) {
+    let Some(f) = m.families.get(&a.family) else { return };
+    if !f.is_annotation() {
+        return;
+    }
+    let values = match f.values(&a.type_name, &a.params) {
+        Ok(v) => v,
+        Err(e) => {
+            note_once(d, format!("annotation {}: {e}", a.family));
+            return;
+        }
+    };
+    let marks = match crate::family::annotation::marks(f, &values) {
+        Ok(v) => v,
+        Err(e) => {
+            note_once(d, format!("annotation {}: {e}", a.family));
+            return;
+        }
+    };
+    let k = if sheet || !f.scale_with_view { 1.0 } else { scale_of(m, a.view) };
+    let place = AnnotationPlace { at: a.at, angle: a.angle, mirrored: a.mirrored, k };
+    let px_per_unit = k * d.view.scale;
+    // Fills first, so a mask hides the model under the rest of the symbol.
+    for mark in &marks {
+        let crate::family::annotation::PaperMark::Fill { rings, type_name } = mark else { continue };
+        let rings: Vec<Vec<P2>> = rings.iter().map(|r| r.iter().map(|p| place.point(*p)).collect()).collect();
+        let Some(first) = rings.first() else { continue };
+        let mut pieces = vec![first.clone()];
+        for hole in rings.iter().skip(1) {
+            pieces = walls::minus(&pieces, hole);
+        }
+        let part = std::mem::replace(&mut d.part, Part::Pattern);
+        let t = m.region_types.get(type_name.as_deref().unwrap_or(crate::fills::SOLID_BLACK));
+        let masking =
+            t.is_some_and(|t| t.masking) || type_name.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(crate::fills::MASKING));
+        if masking {
+            d.fill(&pieces, PAPER);
+            regions::mask(d, &pieces);
+        }
+        let mut layers: Vec<(&crate::fills::FillPattern, Rgb)> = Vec::new();
+        if let Some(t) = t {
+            for (name, color) in [(&t.background, t.background_color), (&t.foreground, t.foreground_color)] {
+                if let Some(p) = name.as_ref().and_then(|n| m.fill_patterns.get(n)) {
+                    layers.push((p, Rgb(color[0], color[1], color[2])));
+                }
+            }
+        }
+        if layers.is_empty() && !masking {
+            d.fill(&pieces, Rgb(0, 0, 0));
+        }
+        for (p, color) in layers {
+            fill_pattern(d, p, &rings, &pieces, color, (P2(0.0, 0.0), 0.0));
+        }
+        d.part = part;
+    }
+    for mark in &marks {
+        match mark {
+            crate::family::annotation::PaperMark::Fill { .. } => {}
+            crate::family::annotation::PaperMark::Dot { centre, radius } => {
+                let (centre, radius) = (place.point(*centre), *radius * k);
+                let ring: Vec<P2> = (0..24).map(|j| centre + crate::model::heading(f64::from(j) * 15.0) * radius).collect();
+                d.fill(&[ring], INK);
+            }
+            crate::family::annotation::PaperMark::Line { pts, style } => {
+                let pts: Vec<P2> = pts.iter().map(|p| place.point(*p)).collect();
+                match style.as_deref().and_then(|n| m.line_styles.get(n)) {
+                    Some(st) => d.styled(m, st, pts.iter().map(|p| d.view.px(*p)).collect(), false),
+                    None => d.line(&pts, Pen::FINE, INK, false),
+                }
+                if let Some(n) = style
+                    && !m.line_styles.contains_key(n)
+                {
+                    note_once(d, format!("annotation `{}`: there's no line style `{n}`; Thin Lines is used", a.family));
+                }
+            }
+            crate::family::annotation::PaperMark::Label { at, height, text, align, text_type, valign, wrap } => {
+                let color = text_type.as_deref().and_then(|n| m.text_types.get(n)).map_or(INK, |t| Rgb(t.color[0], t.color[1], t.color[2]));
+                match text_type.as_deref().and_then(|n| m.text_types.get(n)) {
+                    Some(t) => {
+                        let typed = match wrap {
+                            Some(w) => wrap_text(t, text, *w),
+                            None => text.clone(),
+                        };
+                        let layout = crate::text::layout(t, &typed, &[]);
+                        let x = match align {
+                            crate::family::Align::Left => 0.0,
+                            crate::family::Align::Center => -layout.width / 2.0,
+                            crate::family::Align::Right => -layout.width,
+                        };
+                        let y = match valign {
+                            crate::family::VAlign::Top => 0.0,
+                            crate::family::VAlign::Middle => layout.height / 2.0,
+                            crate::family::VAlign::Bottom => layout.height,
+                        };
+                        let top = place.upright(*at + P2(x, y), *at);
+                        let frame = NoteFrame { at: d.view.px(top), k: px_per_unit as f32, angle: -(a.angle.to_radians() as f32) };
+                        lettering(d, &layout, frame, color);
+                    }
+                    None => {
+                        if let Some(n) = text_type {
+                            note_once(d, format!("annotation `{}`: there's no text type `{n}`; its lettering is used", a.family));
+                        }
+                        let y = match valign {
+                            crate::family::VAlign::Top => -*height / 2.0,
+                            crate::family::VAlign::Middle => 0.0,
+                            crate::family::VAlign::Bottom => *height / 2.0,
+                        };
+                        for line in crate::family::lettering(text, *at + P2(0.0, y), *height, *align) {
+                            let pts: Vec<P2> = line.iter().map(|p| place.upright(*p, *at)).collect();
+                            d.line(&pts, Pen::FINE, color, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The corners of an annotation instance's box, in the view's own terms: what its plan's extent and its picking need.
+fn annotation_corners(m: &Model, a: &Annotation) -> Vec<P2> {
+    let Some(f) = m.families.get(&a.family).filter(|f| f.is_annotation()) else { return Vec::new() };
+    let Ok(values) = f.values(&a.type_name, &a.params) else { return Vec::new() };
+    let Ok(Some([lo, hi])) = crate::family::annotation::bounds(f, &values) else { return Vec::new() };
+    let k = if f.scale_with_view { scale_of(m, a.view) } else { 1.0 };
+    let place = AnnotationPlace { at: a.at, angle: a.angle, mirrored: a.mirrored, k };
+    [P2(lo.0, lo.1), P2(hi.0, lo.1), P2(hi.0, hi.1), P2(lo.0, hi.1)].into_iter().map(|p| place.point(p)).collect()
+}
+
+/// `text` broken into lines no wider than `width` in the family's millimetres, keeping the lines it has.
+fn wrap_text(t: &crate::text::TextType, text: &str, width: f64) -> String {
+    let mut out = String::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && crate::text::layout(t, &candidate, &[]).width > width {
+                out.push_str(&line);
+                out.push('\n');
+                line = word.to_string();
+            } else {
+                line = candidate;
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.pop();
+    out
+}
+
+fn note_once(d: &mut Drawing, note: String) {
+    if d.notes.len() < 32 && !d.notes.contains(&note) {
+        d.notes.push(note);
+    }
+}
+
 /// `layout` lettered where `frame` puts it, in `color`: a note's text, or a title block's.
 pub(crate) fn lettering(d: &mut Drawing, layout: &crate::text::Layout, frame: NoteFrame, color: Rgb) {
     let f = |(x, y): (f32, f32)| frame.px((f64::from(x), f64::from(y)));
@@ -5859,6 +6125,21 @@ fn paint(pm: &mut Pixmap, d: &Drawing, t: Transform, clip: Option<&tiny_skia::Ma
 mod tests {
     use super::*;
     use crate::engine::Session;
+
+    #[test]
+    fn plan_tag_cache_refreshes_after_tag_deletion() {
+        let mut s = house();
+        s.execute("tag", &serde_json::json!({})).unwrap();
+        let mut model = (*s.model).clone();
+        let level = model.guid(model.levels()[0].0);
+        let tags = tags_of_level(&model, &model.lookup(), level);
+        let id = *tags.first().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&tags, &tags_of_level(&model, &model.lookup(), level)));
+        model.elements.remove(id);
+        let refreshed = tags_of_level(&model, &model.lookup(), level);
+        assert!(!refreshed.contains(&id));
+        assert_eq!(*refreshed, find_tags_of_level(&model, &model.lookup(), level));
+    }
 
     /// A room type's colour fills its rooms' regions on the plan, under their names, and a project file keeps it.
     #[test]
@@ -6501,6 +6782,45 @@ mod tests {
         let back = plan(&s.model, 100000, 800, 600);
         assert!(back.prims.iter().any(|p| matches!(p, Prim::Fill { color, .. } if *color == POCHE)), "the walls cut");
         assert!(!back.owners.contains(&Some(carrier)));
+    }
+
+    #[test]
+    fn detector_coverage_draws_a_dashed_disk_per_detector_when_the_view_flag_or_engineering_is_on() {
+        let mut s = house();
+        let room = s.model.elements.iter().find(|(_, e)| matches!(e, Element::Room(_))).map(|(id, _)| *id).unwrap();
+        let level = s.model.levels()[0].0;
+        let detector = s.execute("detectors", &serde_json::json!({"room":room,"kind":"smoke"})).unwrap()["ids"][0].as_u64().unwrap();
+        // A manual fire zone, drawn only in Engineering Level Mode, stays separate from the automatic disks.
+        let boundary = serde_json::json!([[0, 0], [6000, 0], [6000, 4000], [0, 4000]]);
+        let zone = s
+            .execute(
+                "fire_zone",
+                &serde_json::json!({"zone":{"name":"Detect","kind":"detection","level":level,"height":3000,"boundary":boundary}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let disk = |d: &Drawing| {
+            d.prims
+                .iter()
+                .zip(&d.owners)
+                .any(|(p, o)| matches!(p, Prim::Line { pts, dash: Some(_), closed: true, .. } if pts.len() >= 65) && *o == Some(detector))
+        };
+        // Off, neither the disks nor the manual zone are drawn.
+        let plain = plan(&s.model, 100000, 800, 600);
+        assert!(!disk(&plain), "no coverage without the flag");
+        assert!(!plain.owners.contains(&Some(zone)), "the manual zone waits for engineering mode");
+        // The view flag draws the coverage disks without engineering mode.
+        s.execute("modify", &serde_json::json!({"id": 100000, "graphics": {"detector_coverage": true}})).unwrap();
+        assert!(disk(&plan(&s.model, 100000, 800, 600)), "the detector's coverage disk");
+        // Engineering Level Mode draws the disks and the manual zone together.
+        s.execute("modify", &serde_json::json!({"id": 100000, "graphics": {"detector_coverage": false, "engineering": true}})).unwrap();
+        let eng = plan(&s.model, 100000, 800, 600);
+        assert!(disk(&eng), "engineering mode draws coverage too");
+        assert!(eng.owners.contains(&Some(zone)), "the manual zone still renders");
+        // Deleting the detector removes its disk.
+        s.execute("delete", &serde_json::json!({"ids":[detector]})).unwrap();
+        assert!(!disk(&plan(&s.model, 100000, 800, 600)), "a deleted detector leaves no coverage");
     }
 
     #[test]

@@ -320,6 +320,7 @@ fn rows(category: &str) -> &'static [Row] {
             ("Other", "at", "Location", Point),
             ("Other", "angle", "Rotation (°)", Number),
         ],
+        "annotation" => &[("Other", "at", "Location", Point), ("Other", "angle", "Rotation (°)", Number)],
         "column" | "structuralcolumn" => &[
             ("Constraints", "level", msg!("Base Level"), Level),
             ("Constraints", "base_offset", "Base Offset", Length),
@@ -443,6 +444,7 @@ const PLAN: &[Row] = &[
     ("View Range", "view_range.bottom", msg!("Bottom"), Length),
     ("View Range", "view_range.depth", msg!("View Depth"), Length),
     ("Graphics", "graphics.engineering", msg!("Engineering Level Mode"), Flag),
+    ("Graphics", "graphics.detector_coverage", msg!("Equipment Coverage"), Flag),
 ];
 
 /// A plan view's parameters, read from and written to the plan view itself.
@@ -456,6 +458,7 @@ const PLAN_VIEW: &[Row] = &[
     ("View Range", "view_range.bottom", "Bottom", Length),
     ("View Range", "view_range.depth", "View Depth", Length),
     ("Graphics", "graphics.engineering", "Engineering Level Mode", Flag),
+    ("Graphics", "graphics.detector_coverage", "Equipment Coverage", Flag),
 ];
 
 /// A dependent view's: its view range and graphics are its parent's, so it shows the parent, and a crop of its own.
@@ -584,7 +587,7 @@ fn icon(category: &str) -> Icon {
         "downconductor" => Icon::DownConductor,
         "groundconductor" => Icon::GroundConductor,
         "cable" => Icon::Cabling,
-        "component" => Icon::Component,
+        "component" | "annotation" => Icon::Component,
         "stair" => Icon::Stair,
         "roof" => Icon::Roof,
         "floor" => Icon::Floor,
@@ -1288,14 +1291,17 @@ impl BimApp {
     pub(crate) fn component_type(&self) -> Option<(String, String)> {
         let m = &self.session.model;
         if self.selection.is_empty() {
-            return self.placing();
+            return self.placing_annotation().map(|(f, t)| (f.into(), t.into())).or_else(|| self.placing());
         }
         let types: BTreeSet<(String, String)> = self
             .palette_ids()
             .iter()
-            .map(|id| match m.elements.get(id) {
-                Some(Element::Component(c)) => Some((c.family.clone(), c.type_name.clone())),
-                _ => None,
+            .map(|id| {
+                m.elements
+                    .get(id)
+                    .filter(|e| matches!(e, Element::Component(_) | Element::Annotation(_)))?
+                    .family()
+                    .map(|(f, t)| (f.into(), t.into()))
             })
             .collect::<Option<_>>()?;
         if types.len() == 1 { types.into_iter().next() } else { None }
@@ -1321,7 +1327,7 @@ impl BimApp {
             Subject::Mixed(_) | Subject::Plan(_) | Subject::CeilingPlan | Subject::View3D | Subject::Schedule => return None,
         };
         let ids = self.palette_ids();
-        if category == "component" {
+        if matches!(category, "component" | "annotation") {
             return self.component_type().map(|(_, ty)| (category, ty, ids));
         }
         // A door or window of a family: that family's type.
@@ -1390,7 +1396,7 @@ impl BimApp {
                 self.spot_type_dialog = Some(crate::spots::SpotTypeDialog::new(&self.session.model, name, elements));
                 return;
             }
-            let pair = if category == "component" {
+            let pair = if matches!(category, "component" | "annotation") {
                 self.component_type()
             } else {
                 self.opening_pair(&self.session.model, self.subject(), category)
@@ -1856,20 +1862,22 @@ impl BimApp {
             .iter()
             .filter(|(_, x)| match (category, &self.tool) {
                 ("component", Tool::Fixture(key)) => crate::mep::kinds(key).contains(&x.category),
-                ("component", _) => !x.category.hosted(),
+                ("component", _) => !x.category.hosted() && (matches!(subject, Subject::New(_)) || !x.is_annotation()),
+                ("annotation", _) => x.is_annotation(),
                 _ => hosted == Some(x.category),
             })
             .flat_map(|(f, x)| x.types.keys().map(move |t| (f.clone(), t.clone())))
             .collect();
         let label = |(f, t): &(String, String)| format!("{f}: {t}");
+        let family_type = matches!(category, "component" | "annotation");
         let picked_pair =
-            if category == "component" { self.component_type() } else { hosted.and_then(|_| self.opening_pair(model, subject, category)) };
+            if family_type { self.component_type() } else { hosted.and_then(|_| self.opening_pair(model, subject, category)) };
         let current = match &picked_pair {
             Some(pair) => Some(label(pair)),
-            None if category == "component" => None,
+            None if family_type => None,
             None => current,
         };
-        let names: Vec<String> = if category == "component" {
+        let names: Vec<String> = if family_type {
             pairs.iter().map(label).collect()
         } else {
             model.type_names(category).into_iter().map(String::from).chain(pairs.iter().map(label)).collect()
@@ -2028,7 +2036,11 @@ impl BimApp {
         let mut select = None;
         let units = model.units;
         // A note on a sheet sits in paper mm.
-        let paper = matches!(model.elements.get(id), Some(Element::Text(n)) if model.sheet(n.view).is_some());
+        let paper = match model.elements.get(id) {
+            Some(Element::Text(n)) => model.sheet(n.view).is_some(),
+            Some(Element::Annotation(a)) => model.sheet(a.view).is_some(),
+            _ => false,
+        };
         // A floor or a ceiling that follows a room: its level and offset are the room's, shown and not typed.
         let followed = self.follows_a_room(ids);
         for group in groups {

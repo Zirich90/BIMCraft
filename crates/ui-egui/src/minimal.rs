@@ -38,6 +38,9 @@ impl BimApp {
                             }
                         }
                     });
+                    if ui.add_sized(vec2(ui.available_width(), 30.0), egui::Button::new(t(msg!("Lay Detectors")))).clicked() {
+                        self.open_detector_dialog(false);
+                    }
                     ui.separator();
                     ui.menu_button(t(msg!("All Tools")), |ui| {
                         for (tab, label) in [
@@ -121,6 +124,27 @@ impl BimApp {
                 matched = true;
                 if ui.button(t(fixture.label)).clicked() {
                     self.set_tool(Tool::Fixture(fixture.key));
+                    chosen = true;
+                }
+            }
+        }
+        for (label, action) in [
+            (msg!("Lay Detectors"), 0u8),
+            (msg!("Adapt Devices"), 1),
+            (msg!("Equipment Coverage"), 2),
+            (msg!("Route Line"), 3),
+            (msg!("Carrier Layout"), 4),
+        ] {
+            if label.to_lowercase().contains(&needle) || t(label).to_lowercase().contains(&needle) {
+                matched = true;
+                if ui.button(t(label)).clicked() {
+                    match action {
+                        0 => self.open_detector_dialog(false),
+                        1 => self.open_detector_dialog(true),
+                        2 => self.toggle_detector_coverage(),
+                        3 => self.open_line_route(None),
+                        _ => self.open_carrier_layout(),
+                    }
                     chosen = true;
                 }
             }

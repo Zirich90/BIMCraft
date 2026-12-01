@@ -4,6 +4,8 @@
 //! and from the line before it), to a wall's centre line, or to the nearest 10 mm. The ruler's
 //! numbers and graduations are here too, so every front end reads them alike.
 
+use std::collections::BTreeSet;
+
 use bimcraft_i18n::ui_msg;
 
 use crate::curves::Curve;
@@ -262,9 +264,24 @@ impl<'a> Scene<'a> {
         self.curves.push((curve.clone(), of));
     }
 
-    /// What `level`'s plan has within `window` mm of `p`, but for what `look` hides: a cheap look at
-    /// each element's extent first, so a plan of thousands of walls costs a few microseconds a wall.
+    /// What this view's plan has within `window` mm of `p`, but for what `look` hides.
     fn of(m: &'a Model, level: Id, p: P2, window: f64, look: &'a Look, skip: Option<Id>) -> Scene<'a> {
+        if m.elements.get(level).is_none() {
+            return Self::of_among(m, level, p, window, look, skip, m.elements.iter());
+        }
+        let ids = candidates(m, level, p, window);
+        Self::of_among(m, level, p, window, look, skip, ids.iter().filter_map(|id| Some((id, m.elements.get(*id)?))))
+    }
+
+    fn of_among<'e>(
+        m: &'a Model,
+        level: Id,
+        p: P2,
+        window: f64,
+        look: &'a Look,
+        skip: Option<Id>,
+        elements: impl Iterator<Item = (&'e Id, &'e Element)>,
+    ) -> Scene<'a> {
         let mut s = Scene {
             points: Vec::new(),
             lines: Vec::new(),
@@ -286,7 +303,7 @@ impl<'a> Scene<'a> {
             });
             p.0 >= lo.0 - window && p.0 <= hi.0 + window && p.1 >= lo.1 - window && p.1 <= hi.1 + window
         };
-        for (&id, e) in m.elements.iter().filter(|(id, _)| look.shows(**id) && skip != Some(**id)) {
+        for (&id, e) in elements.filter(|(id, _)| look.shows(**id) && skip != Some(**id)) {
             let of = Some(id);
             let ring = |pts: &[P2]| if near(pts) { pts.iter().map(|q| (*q, Kind::Endpoint, of)).collect::<Vec<_>>() } else { Vec::new() };
             match e {
@@ -317,9 +334,13 @@ impl<'a> Scene<'a> {
                 }
                 Element::Dimension(d) if m.annotation_in(e, view) => {
                     s.points.push((d.at, Kind::Anchor, of));
-                    let (along, stations) = m.stations(d);
-                    for (at, _, _) in stations {
-                        s.points.push((d.at + along * at, Kind::Anchor, of));
+                    let anchors = m.derived.anchors(m, id, || {
+                        let (along, stations) = m.stations(d);
+                        (along, stations.into_iter().map(|(at, _, _)| at).collect())
+                    });
+                    let (along, stations) = &*anchors;
+                    for &at in stations {
+                        s.points.push((d.at + *along * at, Kind::Anchor, of));
                     }
                 }
                 Element::DetailGroup(g) if m.annotation_in(e, view) => s.points.push((g.at, Kind::Anchor, of)),
@@ -441,6 +462,35 @@ impl<'a> Scene<'a> {
         }
         s
     }
+}
+
+/// Candidates for snapping, in the same id order as an element scan.
+fn candidates(m: &Model, view: Id, p: P2, window: f64) -> BTreeSet<Id> {
+    let lookup = m.lookup();
+    let key = m.guid(view);
+    let mut ids: BTreeSet<_> = lookup.referrers(&key).collect();
+    let source = m.plan_source(view);
+    if source != key {
+        ids.extend(lookup.referrers(&source));
+    }
+    if let Some(level) = m.plan_level(view) {
+        let level = m.guid(level);
+        if level != key && level != source {
+            ids.extend(lookup.referrers(&level));
+        }
+        if let Some(above) = m.level_above(level) {
+            ids.extend(lookup.referrers(&above).filter(|id| matches!(m.elements.get(*id), Some(Element::Roof(_)))));
+        }
+        let bounds = [p.0 - window, p.1 - window, p.0 + window, p.1 + window];
+        let cut = m.plan_range(view).cut;
+        ids.extend(lookup.walls_near_at(&[(bounds, cut - 1.0, cut + 1.0)], 1.0));
+        ids.extend(lookup.grids());
+        // A tag can inherit its level through its host, including through a board on a circuit.
+        for kind in ["section", "elevation", "view3d", "mass", "tag"] {
+            ids.extend(lookup.rare(kind));
+        }
+    }
+    ids
 }
 
 /// What of a CAD import lies within `window` mm of `p`, of the layers it and the view show: its lines' ends and middles, its
@@ -720,31 +770,38 @@ pub fn in_sketch(m: &Model, sk: Sketch<'_>, p: P2, reach: Reach, from: &[P2], sq
         let level = m.guid(m.plan_level(sk.view).unwrap_or(sk.view));
         let edge = |ring: &[P2]| geom::ring_edges(ring).map(|(a, b)| geom::dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min);
         let edges = |outline: &[P2], holes: &[Vec<P2>]| holes.iter().map(|h| edge(h)).fold(edge(outline), f64::min);
-        let mut near: Vec<(f64, Id)> = m
-            .elements
-            .iter()
-            .filter(|(id, _)| look.shows(**id) && sk.editing != Some(**id))
-            .filter_map(|(id, e)| match e {
-                Element::Wall(w) => {
-                    let d = crate::walls::Axis::of(w).distance(p, 0.0);
-                    (d <= window && m.cut_by(w, sk.view)).then_some((d, *id))
-                }
-                // Near an edge of its outline or of any opening: a big slab's hole in its middle is far from its outer edge.
-                Element::Floor(f) if f.level == level => Some((edges(&f.boundary, &f.openings), *id)),
-                Element::Ceiling(c) if c.level == level => Some((edges(&c.boundary, &c.openings), *id)),
-                _ => None,
-            })
-            .filter(|(d, _)| *d <= window)
-            .collect();
+        let lookup = m.lookup();
+        let bounds = [p.0 - window, p.1 - window, p.0 + window, p.1 + window];
+        let cut = m.plan_range(sk.view).cut;
+        let mut candidates = lookup.walls_near_at(&[(bounds, cut - TOL, cut + TOL)], TOL);
+        candidates
+            .extend(lookup.referrers(&level).filter(|id| matches!(m.elements.get(*id), Some(Element::Floor(_) | Element::Ceiling(_)))));
+        let nearby = |elements: &mut dyn Iterator<Item = (&Id, &Element)>| -> Vec<(f64, Id)> {
+            elements
+                .filter(|(id, _)| look.shows(**id) && sk.editing != Some(**id))
+                .filter_map(|(id, e)| match e {
+                    Element::Wall(w) => {
+                        let d = crate::walls::Axis::of(w).distance(p, 0.0);
+                        (d <= window && m.cut_by(w, sk.view)).then_some((d, *id))
+                    }
+                    // Near an edge of its outline or of any opening: a big slab's hole in its middle is far from its outer edge.
+                    Element::Floor(f) if f.level == level => Some((edges(&f.boundary, &f.openings), *id)),
+                    Element::Ceiling(c) if c.level == level => Some((edges(&c.boundary, &c.openings), *id)),
+                    _ => None,
+                })
+                .filter(|(d, _)| *d <= window)
+                .collect()
+        };
+        let mut near = nearby(&mut candidates.iter().filter_map(|id| Some((id, m.elements.get(*id)?))));
+        #[cfg(test)]
+        assert_eq!(near, nearby(&mut m.elements.iter()), "sketch outlines near {p:?}");
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         near.truncate(MAX_OUTLINES);
-        // One index for all of them, so each wall's joins are found among the walls its height meets.
-        let index = near.iter().any(|(_, id)| matches!(m.elements.get(*id), Some(Element::Wall(_)))).then(|| crate::walls::Index::new(m));
         for (_, id) in near {
             #[cfg(test)]
             BUILT.with(|n| n.set(n.get() + 1));
             match m.elements.get(id) {
-                Some(Element::Wall(_)) => scene.polyline(&crate::walls::outline_in(m, id, index.as_ref()), true, Some(id)),
+                Some(Element::Wall(_)) => scene.polyline(&crate::walls::outline(m, id), true, Some(id)),
                 Some(Element::Floor(Floor { boundary, openings, .. }) | Element::Ceiling(Ceiling { boundary, openings, .. })) => {
                     scene.polyline(boundary, true, Some(id));
                     for hole in openings {
@@ -1005,6 +1062,79 @@ mod tests {
         assert_eq!(snap(&s.model, *view, p, REACH, &[], false, &Snaps::default()).kind, Kind::Free);
         s.execute("graphics", &serde_json::json!({"view": "Level 1", "hide": ["line"]})).unwrap();
         assert_eq!(at(&s.model, p, &[], &Snaps::default()).kind, Kind::Free);
+    }
+
+    #[test]
+    fn lookup_snap_candidates_match_the_full_scan_in_plan_and_section() {
+        let mut s = Session::new();
+        s.script(crate::sample::SAMPLE).unwrap();
+        s.script(
+            r#"wall {"points":[[6000,6000],[10000,6000]],"arc":90}
+            pipe {"points":[[1000,2000],[7000,2000]],"offset":1200}
+            detail_line {"points":[[1000,1000],[5000,1000]],"view":"Level 1"}
+            duplicate_view {"view":"Level 1","name":"Dependent","mode":"dependent"}"#,
+        )
+        .unwrap();
+        let m = &s.model;
+        let mut views: Vec<_> = m
+            .elements
+            .iter()
+            .filter_map(|(&id, e)| {
+                matches!(e, Element::Level(_) | Element::PlanView(_) | Element::Section(_) | Element::Elevation(_)).then_some(id)
+            })
+            .collect();
+        // The reference scan also covers the shared marks that aren't owned by any plan.
+        views.sort_unstable();
+        for view in views {
+            let look = Look::of(m, view);
+            for p in [P2(0.0, 0.0), P2(1000.0, 1000.0), P2(5900.0, 2000.0), P2(6000.0, 6000.0), P2(10000.0, 6000.0)] {
+                let indexed = Scene::of(m, view, p, 100.0, &look, None);
+                let full = Scene::of_among(m, view, p, 100.0, &look, None, m.elements.iter());
+                assert!(
+                    indexed.points == full.points
+                        && indexed.walls == full.walls
+                        && indexed.lines == full.lines
+                        && indexed.curves == full.curves
+                        && indexed.chords == full.chords,
+                    "{view}, {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_dimension_anchors_follow_changes_to_wall_types() {
+        let mut m = model(
+            r#"wall {"points":[[0,0],[0,6000]]}
+            wall {"points":[[6000,0],[6000,6000]]}
+            dimension {"refs":[[100,3000],[5900,3000]],"at":[3000,4000]}"#,
+        );
+        let view = m.levels()[0].0;
+        let id = m.elements.iter().find_map(|(&id, e)| matches!(e, Element::Dimension(_)).then_some(id)).unwrap();
+        let anchors = |m: &Model| {
+            let p = P2(3000.0, 4000.0);
+            let look = Look::of(m, view);
+            Scene::of(m, view, p, 100.0, &look, None)
+                .points
+                .into_iter()
+                .filter_map(|(p, _, owner)| (owner == Some(id)).then_some(p))
+                .collect::<Vec<_>>()
+        };
+        let before = anchors(&m);
+        assert_eq!(before.len(), 3);
+        assert_eq!(anchors(&m), before);
+        for wall in m.types.wall.values_mut() {
+            wall.thickness *= 2.0;
+            for layer in &mut wall.layers {
+                layer.thickness *= 2.0;
+            }
+        }
+        let Some(Element::Dimension(d)) = m.elements.get(id) else { panic!("dimension is absent") };
+        let after = anchors(&m);
+        let (along, positions) = m.stations(d);
+        let fresh: Vec<_> = std::iter::once(d.at).chain(positions.into_iter().map(|(pos, _, _)| d.at + along * pos)).collect();
+        assert_eq!(after, fresh);
+        assert_ne!(after, before);
     }
 
     #[test]

@@ -74,7 +74,8 @@ impl BimApp {
         if response.drag_started_by(PointerButton::Primary)
             && modify
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
-            && let Some(vp) = pick(o).filter(|v| matches!(model.elements.get(v), Some(Element::Viewport(_) | Element::Text(_))))
+            && let Some(vp) =
+                pick(o).filter(|v| matches!(model.elements.get(v), Some(Element::Viewport(_) | Element::Text(_) | Element::Annotation(_))))
         {
             papers.drag = Some(view.mm((o.x - rect.min.x, o.y - rect.min.y)));
             self.grab(vp);
@@ -166,6 +167,9 @@ impl BimApp {
                 _ if self.tool == Tool::Text => {
                     let p = view.mm((q.x - rect.min.x, q.y - rect.min.y));
                     self.write_note(id, P2((p.0 * 2.0).round() / 2.0, (p.1 * 2.0).round() / 2.0));
+                }
+                _ if self.placing_annotation().is_some() => {
+                    self.place_annotation(id, view.mm((q.x - rect.min.x, q.y - rect.min.y)));
                 }
                 _ => {
                     self.status = Status {

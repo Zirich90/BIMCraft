@@ -26,6 +26,7 @@ use crate::library::Kind as LibKind;
 use crate::lines::{DetailLine, LineStyle};
 use crate::massing;
 use crate::memory;
+use crate::model::Annotation;
 use crate::model::{
     CEILING_HEIGHT, CadImport, Ceiling, CeilingType, Column, ColumnType, Component, DEFAULT_HEIGHT, DimKind, Dimension, Dimension3D,
     Element, End, Extrusion, Face, Facing, Floor, FloorType, Grid, Guid, HostRef, Hosted, Id, Key, Landing, Layer, Level, Line, Location,
@@ -49,7 +50,7 @@ mod work_plane;
 
 pub(crate) type R = Result<Value, String>;
 
-fn run_mount(s: &mut Session, p: &Value) -> R {
+pub(crate) fn run_mount(s: &mut Session, p: &Value) -> R {
     if p.get("host").is_none() {
         return Err("run_mount: host is required; use null to detach explicitly".into());
     }
@@ -1026,6 +1027,7 @@ other_files(
         pipe,
     ),
     low_voltage::lines::CABLE_CARRIER,
+    low_voltage::layout::CARRIER_LAYOUT,
     edit(
         "duct",
         ui_msg!("Duct"),
@@ -1054,14 +1056,21 @@ other_files(
         cable_tray,
     ),
     low_voltage::lines::WIRE,
+    low_voltage::device_path::WIRE_DEVICES,
     low_voltage::zones::FIRE_ZONE,
     low_voltage::lines::ELECTRICAL_TERMINAL,
     low_voltage::lines::ELECTRICAL_LINE,
     low_voltage::lines::ELECTRICAL_LINE_EDIT,
+    low_voltage::routing::ELECTRICAL_LINE_ROUTE,
     low_voltage::lines::ELECTRICAL_LINE_INSPECT,
     low_voltage::ods::ELECTRICAL_LINE_TABLE,
     low_voltage::ods::ELECTRICAL_SPECIFICATION,
+    low_voltage::network_reports::SPEC_EXPORT,
     low_voltage::diagrams::ELECTRICAL_LINE_DIAGRAM,
+    low_voltage::nodes::ELECTRICAL_NODE,
+    low_voltage::nodes::ELECTRICAL_NODE_DIAGRAM,
+    low_voltage::sks::SKS_NETWORK,
+    low_voltage::sks::SKS_CONNECT,
     low_voltage::documents::ODT_TEMPLATE,
     low_voltage::documents::ODT_SET,
     low_voltage::documents::ELECTRICAL_DESIGN_PDF,
@@ -1233,6 +1242,19 @@ other_files(
          line break one) bold, italic or underlined (true), or not (false), whatever the type says; they stay when the \
          type changes, and `modify` with a new `text` alone keeps them on what didn't change. Font and size are the type's",
         text_note,
+    ),
+    edit(
+        "annotation",
+        ui_msg!("Annotation Symbol"),
+        &[],
+        "{family, type?, sheet? | view?, at: [x, y], angle?, mirrored?, params?: {parameter: value}} an annotation \
+         family's type placed in a sheet or a flat view: a level's plan, a plan view, a ceiling plan, a section, an \
+         elevation or a detail view. `family` must be of category `annotation`; `type` is its first unless told. `at` is \
+         in the view's own terms: paper mm on a sheet, plan mm in a plan, along the section's line and up in a section or \
+         an elevation. Its `scale_with_view` option decides whether its millimetres are the paper's and grow with the view \
+         (1 × 1 at 1:100 is 100 × 100 in the model) or the model's and stay as they are. `params` sets its instance \
+         parameters. Returns {id, family, type, view, sheet, at, size, scale_with_view}",
+        annotation,
     ),
     edit(
         "text_type",
@@ -2559,7 +2581,8 @@ other_files(
          background_grid?: {visible?, main?: {enabled?, color?: [r,g,b], pen?: 0..16}, sub?: {enabled?, color?, pen?}, \
          spacing?: [X,Y] (mm), divisions?: [X,Y] (1..1000), rotation?: degrees (-360..360)} | null, \
          orientation?: project_north|true_north (a plan's: which north is up; true north turns it on screen by the active \
-         location's angle to true north, never the model), reset?: true} what a view hides and how it draws the rest, as Revit's Visibility/Graphics does; with \
+         location's angle to true north, never the model), detector_coverage?: true|false (the wall-clipped coverage of fire detectors, \
+         motion detectors and cameras, over the plan or 3D view), reset?: true} what a view hides and how it draws the rest, as Revit's Visibility/Graphics does; with \
          none of those, the view's settings as they are. A category hidden (walls, floors, rooms, grids, dimensions, levels…, \
          in any case, singular or plural) leaves all its elements out of that view, and `hide_elements` the elements given. \
          In a 3D view rooms are hidden unless shown (`show: [rooms]`), every new 3D view so; shown, each is a \
@@ -3106,7 +3129,7 @@ fn point_opt(c: &str, p: &Value, key: &str) -> Result<Option<P2>, String> {
     }
 }
 
-fn point_req(c: &str, p: &Value, key: &str) -> Result<P2, String> {
+pub(crate) fn point_req(c: &str, p: &Value, key: &str) -> Result<P2, String> {
     point_opt(c, p, key)?.ok_or_else(|| bad(c, format!("`{key}` [x, y] is required")))
 }
 
@@ -3572,6 +3595,26 @@ pub fn element_json_with(m: &Model, id: Id, rooms: &crate::rooms::Rooms) -> Valu
         }
     }
     match e {
+        // An annotation's view, by the sheet's number or the view's name: how `elements` says where it is.
+        Element::Annotation(a) => {
+            if let Some(sh) = m.sheet(a.view) {
+                extra.insert("sheet".into(), json!(sh.number));
+            } else if let Some(name) = m.view_name(a.view) {
+                extra.insert("view_name".into(), json!(name));
+            }
+            if let Some(f) = m.families.get(&a.family) {
+                extra.insert("scale_with_view".into(), json!(f.scale_with_view));
+                if let Ok(values) = f.values(&a.type_name, &a.params)
+                    && let Ok(Some([lo, hi])) = crate::family::annotation::bounds(f, &values)
+                {
+                    let size = P2(hi.0 - lo.0, hi.1 - lo.1);
+                    extra.insert("size".into(), json!([size.0, size.1]));
+                    let sheet = m.sheet(a.view).is_some();
+                    let k = if sheet || !f.scale_with_view { 1.0 } else { graphics::scale_of(m, a.view) };
+                    extra.insert("size_model".into(), json!([size.0 * k, size.1 * k]));
+                }
+            }
+        }
         Element::CadImport(ci) => {
             if let Some(cad) = m.cads.get(&ci.cad) {
                 extra.insert("source".into(), json!(cad.source()));
@@ -3922,6 +3965,7 @@ pub fn element_json_with(m: &Model, id: Id, rooms: &crate::rooms::Rooms) -> Valu
         | Element::PlanView(_)
         | Element::ProjectInfo(_)
         | Element::ElectricalLine(_)
+        | Element::ElectricalNode(_)
         | Element::FireZone(_) => {}
         Element::ElectricalTerminal(t) => {
             extra.insert("name".into(), json!(t.name));
@@ -4082,6 +4126,9 @@ fn open_file_with_revision(s: &mut Session, path: &Path, project: Option<PathBuf
             reply["ifc_revision"] = json!(hex);
         }
         s.reset(i.model, None);
+        if project.is_some() {
+            s.ifc_source = std::path::absolute(path).ok();
+        }
         s.catalogue_read_only = read_only;
         return Ok(reply);
     }
@@ -4937,9 +4984,13 @@ fn family_preview(s: &Session, p: &Value) -> R {
         let types: Vec<&str> = family.types.keys().map(String::as_str).collect();
         return Err(bad(c, format!("family `{name}` has no type `{ty}` (there are: {})", types.join(", "))));
     }
-    let mode = string(c, p, "mode")?.unwrap_or_else(|| "3d".into());
+    let mut mode = string(c, p, "mode")?.unwrap_or_else(|| "3d".into());
     if !matches!(mode.as_str(), "3d" | "plan" | "elevation") {
         return Err(bad(c, format!("`mode` is 3d, plan or elevation, not `{mode}`")));
+    }
+    // An annotation family is a drawing: its preview is the plan, at its own millimetres.
+    if family.is_annotation() {
+        mode = "plan".into();
     }
     let wall = num(c, p, "wall_thickness")?.unwrap_or(crate::family::DEFAULT_WALL);
     if !(0.0..MAX_COORD).contains(&wall) {
@@ -4959,7 +5010,12 @@ fn family_preview(s: &Session, p: &Value) -> R {
         let m = scratch.model_mut();
         m.materials = s.model.materials.clone();
         m.images = s.model.images.clone();
-        m.families.insert(name.clone(), family.clone());
+        // The preview stands the family at its own size: an annotation's paper scaling is a view's, not a preview's.
+        let mut shown = family.clone();
+        if shown.is_annotation() {
+            shown.scale_with_view = false;
+        }
+        m.families.insert(name.clone(), shown);
     }
     let made = |r: R, what: &str| r.map_err(|e| bad(c, format!("{what}: {e}")));
     if family.category.hosted() {
@@ -4981,6 +5037,18 @@ fn family_preview(s: &Session, p: &Value) -> R {
         )?;
         let kind = if family.category == crate::family::Category::Door { "door" } else { "window" };
         made(scratch.execute(kind, &json!({"at": [0.0, 0.0], "family": name, "type": ty})), "the opening")?;
+    } else if family.is_annotation() {
+        // Its symbols on a sheet of paper, where a millimetre of the family is a millimetre of the sheet.
+        made(
+            scratch
+                .execute("sheet", &json!({"number": "PREVIEW", "name": "Annotation Preview", "size": "100 x 100", "title_block": "none"})),
+            "a sheet",
+        )?;
+        let [lo, _hi] = crate::family::annotation::bounds(&family, &values).ok().flatten().unwrap_or([P2(0.0, 0.0), P2(100.0, 50.0)]);
+        made(
+            scratch.execute("annotation", &json!({"family": name, "type": ty, "sheet": "PREVIEW", "at": [30.0 - lo.0, 40.0 - lo.1]})),
+            "the annotation",
+        )?;
     } else {
         // A floor over its own footprint, so it stands on something and the picture has a ground.
         let mut box_ = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -5009,6 +5077,9 @@ fn family_preview(s: &Session, p: &Value) -> R {
             "plan" => {
                 for key in ["view", "azimuth", "elevation"] {
                     o.remove(key);
+                }
+                if family.is_annotation() {
+                    o.insert("view".into(), json!("PREVIEW"));
                 }
             }
             // Front-on: as seen from the north (+y), level with the model.
@@ -5533,6 +5604,12 @@ fn edit_graphics(c: &str, m: &Model, p: &Value, g: &mut Graphics, of_template: b
             v => return Err(bad(c, format!("`engineering` is true or false, not {v}"))),
         };
     }
+    if let Some(v) = p.get("detector_coverage") {
+        g.detector_coverage = match v {
+            Value::Bool(b) => *b,
+            v => return Err(bad(c, format!("`detector_coverage` is true or false, not {v}"))),
+        };
+    }
     match p.get("options") {
         v if absent(v) => {}
         Some(Value::Object(o)) if o.len() <= phasing::MAX_OPTION_SETS => {
@@ -5562,7 +5639,7 @@ fn graphics_reply(g: &Graphics) -> Value {
         "hidden": hidden, "categories": g.categories, "filters": g.filters, "layers": g.layers,
         "phase": g.phase, "phase_filter": g.phase_filter, "options": g.options,
         "scale": g.scale, "detail": g.detail, "visual_style": g.style,
-        "background_grid": g.background_grid, "engineering": g.engineering, "orientation": g.orientation,
+        "background_grid": g.background_grid, "engineering": g.engineering, "detector_coverage": g.detector_coverage, "orientation": g.orientation,
     })
 }
 
@@ -11661,6 +11738,82 @@ fn text_note(s: &mut Session, p: &Value) -> R {
     Ok(json!({"id": id}))
 }
 
+fn annotation(s: &mut Session, p: &Value) -> R {
+    let c = "annotation";
+    only(c, p, &["family", "type", "sheet", "view", "at", "angle", "mirrored", "params"])?;
+    let m = &s.model;
+    let family = string(c, p, "family")?.ok_or_else(|| bad(c, "`family` is required; `inspect` lists the families"))?;
+    let f = m.families.get(&family).ok_or_else(|| {
+        let names: Vec<&str> = m.families.keys().map(String::as_str).collect();
+        bad(c, format!("family `{family}` doesn't exist (there are: {})", names.join(", ")))
+    })?;
+    if !f.is_annotation() {
+        return Err(bad(
+            c,
+            format!(
+                "family `{family}` is a component's, not an annotation family: place it with `component`, or make its category `annotation`"
+            ),
+        ));
+    }
+    let type_name = match string(c, p, "type")? {
+        Some(t) => t,
+        None => f.types.keys().next().cloned().ok_or_else(|| bad(c, format!("family `{family}` has no type")))?,
+    };
+    let sheet = match p.get("sheet").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(n)) => Some(m.sheet_numbered(n).ok_or_else(|| bad(c, format!("no sheet numbered `{n}`")))?),
+        Some(v) => Some(v.as_u64().filter(|id| m.sheet(*id).is_some()).ok_or_else(|| bad(c, format!("`sheet`: {v} is not a sheet")))?),
+    };
+    let view = match p.get("view").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) if sheet.is_some() => return Err(bad(c, "`sheet` or `view`, not both: where the symbol goes")),
+        Some(_) => Some(view_param(c, m, p, false)?),
+    };
+    let (view, sheet_number) = match (sheet, view) {
+        (Some(sh), None) => (sh, Some(m.sheet(sh).map_or_else(String::new, |s| s.number.clone()))),
+        (None, Some(v)) => {
+            if !matches!(m.elements.get(v), Some(Element::Level(_) | Element::PlanView(_) | Element::Section(_) | Element::Elevation(_))) {
+                return Err(bad(c, "`view` is a sheet, a plan, a ceiling plan, a section, an elevation or a detail view"));
+            }
+            (v, None)
+        }
+        (None, None) => return Err(bad(c, "`sheet` or `view` is required: where the symbol goes")),
+        (Some(_), Some(_)) => return Err(bad(c, "`sheet` or `view`, not both: where the symbol goes")),
+    };
+    let view_guid = m.guid(view);
+    let at = point_req(c, p, "at")?;
+    let params: BTreeMap<String, Value> = match p.get("params") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(v) => return Err(bad(c, format!("`params` is {{parameter: value}}, not {v}"))),
+    };
+    if let Some(k) = params.keys().find(|k| !f.parameters.iter().any(|p| p.name == **k)) {
+        let names: Vec<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+        return Err(bad(c, format!("`params`: `{k}` isn't a parameter of `{family}` (there are: {})", names.join(", "))));
+    }
+    let values = f.values(&type_name, &params).map_err(|e| bad(c, e))?;
+    crate::family::annotation::marks(f, &values).map_err(|e| bad(c, e))?;
+    let size = crate::family::annotation::bounds(f, &values)
+        .map_err(|e| bad(c, e))?
+        .map_or(json!([0.0, 0.0]), |[lo, hi]| json!([hi.0 - lo.0, hi.1 - lo.1]));
+    let scale = f.scale_with_view;
+    let id = s.model_mut().insert(Element::Annotation(Annotation {
+        view: view_guid,
+        family: family.clone(),
+        type_name: type_name.clone(),
+        at,
+        angle: num(c, p, "angle")?.unwrap_or(0.0),
+        mirrored: flag(c, p, "mirrored")?,
+        params,
+    }));
+    let mut out = json!({"id": id, "family": family, "type": type_name, "view": view_guid, "at": at, "size": size,
+        "scale_with_view": scale});
+    if let Some(n) = sheet_number {
+        out["sheet"] = json!(n);
+    }
+    Ok(out)
+}
+
 /// A note's `text`: up to [`crate::text::MAX_NOTE`] characters.
 fn note_text(c: &str, p: &Value) -> Result<Option<String>, String> {
     match p.get("text") {
@@ -13580,6 +13733,7 @@ fn view_line(m: &mut Model, view: Id, v: Section, shift: f64) {
                 }
             }
             Element::Spot(sp) if sp.view == guid => sp.at.0 -= shift,
+            Element::Annotation(a) if a.view == guid => a.at.0 -= shift,
             _ => {}
         }
     }
@@ -13717,6 +13871,7 @@ fn duplicate_view(s: &mut Session, p: &Value) -> R {
             Element::Dimension(d) => d.view = Some(guid),
             Element::Tag(t) => t.view = Some(guid),
             Element::Text(n) => n.view = guid,
+            Element::Annotation(a) => a.view = guid,
             Element::Spot(sp) => sp.view = guid,
             Element::DetailLine(l) => l.view = guid,
             Element::FilledRegion(r) => r.view = guid,
@@ -13999,7 +14154,17 @@ fn title_block(s: &mut Session, p: &Value) -> R {
         (None, Some(like)) => {
             m.title_blocks.get(&like).cloned().ok_or_else(|| bad(c, format!("there's no title block `{like}` to start from")))?
         }
-        (None, None) => TitleBlock::default(),
+        (None, None) => {
+            let mut block = TitleBlock::default();
+            if m.language == Language::Russian {
+                let ty = m.text_types.get(crate::text::SPDS_TYPE).cloned().unwrap_or_else(crate::text::spds_type);
+                block.font = ty.font;
+                for text in &mut block.texts {
+                    text.width_factor = ty.width_factor;
+                }
+            }
+            block
+        }
     };
     let mut notes = Vec::new();
     let mut left_out = BTreeMap::new();
@@ -15146,7 +15311,8 @@ fn family(s: &mut Session, p: &Value) -> R {
             .families
             .iter()
             .map(|(n, f)| {
-                json!({"name": n, "category": f.category, "types": f.types.len(), "forms": f.forms.len(), "symbols": f.symbols.len()})
+                json!({"name": n, "category": f.category, "space": f.space(), "scale_with_view": f.scale_with_view,
+                    "types": f.types.len(), "forms": f.forms.len(), "symbols": f.symbols.len()})
             })
             .collect();
         return Ok(json!({"families": families}));
@@ -15605,7 +15771,8 @@ fn family_reply(name: &str, f: &crate::family::Family, warnings: &[String]) -> V
         .filter_map(|t| f.values_in(t, &BTreeMap::new(), crate::family::DEFAULT_WALL).ok().map(|v| (t.clone(), v)))
         .map(|(t, v)| (t, Value::Object(v.iter().map(|(k, v)| (k.clone(), val(v))).collect())))
         .collect::<Map<String, Value>>();
-    json!({"name": name, "family": f, "options": f.options_json(), "values": Value::Object(values), "warnings": warnings})
+    json!({"name": name, "family": f, "space": f.space(), "options": f.options_json(), "values": Value::Object(values),
+        "warnings": warnings})
 }
 
 /// A parameter's value worked out, as JSON: a number, or a material's name.
@@ -17125,6 +17292,10 @@ pub(crate) fn transform(c: &str, m: &Model, mut e: Element, id: Id, mo: &Motion,
         Element::FireZone(zone) => {
             zone.boundary.iter_mut().for_each(|point| *point = f(*point));
         }
+        Element::ElectricalNode(node) => {
+            let Some(p) = &mut node.placement else { return Err(bad(c, "electrical node has no plan symbol yet")) };
+            p.at = f(p.at);
+        }
         Element::ElectricalLine(_) | Element::ElectricalTerminal(_) => {
             return Err(bad(c, format!("electrical line {id} has no geometry; move its devices or wires")));
         }
@@ -17168,6 +17339,12 @@ pub(crate) fn transform(c: &str, m: &Model, mut e: Element, id: Id, mo: &Motion,
             // A mirrored note still reads the right way round.
             (n.at, n.angle) = (at, if mo.mirror { n.angle } else { angle });
             n.leader = n.leader.map(f);
+        }
+        Element::Annotation(a) => {
+            let (at, angle) = turned(f, a.at, a.angle);
+            // A mirrored annotation keeps its lettering readable, as a note does.
+            (a.at, a.angle) = (at, if mo.mirror { a.angle } else { angle });
+            a.mirrored ^= mo.mirror;
         }
         Element::Spot(sp) => {
             sp.at = f(sp.at);
@@ -17472,15 +17649,21 @@ fn side_mirrored(m: &Model, e: &Element) -> Option<Element> {
     Some(Element::Component(cp))
 }
 
-/// The doors and windows whose host is one of `hosts`: what a wall carries when it moves or turns round.
+/// The doors and windows whose host is one of `hosts`, in order of id: what a wall carries when it moves or turns round.
+/// Found among what points at each host in the model's lookup, not among every element.
 fn hosted_openings(m: &Model, hosts: &BTreeSet<Guid>) -> Vec<Id> {
-    m.elements
+    if hosts.is_empty() {
+        return Vec::new();
+    }
+    let lookup = m.lookup();
+    let mut out: Vec<Id> = hosts
         .iter()
-        .filter_map(|(&id, e)| match e {
-            Element::Door(o) | Element::Window(o) if hosts.contains(&o.host) => Some(id),
-            _ => None,
-        })
-        .collect()
+        .flat_map(|g| lookup.referrers(g))
+        .filter(|id| matches!(m.elements.get(*id), Some(Element::Door(o) | Element::Window(o)) if hosts.contains(&o.host)))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// An error naming the pinned elements among `ids`, which command `c` would `verb`; a command that changes where an
@@ -17582,7 +17765,8 @@ fn relocate(c: &str, s: &mut Session, ids: &[Id], mo: &Motion, end: Option<bool>
             taken.entry(*id).or_insert_with(|| (before.clone(), after.clone()));
         }
     }
-    let index = crate::walls::Index::new(m);
+    let index = std::cell::OnceCell::new();
+    let runs = || index.get_or_init(|| crate::walls::Index::new(m));
     let thickest = m.types.wall.values().map(|t| t.thickness).filter(|t| t.is_finite()).fold(0.0, f64::max);
     // What a taken end may slide along: neither taken nor riding a taken wall.
     let staying = |other: Id| !moving.contains(&other) && !glued_moving.contains(&other);
@@ -17602,7 +17786,7 @@ fn relocate(c: &str, s: &mut Session, ids: &[Id], mo: &Motion, end: Option<bool>
                     Some((o.start, o.end))
                 })
                 .or_else(|| {
-                    host_line(was, index.runs_near(was, lo - TOL, hi + TOL), |other| {
+                    host_line(was, runs().runs_near(was, lo - TOL, hi + TOL), |other| {
                         let e = m.elements.get(other).filter(|e| staying(other) && e.category() == "stripfooting")?;
                         let r = e.run().filter(|r| r.join && before.join && crate::runs::flat(r))?;
                         let (rlo, rhi) = m.run_geom(e)?.z_span();
@@ -17623,7 +17807,7 @@ fn relocate(c: &str, s: &mut Session, ids: &[Id], mo: &Motion, end: Option<bool>
             let Some((lo, hi)) = m.run_geom(e).map(|g| g.z_span()) else { continue };
             let line = (after.start, after.end);
             for (end, was) in [(&mut after.start, before.start), (&mut after.end, before.end)] {
-                let host = host_line(was, index.runs_near(was, lo - TOL, hi + TOL), |other| {
+                let host = host_line(was, runs().runs_near(was, lo - TOL, hi + TOL), |other| {
                     let oe = m.elements.get(other).filter(|oe| other != *id && staying(other) && oe.category() == category)?;
                     let r = oe.run().filter(|r| r.join && crate::runs::flat(r))?;
                     let (olo, ohi) = m.run_geom(oe)?.z_span();
@@ -17806,7 +17990,7 @@ fn relocate(c: &str, s: &mut Session, ids: &[Id], mo: &Motion, end: Option<bool>
             })
             .flat_map(|(id, (before, _))| {
                 let (lo, hi) = span_of(id).unwrap_or((0.0, 0.0));
-                index.runs_near_box(box_of(before), 2.0 * TOL, lo, hi)
+                runs().runs_near_box(box_of(before), 2.0 * TOL, lo, hi)
             })
             .collect();
         // A strip footing ending on a taken wall follows it too: the touch of its top with the wall's base
@@ -17816,7 +18000,7 @@ fn relocate(c: &str, s: &mut Session, ids: &[Id], mo: &Motion, end: Option<bool>
                 continue;
             }
             let (lo, hi) = (m.base_z(before), m.top_z(before));
-            met.extend(index.runs_near_box(crate::derived::axis_box(before), 2.0 * TOL, lo - TOL, hi + TOL));
+            met.extend(runs().runs_near_box(crate::derived::axis_box(before), 2.0 * TOL, lo - TOL, hi + TOL));
         }
         for id in met {
             if moving.contains(&id) {
@@ -18939,6 +19123,7 @@ fn split_route(s: &mut Session, id: Id, mut first: Element, p: &Value) -> R {
     let c = "split";
     only(c, p, &["id", "at", "fraction", "to", "dz"])?;
     let guid = s.model.guid(id);
+    let is_wire = matches!(first, Element::Wire(_));
     let mut second = first.clone();
     let (Some(a), Some(b)) = (first.run_mut(), second.run_mut()) else {
         return Err(bad(c, "select a wire or cable carrier"));
@@ -18980,6 +19165,13 @@ fn split_route(s: &mut Session, id: Id, mut first: Element, p: &Value) -> R {
     b.offset = offset;
     b.end_offset = Some(end_offset);
     b.connections.clear();
+    if is_wire && (!a.connections.is_empty() || p.get("to").is_some() || dz != 0.0) {
+        // Moving the vertex reshapes the cable. A plain cut of a legacy
+        // unconnected run still makes two independent journal items.
+        let head = a.route.unwrap_or(guid);
+        a.route = Some(head);
+        b.route = Some(head);
+    }
     let transferred = low_voltage::lines::split_wire_connections(&s.model, guid, a, b, geometry, fraction);
     check_split_bend(&s.model, &first, &second)?;
     let m = s.model_mut();
@@ -19472,6 +19664,9 @@ fn with_finishes(s: &Session, p: &Value) -> Result<Option<Value>, String> {
     let keep = flag(c, p, "keep_finishes")?;
     let m = &s.model;
     let Ok(mut ids) = ids_param(c, m, p) else { return Ok(None) };
+    let n = ids.len();
+    low_voltage::sks::expand_deletion(m, &mut ids);
+    let expanded = ids.len() != n;
     let own: Vec<Id> = ids
         .iter()
         .filter_map(|id| match m.elements.get(*id) {
@@ -19484,7 +19679,7 @@ fn with_finishes(s: &Session, p: &Value) -> Result<Option<Value>, String> {
         .collect();
     if own.is_empty() || keep {
         // (The key is `delete`'s own: what deletes is given the ids alone.)
-        return Ok(keep.then(|| json!({"ids": ids})));
+        return Ok((keep || expanded).then(|| json!({"ids": ids})));
     }
     ids.extend(own);
     Ok(Some(json!({"ids": ids})))
@@ -19517,6 +19712,7 @@ fn delete_indexed(s: &mut Session, p: &Value) -> R {
             let hosted = match m.elements.get(id) {
                 Some(Element::Door(o) | Element::Window(o)) => gone.contains(&o.host),
                 Some(Element::ElectricalLine(line)) => gone.contains(&line.source),
+                Some(Element::ElectricalNode(node)) => node.devices.iter().all(|member| gone.contains(member)),
                 Some(Element::ElectricalTerminal(t)) => gone.contains(&t.device),
                 Some(Element::FireZone(zone)) => gone.contains(&zone.level),
                 Some(Element::Wire(w)) => {
@@ -19531,6 +19727,7 @@ fn delete_indexed(s: &mut Session, p: &Value) -> R {
                 Some(Element::Dimension3D(d)) => gone.contains(&d.view),
                 Some(Element::Viewport(v)) => gone.contains(&v.sheet) || gone.contains(&v.view),
                 Some(Element::Text(n)) => gone.contains(&n.view),
+                Some(Element::Annotation(a)) => gone.contains(&a.view),
                 Some(Element::DetailLine(l)) => gone.contains(&l.view),
                 Some(Element::FilledRegion(r)) => gone.contains(&r.view),
                 Some(Element::DetailGroup(g)) => gone.contains(&g.view),
@@ -19685,6 +19882,7 @@ fn delete_from_scratch(s: &mut Session, p: &Value) -> R {
                     && match e {
                         Element::Door(o) | Element::Window(o) => gone.contains(&o.host),
                         Element::ElectricalLine(line) => gone.contains(&line.source),
+                        Element::ElectricalNode(node) => node.devices.iter().all(|member| gone.contains(member)),
                         Element::ElectricalTerminal(t) => gone.contains(&t.device),
                         Element::FireZone(zone) => gone.contains(&zone.level),
                         Element::Railing(r) => r.host.is_some_and(|h| gone.contains(&h)),
@@ -19702,6 +19900,7 @@ fn delete_from_scratch(s: &mut Session, p: &Value) -> R {
                         Element::Viewport(v) => gone.contains(&v.sheet) || gone.contains(&v.view),
                         // Notes and spot elevations go with their view, spots with what they read.
                         Element::Text(n) => gone.contains(&n.view),
+                        Element::Annotation(a) => gone.contains(&a.view),
                         Element::DetailLine(l) => gone.contains(&l.view),
                         Element::FilledRegion(r) => gone.contains(&r.view),
                         Element::DetailGroup(g) => gone.contains(&g.view),

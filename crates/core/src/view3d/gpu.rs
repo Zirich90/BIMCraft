@@ -302,6 +302,7 @@ pub struct Owner {
     pub transparency: u8,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Node {
     lo: P3,
     hi: P3,
@@ -408,6 +409,17 @@ impl Mesh {
     }
 
     fn build(scene: &Scene, look: &Look, cancelled: &dyn Fn() -> bool, instancing: bool) -> Result<Option<Mesh>, String> {
+        let pool = (scene.tris.len() >= 65_536).then(super::render_pool).flatten();
+        Self::build_on(scene, look, cancelled, instancing, pool)
+    }
+
+    fn build_on(
+        scene: &Scene,
+        look: &Look,
+        cancelled: &dyn Fn() -> bool,
+        instancing: bool,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Option<Mesh>, String> {
         if cancelled() {
             return Ok(None);
         }
@@ -426,7 +438,7 @@ impl Mesh {
         let mut alphas = vec![0u8; scene.tris.len()];
         let found;
         let spans = if scene.spans.is_empty() {
-            found = super::spans_of(&scene.tris);
+            found = super::spans_of(scene.tris.iter());
             &found
         } else {
             &scene.spans
@@ -436,12 +448,15 @@ impl Mesh {
                 return Ok(None);
             }
             if plain || look.shows(span.id) {
-                shown.extend(span.at.clone().filter(|&i| scene.tris.get(i).is_some_and(|t| look.forms_show(t.vis, false))));
                 let view = if plain { 0 } else { look.transparency(span.id) };
-                for (a, t) in
-                    alphas.get_mut(span.at.clone()).unwrap_or_default().iter_mut().zip(scene.tris.get(span.at.clone()).unwrap_or_default())
-                {
-                    *a = if lines { 0 } else { t.clearness().max(view) };
+                let triangles = scene.tris.iter_unplaced_from(span.at.start);
+                for (i, t) in span.at.clone().zip(triangles) {
+                    if look.forms_show(t.vis, false) {
+                        shown.push(i);
+                    }
+                    if let Some(alpha) = alphas.get_mut(i) {
+                        *alpha = if lines { 0 } else { t.clearness().max(view) };
+                    }
                 }
                 let [lo, hi] = span.bounds;
                 reach = Some(match reach {
@@ -479,7 +494,7 @@ impl Mesh {
         let mut templates: Vec<Option<Template>> = (0..scene.shapes.len()).map(|_| None).collect();
         let mut taken = vec![false; if instancing && !scene.placements.is_empty() { scene.tris.len() } else { 0 }];
         let alpha_at = |i: usize| alphas.get(i).copied().unwrap_or(0).min(100);
-        let face_at = |i: usize| scene.faces.get(i).copied().filter(|f| !f.is_empty()).unwrap_or("");
+        let face_at = |i: usize| scene.faces.get(i).map_or("", |f| f.name());
         let smooth_at = |i: usize| scene.smooth.get(i).and_then(Option::as_deref).map(|c| c.map(unit));
         // The copies that may be drawn from their shape, in the scene's order, and whether each is its shape's first, which
         // the others are held to.
@@ -492,17 +507,21 @@ impl Mesh {
                 return Ok(None);
             }
             let Some(local) = scene.shapes.get(place.shape) else { continue };
-            let Some(tris) = scene.tris.get(first..first + local.len()) else { continue };
+            let end = first + local.len();
+            if end > scene.tris.len() {
+                continue;
+            }
             if !(plain || look.shows(place.owner)) {
                 continue;
             }
             // One owner for what is seen through of a copy, so one way see-through.
-            let mut clear_alphas = (first..first + tris.len()).map(alpha_at).filter(|a| *a > 0);
+            let mut clear_alphas = (first..end).map(alpha_at).filter(|a| *a > 0);
             if clear_alphas.next().is_some_and(|a| clear_alphas.any(|b| b != a)) {
                 continue;
             }
             let leads = match templates.get_mut(place.shape) {
                 Some(slot @ None) => {
+                    let Some(tris) = scene.tris.get(first..end) else { continue };
                     *slot = Some(Template {
                         alpha: (first..first + tris.len()).map(alpha_at).collect(),
                         color: tris.iter().map(packed).collect(),
@@ -621,38 +640,62 @@ impl Mesh {
             last = Some(((id, alpha), n));
             n
         };
-        for (k, i) in shown.into_iter().enumerate() {
-            if k % 8192 == 0 && cancelled() {
-                return Ok(None);
-            }
-            let t = &scene.tris[i];
-            let alpha = alpha_at(i);
-            // The owners numbered in the order they are met, a copy's among them.
-            let owner = owner_of(&mut mesh, t.owner, alpha);
-            if is_taken(i) {
-                continue;
-            }
-            let color = packed(t);
+        let prepare = |&(i, owner): &(usize, u32)| {
+            let t = scene.tris.get(i)?;
+            let color = packed(&t);
             let face = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
             let smooth = scene.smooth.get(i).and_then(Option::as_deref);
-            let plane = scene.planes.get(i).map_or(i, |p| *p) as u32 + 1;
-            let tex = tex_of(t);
-            for (k, p) in t.p.iter().enumerate() {
+            let plane = scene.planes.get(i).copied().unwrap_or_else(|| super::plane_number(i)).saturating_add(1);
+            let tex = tex_of(&t);
+            let vertices: [Vertex; 3] = std::array::from_fn(|k| {
                 let normal = smooth.map_or(face, |n| unit(n[k])).map(|v| v as f32);
-                let position = sub(*p, origin).map(|v| v as f32);
-                mesh.vertices.push(Vertex { position, normal, face: face.map(|v| v as f32), color, owner, plane, tex });
+                let position = sub(t.p[k], origin).map(|v| v as f32);
+                Vertex { position, normal, face: face.map(|v| v as f32), color, owner, plane, tex }
+            });
+            let face = scene.faces.get(i).map_or("", |f| f.name());
+            Some((vertices, Tri { p: t.p, hit: Hit { id: t.owner, face }, clear: clear(i), key: i }))
+        };
+        // Number owners in scene order, including those drawn as copies. Prepare vertex and picking data in bounded batches.
+        let mut own = Vec::new();
+        let mut made = Vec::new();
+        for batch in shown.chunks(8192) {
+            if cancelled() {
+                return Ok(None);
             }
-            let face = scene.faces.get(i).copied().filter(|f| !f.is_empty()).unwrap_or("");
-            mesh.tris.push(Tri { p: t.p, hit: Hit { id: t.owner, face }, clear: clear(i), key: i });
+            own.clear();
+            for &i in batch {
+                let Some(id) = scene.tris.owner(i) else { continue };
+                let owner = owner_of(&mut mesh, id, alpha_at(i));
+                if !is_taken(i) {
+                    own.push((i, owner));
+                }
+            }
+            let mut put = |(vertices, tri): ([Vertex; 3], Tri)| {
+                mesh.vertices.extend(vertices);
+                mesh.tris.push(tri);
+            };
+            if let Some(pool) = pool.filter(|_| own.len() >= 128) {
+                use rayon::prelude::*;
+                pool.install(|| own.par_iter().map(prepare).collect_into_vec(&mut made));
+                made.drain(..).flatten().for_each(&mut put);
+            } else {
+                own.iter().filter_map(prepare).for_each(&mut put);
+            }
         }
+        drop(shown);
         // Each shape once, in its family's axes, and its copies, in the order of the scene.
         let too_many = || "more copies' triangles than the card counts".to_string();
-        for (shape, template) in templates.into_iter().enumerate() {
+        let mut by_shape = vec![Vec::new(); templates.len()];
+        for copy in &chosen {
+            if let Some(copies) = by_shape.get_mut(copy.1.shape) {
+                copies.push(copy);
+            }
+        }
+        for (shape, (template, copies)) in templates.into_iter().zip(by_shape).enumerate() {
             if cancelled() {
                 return Ok(None);
             }
             let (Some(template), Some(local)) = (template, scene.shapes.get(shape)) else { continue };
-            let copies: Vec<&(usize, ComponentInstance)> = chosen.iter().filter(|(_, c)| c.shape == shape).collect();
             if copies.is_empty() {
                 continue;
             }
@@ -690,7 +733,7 @@ impl Mesh {
                 let planes = u32::try_from(mesh.instance_planes.len()).map_err(|_| too_many())?;
                 mesh.instance_planes.try_reserve(local.len()).map_err(room)?;
                 for i in order.iter().map(|k| first + k) {
-                    mesh.instance_planes.push(scene.planes.get(i).map_or(i, |p| *p) as u32 + 1);
+                    mesh.instance_planes.push(scene.planes.get(i).copied().unwrap_or_else(|| super::plane_number(i)).saturating_add(1));
                 }
                 let at = sub(place.at, origin).map(|v| v as f32);
                 let axes = place.axes.map(|v| v.map(|x| x as f32));
@@ -753,13 +796,17 @@ impl Mesh {
             mesh.instance_planes.push(base.saturating_add(k as u32 / 2));
         }
         mesh.cube = start..mesh.shape_vertices.len();
-        let used: std::collections::BTreeSet<u32> =
-            mesh.vertices.iter().chain(&mesh.shape_vertices).map(|v| v.tex).filter(|t| *t > 0).collect();
-        for id in used {
+        let mut used = vec![false; scene.skins.len()];
+        for v in mesh.vertices.iter().chain(&mesh.shape_vertices) {
+            if let Some(mark) = used.get_mut(v.tex as usize) {
+                *mark = true;
+            }
+        }
+        for (id, _) in used.iter().enumerate().skip(1).filter(|(_, marked)| **marked) {
             if cancelled() {
                 return Ok(None);
             }
-            let Some(Some(sampler)) = scene.skins.get(id as usize) else { continue };
+            let Some(Some(sampler)) = scene.skins.get(id) else { continue };
             let plan = sampler.plan();
             let mut levels = Vec::new();
             for (w, h, rgb) in &plan.levels {
@@ -769,7 +816,7 @@ impl Mesh {
                 );
             }
             let f = |v: f64| v as f32;
-            mesh.skins[id as usize] = Skin {
+            mesh.skins[id] = Skin {
                 size: plan.size.map(f),
                 turn: [f(plan.turn.0), f(plan.turn.1)],
                 offset: plan.offset.map(f),
@@ -782,8 +829,7 @@ impl Mesh {
         }
         let f = |p: [f32; 3]| p.map(f64::from);
         let wide = radius * 2.0 * GROUP_WIDE;
-        let triangles =
-            mesh.vertices.chunks(3).map(|t| bounds(t.iter().map(|v| f(v.position)).collect::<Vec<_>>().iter()).unwrap_or_default());
+        let triangles = mesh.vertices.as_chunks::<3>().0.iter().map(|t| bounds(t.map(|v| f(v.position)).iter()).unwrap_or_default());
         mesh.groups = grouped(triangles, |k| k * 3 == mesh.clear_from, GROUP_TRIANGLES, wide);
         if cancelled() {
             return Ok(None);
@@ -1110,14 +1156,25 @@ impl Mesh {
 
     /// What the hierarchy is over: each triangle drawn of its own, then each copy, as boxes.
     fn boxes(&self) -> Vec<(P3, P3)> {
-        let own = self.tris.iter().map(|t| bounds(t.p.iter()).unwrap_or_default());
-        let copies = self.copies.iter().map(|c| {
-            let local = self.locals.get(c.shape).and_then(|l| bounds(l.tris.iter().flatten())).unwrap_or_default();
+        let shapes: Vec<(P3, P3)> = self.locals.iter().map(|l| bounds(l.tris.iter().flatten()).unwrap_or_default()).collect();
+        let copy = |c: &Copy| {
+            let local = shapes.get(c.shape).copied().unwrap_or_default();
             let [lo, hi] = c.place.bounds([local.0, local.1]);
             (lo, hi)
-        });
-        let wires = self.wires.iter().map(|w| bounds(w.ends.iter()).unwrap_or_default());
-        own.chain(copies).chain(wires).collect()
+        };
+        let wire = |w: &Wire| bounds(w.ends.iter()).unwrap_or_default();
+        let own = |t: &Tri| bounds(t.p.iter()).unwrap_or_default();
+        match (self.tris.len() >= Bvh::APART).then(super::render_pool).flatten() {
+            Some(pool) => pool.install(|| {
+                use rayon::prelude::*;
+                let mut out = Vec::with_capacity(self.tris.len() + self.copies.len() + self.wires.len());
+                out.par_extend(self.tris.par_iter().map(own));
+                out.par_extend(self.copies.par_iter().map(copy));
+                out.par_extend(self.wires.par_iter().map(wire));
+                out
+            }),
+            None => self.tris.iter().map(own).chain(self.copies.iter().map(copy)).chain(self.wires.iter().map(wire)).collect(),
+        }
     }
 
     fn bvh(&self) -> &Bvh {
@@ -1139,18 +1196,29 @@ impl Mesh {
     }
 
     /// Build the hierarchy while a worker owns this mesh, abandoning a superseded snapshot.
-    pub fn prepare_picking_cancellable(&self, cancelled: &dyn Fn() -> bool) -> bool {
+    pub fn prepare_picking_cancellable(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> bool {
         if self.bvh.get().is_some() {
             return true;
         }
         if cancelled() {
             return false;
         }
-        for local in &self.locals {
+        let local = |local: &Local| {
             if local.bvh.get().is_none() {
                 let Some(bvh) = Bvh::over(&local.boxes(), cancelled) else { return false };
                 let _ = local.bvh.set(bvh);
             }
+            true
+        };
+        let locals = match (self.locals.len() >= 64).then(super::render_pool).flatten() {
+            Some(pool) => pool.install(|| {
+                use rayon::prelude::*;
+                self.locals.par_iter().all(local)
+            }),
+            None => self.locals.iter().all(local),
+        };
+        if !locals {
+            return false;
         }
         let Some(bvh) = Bvh::over(&self.boxes(), cancelled) else { return false };
         let Some(dots) = Bvh::over(&self.dot_boxes(), cancelled) else { return false };
@@ -1392,34 +1460,86 @@ impl Bvh {
         Bvh { nodes: Vec::new(), order: Vec::new() }
     }
 
-    /// The hierarchy over `boxes`; none when `cancelled`.
-    fn over(boxes: &[(P3, P3)], cancelled: &dyn Fn() -> bool) -> Option<Bvh> {
-        let mut bvh = Bvh { nodes: Vec::new(), order: (0..boxes.len()).collect() };
+    /// The hierarchy over `boxes`; none when `cancelled`. Made on the render threads where it is big, node for node the one
+    /// made on one thread: each node's place is known from how many it holds ([`Bvh::nodes_for`]), so the two halves of a node
+    /// are made apart, each into its own places.
+    fn over(boxes: &[(P3, P3)], cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Bvh> {
+        let mut order: Vec<usize> = (0..boxes.len()).collect();
+        let empty = Node { lo: [0.0; 3], hi: [0.0; 3], first: 0, count: 0, children: None };
+        let mut nodes: Vec<Node> = (0..if boxes.is_empty() { 0 } else { Self::nodes_for(boxes.len()) }).map(|_| empty.clone()).collect();
         if !boxes.is_empty() {
-            bvh.build(boxes, 0, boxes.len(), cancelled)?;
+            let pool = (boxes.len() >= Self::APART).then(super::render_pool).flatten();
+            let made = match pool {
+                Some(pool) => pool.install(|| Self::build(boxes, &mut nodes, &mut order, 0, 0, true, cancelled)),
+                None => Self::build(boxes, &mut nodes, &mut order, 0, 0, false, cancelled),
+            };
+            made?;
         }
-        Some(bvh)
+        Some(Bvh { nodes, order })
     }
 
-    /// The node for `order[first..first + count]`, split in two at the middle of its longest side while it holds more than 8.
-    fn build(&mut self, boxes: &[(P3, P3)], first: usize, count: usize, cancelled: &dyn Fn() -> bool) -> Option<usize> {
+    /// The fewest items whose node's two halves are made on two threads.
+    const APART: usize = 16_384;
+
+    /// How many nodes a node over `count` items has, itself and all under it.
+    fn nodes_for(count: usize) -> usize {
+        Self::nodes_for_two(count).0
+    }
+
+    /// [`Bvh::nodes_for`] `n` items and `n + 1`, from those for half as many: a step for each halving.
+    fn nodes_for_two(n: usize) -> (usize, usize) {
+        if n < 8 {
+            return (1, 1);
+        }
+        if n == 8 {
+            // Nine split into four and five.
+            return (1, 3);
+        }
+        let (a, b) = Self::nodes_for_two(n / 2);
+        if n.is_multiple_of(2) { (1 + 2 * a, 1 + a + b) } else { (1 + a + b, 1 + 2 * b) }
+    }
+
+    /// The node over `order` (which starts at `first` of the whole order), split in two at the middle of its longest side
+    /// while it holds more than 8, into `nodes` (which starts at node `at`): it first, then its first half's nodes, then its
+    /// second's.
+    fn build(
+        boxes: &[(P3, P3)],
+        nodes: &mut [Node],
+        order: &mut [usize],
+        first: usize,
+        at: usize,
+        apart: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<()> {
         if cancelled() {
             return None;
         }
-        let range = first..first + count;
-        let corners = self.order[range.clone()].iter().filter_map(|&i| boxes.get(i)).flat_map(|(lo, hi)| [lo, hi]);
+        let count = order.len();
+        let corners = order.iter().filter_map(|&i| boxes.get(i)).flat_map(|(lo, hi)| [lo, hi]);
         let (lo, hi) = bounds(corners).unwrap_or(([0.0; 3], [0.0; 3]));
-        let id = self.nodes.len();
-        self.nodes.push(Node { lo, hi, first, count, children: None });
+        let (node, below) = nodes.split_first_mut()?;
+        *node = Node { lo, hi, first, count, children: None };
         if count > 8 {
             let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap_or(0);
             let centre = |i: usize| boxes.get(i).map_or(0.0, |(lo, hi)| lo[axis] + hi[axis]);
-            self.order[range].select_nth_unstable_by(count / 2, |&a, &b| centre(a).total_cmp(&centre(b)).then(a.cmp(&b)));
+            order.select_nth_unstable_by(count / 2, |&a, &b| centre(a).total_cmp(&centre(b)).then(a.cmp(&b)));
             let half = count / 2;
-            let children = [self.build(boxes, first, half, cancelled)?, self.build(boxes, first + half, count - half, cancelled)?];
-            self.nodes[id].children = Some(children);
+            let left = Self::nodes_for(half);
+            node.children = Some([at + 1, at + 1 + left]);
+            let (low, high) = order.split_at_mut(half);
+            let (low_nodes, high_nodes) = below.split_at_mut(left);
+            let low_half = |n: &mut [Node], o: &mut [usize]| Self::build(boxes, n, o, first, at + 1, apart, cancelled);
+            let high_half = |n: &mut [Node], o: &mut [usize]| Self::build(boxes, n, o, first + half, at + 1 + left, apart, cancelled);
+            if apart && count >= Self::APART {
+                let (a, b) = rayon::join(|| low_half(low_nodes, low), || high_half(high_nodes, high));
+                a?;
+                b?;
+            } else {
+                low_half(low_nodes, low)?;
+                high_half(high_nodes, high)?;
+            }
         }
-        Some(id)
+        Some(())
     }
 
     /// Each item in a leaf whose box, as `bounds` gives it, the pixel isn't outside of (`misses`).
@@ -1456,17 +1576,67 @@ mod tests {
     }
 
     #[test]
+    fn a_hierarchy_made_on_many_threads_is_node_for_node_the_one_made_on_one() {
+        fn direct(n: usize) -> usize {
+            if n > 8 { 1 + direct(n / 2) + direct(n - n / 2) } else { 1 }
+        }
+        for n in (0..2000).chain([16_383, 16_384, 16_385, 100_001]) {
+            assert_eq!(Bvh::nodes_for(n), direct(n), "{n} items");
+        }
+        // Boxes in a jumble, many alike so ties are broken by place.
+        let boxes: Vec<(P3, P3)> = (0..70_001u64)
+            .map(|i| {
+                let h = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+                let p = [(h % 997) as f64, (h / 997 % 89) as f64, (i % 7) as f64];
+                (p, p.map(|v| v + (h % 5) as f64))
+            })
+            .collect();
+        let one = {
+            let mut order: Vec<usize> = (0..boxes.len()).collect();
+            let empty = Node { lo: [0.0; 3], hi: [0.0; 3], first: 0, count: 0, children: None };
+            let mut nodes = vec![empty; Bvh::nodes_for(boxes.len())];
+            Bvh::build(&boxes, &mut nodes, &mut order, 0, 0, false, &|| false).unwrap();
+            Bvh { nodes, order }
+        };
+        let mut order: Vec<usize> = (0..boxes.len()).collect();
+        let mut nodes = vec![one.nodes[0].clone(); Bvh::nodes_for(boxes.len())];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| Bvh::build(&boxes, &mut nodes, &mut order, 0, 0, true, &|| false)).unwrap();
+        let many = Bvh { nodes, order };
+        assert!(one.nodes == many.nodes && one.order == many.order, "the same hierarchy");
+        assert!(Bvh::over(&boxes, &|| true).is_none(), "abandoned");
+    }
+
+    #[test]
+    fn mesh_batches_keep_vertices_owners_and_picking_in_scene_order() {
+        let mut s = sample();
+        s.execute("graphics", &json!({"view": "{3D}", "categories": {"walls": {"transparency": 50}}})).unwrap();
+        let (scene, look) = (Scene::new(&s.model), Look::of_3d(&s.model));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let serial = Mesh::build_on(&scene, &look, &|| false, true, None).unwrap().unwrap();
+        let parallel = Mesh::build_on(&scene, &look, &|| false, true, Some(&pool)).unwrap().unwrap();
+        assert!(serial.vertices.len() >= 128 * 3 && !serial.instances.is_empty());
+        assert!(serial.clear_from < serial.vertices.len());
+        assert_eq!(serial.vertices, parallel.vertices);
+        assert_eq!(serial.shape_vertices, parallel.shape_vertices);
+        assert_eq!(serial.instances, parallel.instances);
+        assert_eq!(serial.owners, parallel.owners);
+        assert_eq!(serial.clear_from, parallel.clear_from);
+        assert_eq!(serial.skins, parallel.skins);
+        assert_eq!(serial.texels, parallel.texels);
+        let pick_data = |mesh: &Mesh| mesh.tris.iter().map(|t| (t.p, t.hit, t.clear, t.key)).collect::<Vec<_>>();
+        assert_eq!(pick_data(&serial), pick_data(&parallel));
+    }
+
+    #[test]
     fn cancelled_mesh_and_picking_builds_publish_nothing_and_can_retry() {
         let s = sample();
         let (scene, look) = (Scene::new(&s.model), Look::of_3d(&s.model));
-        let calls = Cell::new(0);
-        let cancel = || {
-            calls.set(calls.get() + 1);
-            calls.get() > 2
-        };
+        let calls = std::sync::atomic::AtomicI32::new(0);
+        let cancel = || calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 > 2;
         assert!(Mesh::new_cancellable(&scene, &look, &cancel).unwrap().is_none());
         let mesh = Mesh::new(&scene, &look).unwrap();
-        calls.set(0);
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(!mesh.prepare_picking_cancellable(&cancel));
         assert!(mesh.bvh.get().is_none());
         assert!(mesh.prepare_picking_cancellable(&|| false));

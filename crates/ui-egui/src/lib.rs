@@ -54,6 +54,7 @@ mod mep;
 mod mesh;
 mod minimal;
 mod minimap;
+mod network_ui;
 mod notes;
 mod objectstyles;
 mod orbit;
@@ -82,6 +83,8 @@ mod shape;
 pub mod shortcuts;
 mod sketch;
 mod sketch3d;
+#[path = "low_voltage_ui/sks.rs"]
+mod sks_ui;
 pub mod spacemouse;
 mod spots;
 mod standards;
@@ -945,10 +948,18 @@ pub struct BimApp {
     /// Manage > Select by ID and IDs of Selection, while open.
     select_by_id: Option<inquiry::SelectById>,
     wire_connection: Option<context::WireConnectionDialog>,
+    wire_in_tray: Option<context::WireInTray>,
     carrier_attachment: Option<context::CarrierAttachmentDialog>,
     mount_run: Option<u64>,
     carrier_from_wire: Option<context::CarrierFromWireDialog>,
     carrier_move: Option<Value>,
+    /// Low Voltage > Lay Detectors / Adapt Devices, while open.
+    detector_dialog: Option<low_voltage_ui::DetectorDialog>,
+    network_dialog: Option<network_ui::NetworkDialog>,
+    electrical_diagram: Option<low_voltage_ui::DiagramWindow>,
+    electrical_nodes: Option<low_voltage_ui::NodePanel>,
+    electrical_node_placing: Option<Id>,
+    sks_dialog: Option<sks_ui::SksDialog>,
     /// Manage > Run Script, while open.
     run_script: Option<script::RunScript>,
     /// The Work Plane dialog's draft, while it's open or picking its points in the 3D view.
@@ -1718,10 +1729,17 @@ impl BimApp {
             purge_dialog: None,
             select_by_id: None,
             wire_connection: None,
+            wire_in_tray: None,
             carrier_attachment: None,
             mount_run: None,
             carrier_from_wire: None,
             carrier_move: None,
+            detector_dialog: None,
+            network_dialog: None,
+            electrical_diagram: None,
+            electrical_nodes: None,
+            electrical_node_placing: None,
+            sks_dialog: None,
             run_script: None,
             work_plane: None,
             show_work_plane: false,
@@ -3054,6 +3072,7 @@ impl BimApp {
     }
 
     fn set_tool(&mut self, mut tool: Tool) {
+        self.electrical_node_placing = None;
         self.free_run_start = None;
         self.wire_start_connection = None;
         self.wire_end_connection = None;
@@ -3333,6 +3352,7 @@ impl BimApp {
                 Some(Element::Tag(t)) => pts.extend(m.anchor(t.host).map(|a| a + t.offset)),
                 Some(Element::Column(c)) => pts.push(c.at),
                 Some(Element::Component(c)) => pts.push(c.at),
+                Some(Element::Annotation(a)) => pts.push(a.at),
                 Some(e @ (Element::Stair(_) | Element::Ramp(_))) => {
                     pts.extend(stairs::layout(m, e).into_iter().flat_map(|l| l.walk.into_iter().map(|(p, _)| p)));
                 }
@@ -3395,6 +3415,13 @@ impl BimApp {
     /// Escape: dismiss the error, drop the chain being drawn, else leave the tool, else clear the
     /// selection.
     fn escape(&mut self) {
+        if self.cancel_tray_span_pick() {
+            return;
+        }
+        if self.electrical_node_placing.take().is_some() {
+            self.status = Status::default();
+            return;
+        }
         // A note's leader point clicked goes first, the Text tool staying on.
         if self.note_arrow.take().is_some() {
             self.status = Status::default();
@@ -3610,7 +3637,7 @@ impl BimApp {
         // Elevation in sections, Demolish in sections and 3D); any other view takes clicks to select.
         let works = match sheet {
             Sheet::Plan(_) | Sheet::Ceiling(_) => true,
-            Sheet::Section(_) => matches!(self.tool, Tool::Text | Tool::Spot | Tool::Demolish),
+            Sheet::Section(_) => matches!(self.tool, Tool::Text | Tool::Spot | Tool::Demolish) || self.placing_annotation().is_some(),
             Sheet::View3D => {
                 matches!(
                     self.tool,
@@ -3624,7 +3651,7 @@ impl BimApp {
                         | Tool::Move(None)
                 )
             }
-            Sheet::Paper(_) => self.tool == Tool::Text,
+            Sheet::Paper(_) => self.tool == Tool::Text || self.placing_annotation().is_some(),
             _ => false,
         };
         // (A sketch is held in its plan: it takes the window back, with its tool, [`BimApp::track_sketch`].)
@@ -4818,6 +4845,13 @@ impl BimApp {
             {
                 self.run("modify", json!({"id": key, "graphics": {"engineering": !engineering}}));
             }
+            // Equipment Coverage: a row in the Graphics panel's list, so the tab keeps the room its later panels need.
+            if ribbon::listing() && on {
+                let mut coverage = self.graphics_shown().detector_coverage;
+                if ui.checkbox(&mut coverage, t(msg!("Equipment Coverage"))).changed() {
+                    self.toggle_detector_coverage();
+                }
+            }
             let dark = style::dark();
             let tip = msg!("Choose a theme, including a dark interface with a light canvas");
             let r = big_button(ui, Icon::Theme, "Dark Mode", dark, tip);
@@ -5552,7 +5586,7 @@ impl BimApp {
             self.workplane_options(ui);
             match self.tool {
                 Tool::Wall(_) => self.wall_options(ui),
-                Tool::Component | Tool::Fixture(_) => {
+                Tool::Component | Tool::Fixture(_) if self.placing_annotation().is_none() => {
                     let label = ui.label(t(if self.height_by_bottom { msg!("Bottom Height:") } else { "Offset:" }));
                     ui.add(TextEdit::singleline(&mut self.component_offset).desired_width(80.0)).labelled_by(label.id);
                     if matches!(self.tool, Tool::Component) {
@@ -6225,15 +6259,39 @@ impl BimApp {
     /// The family and type the Component tool places: the one picked, while its family has it, else
     /// the first there is. A fixture tool's are of its kinds only.
     pub(crate) fn placing(&self) -> Option<(String, String)> {
+        if self.placing_annotation().is_some() {
+            return None;
+        }
         let m = &self.session.model;
-        let fits = |f: &bimcraft_core::family::Family| match self.tool {
-            Tool::Fixture(key) => mep::kinds(key).contains(&f.category),
-            _ => true,
+        let fits = |f: &bimcraft_core::family::Family| {
+            !f.is_annotation()
+                && match self.tool {
+                    Tool::Fixture(key) => mep::kinds(key).contains(&f.category),
+                    _ => true,
+                }
         };
         self.component
             .clone()
             .filter(|(f, t)| m.families.get(f).is_some_and(|f| fits(f) && f.types.contains_key(t)))
             .or_else(|| m.families.iter().filter(|(_, f)| fits(f)).find_map(|(n, f)| f.types.keys().next().map(|t| (n.clone(), t.clone()))))
+    }
+
+    fn placing_annotation(&self) -> Option<(&str, &str)> {
+        let (name, ty) = self.component.as_ref().filter(|_| self.tool == Tool::Component)?;
+        let family = self.session.model.families.get(name)?;
+        (family.is_annotation() && family.types.contains_key(ty)).then_some((name.as_str(), ty.as_str()))
+    }
+
+    fn place_annotation(&mut self, view: Id, at: P2) -> bool {
+        let Some((family, ty)) = self.placing_annotation() else { return false };
+        let mut params = json!({"family": family, "type": ty, "at": [at.0, at.1], "angle": self.component_angle});
+        let target = if self.session.model.sheet(view).is_some() { "sheet" } else { "view" };
+        params[target] = json!(view);
+        if let Some(made) = self.run("annotation", params) {
+            self.selection = made["id"].as_u64().into_iter().collect();
+            self.set_tool(Tool::Modify);
+        }
+        true
     }
 
     // ---------- the middle: view tabs, schedules ----------
@@ -6417,9 +6475,15 @@ impl BimApp {
     fn dialogs(&mut self, ctx: &Context) {
         self.wire_connection_window(ctx);
         self.carrier_attachment_window(ctx);
+        self.wire_in_tray_window(ctx);
         self.mount_run_window(ctx);
         self.carrier_from_wire_window(ctx);
         self.carrier_move_window(ctx);
+        self.detector_window(ctx);
+        self.network_window(ctx);
+        self.electrical_diagram_window(ctx);
+        self.electrical_nodes_window(ctx);
+        self.sks_window(ctx);
         self.type_properties(ctx);
         self.delete_rooms_window(ctx);
         self.family_type_properties(ctx);

@@ -177,6 +177,7 @@ pub const MAX_SLOPE: f64 = 75.0;
 /// 2: the library has ids and GUIDs too
 /// (`library`), and what names a library entry holds its GUID. 1: elements have GUIDs, ids six digits, and what points at
 /// an element holds its GUID. None (0): a file from before.
+/// 29: annotation families. Files through 28 use the default options and need no data rewrite.
 /// 28: the union of this fork's low-voltage line (19 to 27, whose steps are all serde defaults) and 0.12's 20. The two
 /// lines stamped the same numbers with different schemas, so every step below reads both: what either line adds, the other
 /// defaults, and the project-information step runs for any file, as it changes nothing once done.
@@ -193,7 +194,7 @@ pub const MAX_SLOPE: f64 = 75.0;
 /// georeference and lose where the project stands; and it would read spot coordinates (a spot's `coordinate`, `type`, `origin`,
 /// `leader`, `shoulder` and `end`) and a level's `elevation_base` as spot elevations from the Project Base Point. A file of 19
 /// needs no step: its georeference is the active site, both points at the internal origin.
-pub const FORMAT: u32 = 28;
+pub const FORMAT: u32 = 29;
 /// How far past the model a level reaches without an extent of its own, mm.
 pub const LEVEL_PAST: f64 = 1000.0;
 
@@ -1446,6 +1447,23 @@ pub struct Note {
     pub runs: Vec<crate::text::Run>,
 }
 
+/// An annotation family instance in one flat view. Its origin is in the view's coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Annotation {
+    pub view: Guid,
+    pub family: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub at: P2,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
 /// A scan placed: the project's `cloud`, its middle at `at` in plan and `offset` mm over `level`, turned `angle` degrees
 /// (counter-clockwise) about its middle. It holds no `params`: phases and paint don't reach it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2618,6 +2636,10 @@ macro_rules! visit_refs {
                 f(& $($m)? v.sheet);
                 f(& $($m)? v.view);
             }
+            Element::ElectricalNode(node) => {
+                for member in & $($m)? node.devices { f(member); }
+                if let Some(p) = & $($m)? node.placement { f(& $($m)? p.view); }
+            }
             Element::ElectricalTerminal(terminal) => f(& $($m)? terminal.device),
             Element::ElectricalLine(line) => crate::low_voltage::lines::visit_line!(line, f, $($m)?),
             run_arm!(r) => {
@@ -2666,6 +2688,7 @@ macro_rules! visit_refs {
                 if let Some(g) = & $($m)? r.join { f(g) }
             }
             Element::Text(n) => f(& $($m)? n.view),
+            Element::Annotation(a) => f(& $($m)? a.view),
             Element::DetailLine(l) => f(& $($m)? l.view),
             Element::FilledRegion(r) => f(& $($m)? r.view),
             Element::DetailGroup(g) => f(& $($m)? g.view),
@@ -2741,6 +2764,7 @@ pub enum Element {
     CableCarrier(Run),
     Wire(Run),
     ElectricalLine(ElectricalLine),
+    ElectricalNode(crate::low_voltage::nodes::ElectricalNode),
     ElectricalTerminal(ElectricalTerminal),
     DownConductor(Run),
     GroundConductor(Run),
@@ -2754,6 +2778,8 @@ pub enum Element {
     Railing(Railing),
     Roof(Roof),
     Text(Note),
+    /// An annotation family placed in a sheet or a flat view; of Revit's Annotation Symbols.
+    Annotation(Annotation),
     /// A detail line: drawn in one view, in a line style; of the Lines category, as Revit's.
     #[serde(rename = "line")]
     DetailLine(DetailLine),
@@ -2801,6 +2827,7 @@ impl Element {
             | Element::Footing(Column { params, .. })
             | run_arm!(Run { params, .. })
             | Element::Component(Component { params, .. })
+            | Element::Annotation(Annotation { params, .. })
             | Element::Stair(Stair { params, .. })
             | Element::Ramp(Ramp { params, .. })
             | Element::Railing(Railing { params, .. })
@@ -2825,6 +2852,7 @@ impl Element {
             | Element::Footing(Column { params, .. })
             | run_arm!(Run { params, .. })
             | Element::Component(Component { params, .. })
+            | Element::Annotation(Annotation { params, .. })
             | Element::Stair(Stair { params, .. })
             | Element::Ramp(Ramp { params, .. })
             | Element::Railing(Railing { params, .. })
@@ -2880,6 +2908,7 @@ impl Element {
     pub fn family(&self) -> Option<(&str, &str)> {
         match self {
             Element::Component(c) => Some((&c.family, &c.type_name)),
+            Element::Annotation(a) => Some((&a.family, &a.type_name)),
             Element::Door(o) | Element::Window(o) => o.family.as_deref().map(|f| (f, o.type_name.as_str())),
             _ => None,
         }
@@ -2948,6 +2977,7 @@ impl Element {
     pub fn family_mut(&mut self) -> Option<&mut String> {
         match self {
             Element::Component(c) => Some(&mut c.family),
+            Element::Annotation(a) => Some(&mut a.family),
             Element::Door(o) | Element::Window(o) => o.family.as_mut(),
             _ => None,
         }
@@ -2956,6 +2986,7 @@ impl Element {
     pub fn category(&self) -> &'static str {
         match self {
             Element::Text(_) => "text",
+            Element::Annotation(_) => "annotation",
             Element::DetailLine(_) => "line",
             Element::FilledRegion(_) => "region",
             Element::DetailGroup(_) => "detailgroup",
@@ -3005,6 +3036,7 @@ impl Element {
             Element::CableTray(_) => "cabletray",
             Element::Wire(_) => "wire",
             Element::ElectricalLine(_) => "electricalline",
+            Element::ElectricalNode(_) => "electricalnode",
             Element::ElectricalTerminal(_) => "electricalterminal",
             Element::DownConductor(_) => "downconductor",
             Element::GroundConductor(_) => "groundconductor",
@@ -5576,12 +5608,15 @@ impl Model {
         }
     }
 
-    /// The plan an annotation is in: a level's own, or a plan view; none for what isn't annotation of a plan.
+    /// The view an annotation is in: a level's own plan, a plan view, a sheet, a section, an elevation or a detail view;
+    /// none for what isn't annotation.
     pub fn annotation_plan(&self, e: &Element) -> Option<Guid> {
         match e {
             Element::Dimension(d) => Some(d.view.unwrap_or(d.level)),
+            Element::ElectricalNode(n) => n.placement.as_ref().map(|p| p.view),
             Element::Tag(t) => t.view.or_else(|| self.level_of(e)),
             Element::Text(Note { view, .. })
+            | Element::Annotation(Annotation { view, .. })
             | Element::Spot(Spot { view, .. })
             | Element::DetailLine(DetailLine { view, .. })
             | Element::FilledRegion(FilledRegion { view, .. })
@@ -5896,8 +5931,9 @@ impl Model {
             Element::Tag(t) => self.elements.get(t.host).filter(|h| !matches!(h, Element::Tag(_))).and_then(|h| self.level_of(h)),
             // On the board's level: its plan is where it is drawn.
             Element::Circuit(c) => self.elements.get(c.panel).filter(|h| matches!(h, Element::Component(_))).and_then(|h| self.level_of(h)),
-            // Notes and spot elevations in a level's plan.
+            // Notes, annotation symbols and spot elevations in a level's plan.
             Element::Text(Note { view, .. })
+            | Element::Annotation(Annotation { view, .. })
             | Element::Spot(Spot { view, .. })
             | Element::DetailLine(DetailLine { view, .. })
             | Element::FilledRegion(FilledRegion { view, .. })
@@ -5905,6 +5941,7 @@ impl Model {
             | Element::RepeatingDetail(RepeatingDetail { view, .. }) => self.plan_level(*view).map(|l| self.guid(l)),
             // A plan view stands on its level: it goes with it.
             Element::PlanView(v) => Some(v.level),
+            Element::ElectricalNode(n) => self.plan_level(n.placement.as_ref()?.view).map(|l| self.guid(l)),
             Element::Level(_)
             | Element::Grid(_)
             | Element::RefPlane(_)
@@ -6816,6 +6853,7 @@ impl Model {
             }
             Element::Column(c) | Element::StructuralColumn(c) | Element::Footing(c) => Some(c.at),
             Element::Component(c) => c.is_placed().then_some(c.at),
+            Element::ElectricalNode(n) => n.placement.as_ref().map(|p| p.at),
             Element::Room(r) => Some(r.point),
             Element::PropertyLine(pl) => Some(geom::centroid(&pl.points)),
             run_arm!(r) => middle(r.start, r.end),
@@ -7733,6 +7771,27 @@ impl Model {
                     point(&format!("{who} leader"), l)?;
                 }
             }
+            Element::Annotation(a) => {
+                point(who, a.at)?;
+                coord(&format!("{who} angle"), a.angle)?;
+                let f = self.families.get(&a.family).ok_or_else(|| {
+                    let names: Vec<&str> = self.families.keys().map(String::as_str).collect();
+                    format!("{who}: family `{}` doesn't exist (there are: {})", a.family, names.join(", "))
+                })?;
+                if !f.is_annotation() {
+                    return Err(format!(
+                        "{who}: family `{}` is a component's, not an annotation family (its category is not `annotation`)",
+                        a.family
+                    ));
+                }
+                if let Some(k) = a.params.keys().find(|k| !f.parameters.iter().any(|p| p.name == **k)) {
+                    let names: Vec<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+                    return Err(format!("{who}: `{k}` isn't a parameter of `{}` (there are: {})", a.family, names.join(", ")));
+                }
+                self.family_values_ok(who, &a.family, f, &a.params)?;
+                let values = f.values(&a.type_name, &a.params).map_err(|e| format!("{who}: {e}"))?;
+                crate::family::annotation::marks(f, &values).map_err(|e| format!("{who}: {e}"))?;
+            }
             Element::DetailLine(l) => {
                 l.check(who)?;
                 if !self.line_styles.contains_key(&l.style) {
@@ -8450,6 +8509,7 @@ impl Model {
         phasing::check_order(self, &who, e)?;
         match e {
             Element::ElectricalLine(_) => {}
+            Element::ElectricalNode(node) => crate::low_voltage::nodes::check(self, &who, node)?,
             Element::FireZone(_) | Element::ElectricalTerminal(_) => crate::low_voltage::check_element(self, &who, e)?,
             Element::RefPlane(p) => {
                 p.check(&who)?;
@@ -8885,6 +8945,7 @@ impl Model {
                 }
             }
             Element::Text(Note { view, .. })
+            | Element::Annotation(Annotation { view, .. })
             | Element::DetailLine(DetailLine { view, .. })
             | Element::FilledRegion(FilledRegion { view, .. }) => {
                 view_ok(*view, true)?;
@@ -9181,6 +9242,9 @@ impl Model {
                     format!("{who}: family `{}` doesn't exist (there are: {})", c.family, names.join(", "))
                 })?;
                 crate::electrical::check_panel(self, id, c)?;
+                if f.is_annotation() {
+                    return Err(format!("{who}: family `{}` is an annotation family and requires a flat view or sheet", c.family));
+                }
                 if f.category.hosted() {
                     return Err(format!(
                         "{who}: family `{}` is a door's or a window's: it stands in a wall, placed with `door` or `window`",
@@ -9593,6 +9657,11 @@ impl Model {
     /// model it was copied from by what changed.
     pub fn lookup(&self) -> Arc<crate::derived::Lookup> {
         self.derived.lookup(&self.elements)
+    }
+
+    /// The wall, opening and run index for this model's elements and types.
+    pub(crate) fn wall_index(&self) -> Arc<walls::Index> {
+        self.derived.wall_index(&self.elements, &self.types, || walls::Index::new(self), |parent, ids| parent.updated(self, ids))
     }
 
     /// What changed from `before` to this model: the elements a command added, changed or removed, when it changed nothing

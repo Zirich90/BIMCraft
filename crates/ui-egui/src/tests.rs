@@ -1619,6 +1619,25 @@ fn a_selected_components_temporary_dimensions_set_how_far_it_stands_from_a_grid_
 }
 
 #[test]
+fn a_selected_annotation_family_is_placed_in_the_active_plan() {
+    let mut h = app(&format!(
+        r#"{BOX}
+        family {{"name":"Alarm symbol","category":"annotation","types":{{"Standard":{{}}}},"symbols":[{{"line":[[0,0],[4,2]]}}]}}
+    "#
+    ));
+    tool(&mut h, "Component");
+    h.state_mut().component = Some(("Alarm symbol".into(), "Standard".into()));
+    click(&mut h, P2(3000.0, 2500.0));
+    let app = h.state();
+    let [id] = app.selection.as_slice() else { panic!("expected one selected annotation") };
+    let Some(Element::Annotation(annotation)) = app.session.model.elements.get(*id) else { panic!("expected an annotation") };
+    assert_eq!(annotation.view, app.session.model.guid(100000));
+    assert_eq!(annotation.family, "Alarm symbol");
+    assert_eq!(app.tool, Tool::Modify);
+    assert_eq!(app.component_type(), Some(("Alarm symbol".into(), "Standard".into())));
+}
+
+#[test]
 fn the_column_and_component_tools_show_how_far_a_click_would_stand_from_the_walls() {
     for (label, east, north, west, south) in [("Column", "5000", "4000", "3000", "2000"), ("Component", "5000", "3500", "3000", "2500")] {
         let mut h = app(BOX);
@@ -6385,6 +6404,7 @@ mod lines;
 mod lineweights;
 mod links;
 mod look;
+mod low_voltage;
 mod mep;
 mod minimap;
 mod notes;
