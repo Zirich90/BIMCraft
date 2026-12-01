@@ -252,11 +252,33 @@ pub(super) fn draw(m: &Model, diagram: &Diagram, paper: DiagramPaper) -> Result<
                         let size = fit(&d, &head.room, label_width, 2.1);
                         text(&mut d, &head.room, 52.0, head_y + 6.4, size, INK);
                     }
-                    let connected: Vec<_> = head.lines.iter().filter_map(|id| lanes.get(id).map(|&x| (*id, x))).collect();
-                    for (i, (line, x)) in connected.iter().enumerate() {
-                        let offset = 4.0 * ((i as f32 + 0.5) / connected.len() as f32 - 0.5);
-                        taps.push((*line, 49.0, *x, head_y + offset));
-                        tracks.entry(*line).or_default().push(head_y + offset);
+                    let mut outputs = Vec::new();
+                    let inputs = head.lines.iter().filter(|id| lanes.contains_key(id)).count();
+                    let mut port = 0;
+                    for line in &head.lines {
+                        if let Some(&x) = lanes.get(line) {
+                            let y = head_y + 4.0 * ((port as f32 + 0.5) / inputs as f32 - 0.5);
+                            port += 1;
+                            taps.push((*line, 48.5, x, y));
+                            tracks.entry(*line).or_default().push(y);
+                        } else if let Some(Element::ElectricalLine(output)) = m.elements.get(*line)
+                            && !output.segments.is_empty()
+                            && output.devices.is_empty()
+                        {
+                            outputs.push((*line, line_name(m, *line)));
+                        }
+                    }
+                    if let Some((id, _)) = outputs.first() {
+                        // Cable-only outputs have no field block. Keep their shared label at the port.
+                        let color = color_for_line(m, *id);
+                        let end = lane_start - 1.0;
+                        d.own(Some(*id));
+                        colored_stroke(&mut d, &[(45.0, head_y + 1.5), (end, head_y + 1.5)], false, color);
+                        d.own(None);
+                        outputs.sort_by(|a, b| natural_label(&a.1, &b.1));
+                        let name = outputs.into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(", ");
+                        let size = fit(&d, &name, end - 54.0, 1.8);
+                        text(&mut d, &name, 52.0, head_y + 1.1, size, color);
                     }
                     head_y += head_pitch;
                 }
@@ -323,6 +345,11 @@ fn left_devices(m: &Model, diagram: &Diagram, rooms: &Rooms<'_>) -> BTreeMap<Gui
             for group in &row.groups {
                 for (&id, mark) in group.ids.iter().zip(&group.marks) {
                     candidates.entry(id).or_insert((band.level, mark));
+                    if let Some((_, head)) = all.get_mut(&id)
+                        && !head.lines.contains(&row.line)
+                    {
+                        head.lines.push(row.line);
+                    }
                 }
             }
         }
