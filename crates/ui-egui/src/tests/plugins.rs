@@ -216,12 +216,15 @@ fn script_examples_open_an_editor_and_output_paths_request_save() {
     let Some(()) = folder(dir.path()) else { return };
     let file = dir.path().join("sample/plugin.json");
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    manifest["functions"][0]["params"] = json!({"type":"object","examples":[{"level":42}]});
+    manifest["functions"][0]["params"] =
+        json!({"type":"object","examples":[{"level":42}],"x-bimcraft-form":true,"properties":{"level":{"title":"Test height"}}});
     manifest["functions"][1]["params"] = json!({"required":["path"],"properties":{"path":{"format":"save-path"}}});
     std::fs::write(file, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let mut h = app_with_plugins(dir.path());
     let ctx = h.ctx.clone();
     h.state_mut().run_plugin_for_test("plugin:sample:summary", "Area Summary", &ctx);
     assert!(h.state().plugin_input.is_some());
+    h.run();
+    assert!(h.query_by_label("Test height").is_some());
     assert_eq!(h.state().missing_path("plugin:sample:write_note"), Some(("path".into(), true)));
 }

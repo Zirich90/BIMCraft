@@ -62,6 +62,7 @@ mod panelsched;
 mod paper;
 mod parameters;
 mod phasing;
+mod plugin_form;
 mod plugins;
 mod popup;
 mod presets;

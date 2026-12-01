@@ -1,7 +1,7 @@
 {
   "id": "smp-overview",
   "abi": 1,
-  "name": "Структурная схема А4",
+  "name": "Структурная схема",
   "version": "0.1.0",
   "description": "Выпустить общую структурную схему в PDF",
   "permissions": [
@@ -10,7 +10,7 @@
   "functions": [
     {
       "id": "run",
-      "label": "Структурная схема А4",
+      "label": "Выпустить структурную схему",
       "description": "Выпустить общую структурную схему в PDF",
       "params": {
         "type": "object",
@@ -19,13 +19,72 @@
             "type": "string",
             "description": "Путь к PDF",
             "format": "save-path"
+          },
+          "paper": {
+            "title": "Формат листа",
+            "enum": [
+              "project",
+              "a4",
+              "a3"
+            ],
+            "x-labels": [
+              "Из проекта",
+              "А4 книжный",
+              "А3 альбомный"
+            ]
           }
         },
         "required": [
           "path"
-        ]
+        ],
+        "examples": [
+          {
+            "paper": "project"
+          }
+        ],
+        "x-bimcraft-form": true
       },
       "panel": "Выпуск"
+    },
+    {
+      "id": "layout",
+      "label": "Компоновка структурной схемы",
+      "description": "Настроить живую схему и выпуск по параметрам проекта",
+      "panel": "Выпуск",
+      "params": {
+        "type": "object",
+        "examples": [
+          {
+            "paper": "a4",
+            "groups_per_block": 7,
+            "inline_terminal": true,
+            "apply": false
+          }
+        ],
+        "properties": {
+          "paper": {
+            "title": "Формат листа",
+            "enum": [
+              "a4",
+              "a3"
+            ],
+            "x-labels": [
+              "А4 книжный",
+              "А3 альбомный"
+            ]
+          },
+          "groups_per_block": {
+            "title": "Максимум типов приборов в блоке",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7
+          },
+          "inline_terminal": {
+            "title": "Конечный прибор в продолжении линии"
+          }
+        },
+        "x-bimcraft-form": true
+      }
     }
   ]
 }

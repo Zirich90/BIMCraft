@@ -19,7 +19,24 @@
             "apply": false
           }
         ],
-        "x-bimcraft-selection": "rooms"
+        "x-bimcraft-selection": "rooms",
+        "properties": {
+          "rooms": {
+            "title": "Выбрать помещения на плане"
+          },
+          "kind": {
+            "title": "Тип извещателя",
+            "enum": [
+              "smoke",
+              "heat"
+            ],
+            "x-labels": [
+              "Дымовой",
+              "Тепловой"
+            ]
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Пожарные извещатели"
     }

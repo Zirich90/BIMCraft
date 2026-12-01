@@ -47,9 +47,90 @@
             ],
             "jamb_clearance_mm": 150,
             "apply": false
+          },
+          {
+            "openings": [],
+            "devices": [
+              {
+                "family": "Card Reader",
+                "system": "skud",
+                "face": "exterior",
+                "position": "handle",
+                "height_mm": 1100
+              },
+              {
+                "family": "Electric Lock",
+                "system": "skud",
+                "face": "interior",
+                "position": "head",
+                "height_mm": 70
+              }
+            ],
+            "jamb_clearance_mm": 150,
+            "apply": false
           }
         ],
-        "x-bimcraft-selection": "openings"
+        "x-bimcraft-selection": "openings",
+        "properties": {
+          "openings": {
+            "title": "Выбрать проёмы на плане"
+          },
+          "devices": {
+            "title": "Состав комплекта",
+            "items": {
+              "properties": {
+                "family": {
+                  "title": "Семейство"
+                },
+                "system": {
+                  "title": "Система"
+                },
+                "face": {
+                  "title": "Сторона стены",
+                  "enum": [
+                    "interior",
+                    "exterior"
+                  ],
+                  "x-labels": [
+                    "Внутренняя",
+                    "Наружная"
+                  ]
+                },
+                "position": {
+                  "title": "Привязка",
+                  "enum": [
+                    "handle",
+                    "head"
+                  ],
+                  "x-labels": [
+                    "Сбоку от проёма",
+                    "Над перемычкой"
+                  ]
+                },
+                "height_mm": {
+                  "title": "Высота от уровня / отступ над перемычкой",
+                  "x-unit": " мм"
+                }
+              },
+              "default": {
+                "family": "Card Reader",
+                "system": "skud",
+                "face": "exterior",
+                "position": "handle",
+                "height_mm": 1100
+              }
+            }
+          },
+          "jamb_clearance_mm": {
+            "title": "Отступ от косяка",
+            "x-unit": " мм"
+          }
+        },
+        "x-bimcraft-form": true,
+        "x-bimcraft-presets": [
+          "Считыватель, кнопка выхода, замок и геркон",
+          "Считыватель и замок"
+        ]
       },
       "panel": "Приборы у проёмов"
     },
@@ -75,7 +156,63 @@
             "apply": false
           }
         ],
-        "x-bimcraft-selection": "openings"
+        "x-bimcraft-selection": "openings",
+        "properties": {
+          "openings": {
+            "title": "Выбрать проёмы на плане"
+          },
+          "devices": {
+            "title": "Состав комплекта",
+            "items": {
+              "properties": {
+                "family": {
+                  "title": "Семейство"
+                },
+                "system": {
+                  "title": "Система"
+                },
+                "face": {
+                  "title": "Сторона стены",
+                  "enum": [
+                    "interior",
+                    "exterior"
+                  ],
+                  "x-labels": [
+                    "Внутренняя",
+                    "Наружная"
+                  ]
+                },
+                "position": {
+                  "title": "Привязка",
+                  "enum": [
+                    "handle",
+                    "head"
+                  ],
+                  "x-labels": [
+                    "Сбоку от проёма",
+                    "Над перемычкой"
+                  ]
+                },
+                "height_mm": {
+                  "title": "Высота от уровня / отступ над перемычкой",
+                  "x-unit": " мм"
+                }
+              },
+              "default": {
+                "family": "Exit Sign",
+                "system": "soue_light",
+                "face": "interior",
+                "position": "head",
+                "height_mm": 200
+              }
+            }
+          },
+          "jamb_clearance_mm": {
+            "title": "Отступ от косяка",
+            "x-unit": " мм"
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Приборы у проёмов"
     },
@@ -110,7 +247,63 @@
             "apply": false
           }
         ],
-        "x-bimcraft-selection": "openings"
+        "x-bimcraft-selection": "openings",
+        "properties": {
+          "openings": {
+            "title": "Выбрать проёмы на плане"
+          },
+          "devices": {
+            "title": "Состав комплекта",
+            "items": {
+              "properties": {
+                "family": {
+                  "title": "Семейство"
+                },
+                "system": {
+                  "title": "Система"
+                },
+                "face": {
+                  "title": "Сторона стены",
+                  "enum": [
+                    "interior",
+                    "exterior"
+                  ],
+                  "x-labels": [
+                    "Внутренняя",
+                    "Наружная"
+                  ]
+                },
+                "position": {
+                  "title": "Привязка",
+                  "enum": [
+                    "handle",
+                    "head"
+                  ],
+                  "x-labels": [
+                    "Сбоку от проёма",
+                    "Над перемычкой"
+                  ]
+                },
+                "height_mm": {
+                  "title": "Высота от уровня / отступ над перемычкой",
+                  "x-unit": " мм"
+                }
+              },
+              "default": {
+                "family": "Magnetic Door Contact",
+                "system": "ots",
+                "face": "interior",
+                "position": "head",
+                "height_mm": 50
+              }
+            }
+          },
+          "jamb_clearance_mm": {
+            "title": "Отступ от косяка",
+            "x-unit": " мм"
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Приборы у проёмов"
     },
@@ -138,7 +331,77 @@
             "apply": false
           }
         ],
-        "x-bimcraft-selection": "openings"
+        "x-bimcraft-selection": "openings",
+        "properties": {
+          "openings": {
+            "title": "Выбрать проёмы на плане"
+          },
+          "devices": {
+            "title": "Состав комплекта",
+            "items": {
+              "properties": {
+                "family": {
+                  "title": "Семейство"
+                },
+                "system": {
+                  "title": "Система"
+                },
+                "face": {
+                  "title": "Сторона стены",
+                  "enum": [
+                    "interior",
+                    "exterior"
+                  ],
+                  "x-labels": [
+                    "Внутренняя",
+                    "Наружная"
+                  ]
+                },
+                "position": {
+                  "title": "Привязка",
+                  "enum": [
+                    "handle",
+                    "head"
+                  ],
+                  "x-labels": [
+                    "Сбоку от проёма",
+                    "Над перемычкой"
+                  ]
+                },
+                "height_mm": {
+                  "title": "Высота от уровня / отступ над перемычкой",
+                  "x-unit": " мм"
+                },
+                "range_mm": {
+                  "title": "Дальность",
+                  "x-unit": " мм",
+                  "x-optional": true,
+                  "default": 1000
+                },
+                "fov_degrees": {
+                  "title": "Угол обзора",
+                  "x-unit": "°",
+                  "x-optional": true,
+                  "default": 90
+                }
+              },
+              "default": {
+                "family": "Camera",
+                "system": "sot",
+                "face": "interior",
+                "position": "handle",
+                "height_mm": 2700,
+                "range_mm": null,
+                "fov_degrees": null
+              }
+            }
+          },
+          "jamb_clearance_mm": {
+            "title": "Отступ от косяка",
+            "x-unit": " мм"
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Приборы у проёмов"
     },
@@ -164,7 +427,63 @@
             "apply": false
           }
         ],
-        "x-bimcraft-selection": "openings"
+        "x-bimcraft-selection": "openings",
+        "properties": {
+          "openings": {
+            "title": "Выбрать проёмы на плане"
+          },
+          "devices": {
+            "title": "Состав комплекта",
+            "items": {
+              "properties": {
+                "family": {
+                  "title": "Семейство"
+                },
+                "system": {
+                  "title": "Система"
+                },
+                "face": {
+                  "title": "Сторона стены",
+                  "enum": [
+                    "interior",
+                    "exterior"
+                  ],
+                  "x-labels": [
+                    "Внутренняя",
+                    "Наружная"
+                  ]
+                },
+                "position": {
+                  "title": "Привязка",
+                  "enum": [
+                    "handle",
+                    "head"
+                  ],
+                  "x-labels": [
+                    "Сбоку от проёма",
+                    "Над перемычкой"
+                  ]
+                },
+                "height_mm": {
+                  "title": "Высота от уровня / отступ над перемычкой",
+                  "x-unit": " мм"
+                }
+              },
+              "default": {
+                "family": "Manual Call Point",
+                "system": "sps",
+                "face": "interior",
+                "position": "handle",
+                "height_mm": 1500
+              }
+            }
+          },
+          "jamb_clearance_mm": {
+            "title": "Отступ от косяка",
+            "x-unit": " мм"
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Приборы у проёмов"
     }

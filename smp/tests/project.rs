@@ -99,9 +99,15 @@ fn line_and_report_workflows() {
             ("plugin:smp-network:connect", p),
             ("plugin:smp-journal:run", json!({})),
             ("plugin:smp-overview:run", json!({"path":tmp.path().join("a4.pdf")})),
+            ("plugin:smp-overview:layout", json!({"paper":"a3","groups_per_block":2,"inline_terminal":false,"apply":true})),
+            ("low_voltage_graphics", json!({})),
+            ("plugin:smp-overview:run", json!({"paper":"project","path":tmp.path().join("project.pdf")})),
         ],
     );
     assert_eq!(r[2]["id"], r[3]["id"]);
     assert_eq!(r[5]["pages"], 1);
+    assert_eq!(r[7]["overview"], json!({"groups_per_block":2,"inline_terminal":false}));
+    assert_eq!(r[7]["paper"], "a3");
+    assert_eq!(r[8]["pages"], 1);
     assert!(fs::read(tmp.path().join("a4.pdf")).unwrap().starts_with(b"%PDF"));
 }

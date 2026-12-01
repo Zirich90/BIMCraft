@@ -20,7 +20,20 @@
             "apply": false
           }
         ],
-        "x-bimcraft-selection": "imports"
+        "x-bimcraft-selection": "imports",
+        "properties": {
+          "imports": {
+            "title": "Выбрать подложки на плане"
+          },
+          "layer": {
+            "title": "Слой осей стен"
+          },
+          "height_mm": {
+            "title": "Высота стен",
+            "x-unit": " мм"
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Архитектура"
     }

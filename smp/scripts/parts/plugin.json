@@ -22,7 +22,34 @@
               }
             ]
           }
-        ]
+        ],
+        "properties": {
+          "runs": {
+            "title": "Участки",
+            "items": {
+              "properties": {
+                "length_m": {
+                  "title": "Длина",
+                  "x-unit": " м"
+                },
+                "support_pitch_m": {
+                  "title": "Шаг опор",
+                  "x-unit": " м"
+                },
+                "section_m": {
+                  "title": "Длина секции",
+                  "x-unit": " м"
+                }
+              },
+              "default": {
+                "length_m": 10,
+                "support_pitch_m": 1.5,
+                "section_m": 3
+              }
+            }
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Расчёты"
     }

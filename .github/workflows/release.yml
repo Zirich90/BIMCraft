@@ -51,11 +51,6 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build --manifest-path crates/plugin/tests/sample-plugin/Cargo.toml --target wasm32-unknown-unknown --release
 
-      - name: Test
-        env:
-          RUST_MIN_STACK: "16777216"
-        run: cargo test --workspace --locked
-
       # The C runtime linked in, as CADCraft does, so the exes run on a Windows without the Visual C++
       # redistributable. Scoped to the target, so build scripts and proc macros are left as they are.
       - name: Build
@@ -123,6 +118,11 @@ jobs:
           path: |
             ${{ env.MSI }}
             ${{ env.PORTABLE }}
+
+      - name: Test
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: cargo test --workspace --locked
 
   linux:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows_only

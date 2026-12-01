@@ -24,7 +24,43 @@
               }
             ]
           }
-        ]
+        ],
+        "properties": {
+          "source_v": {
+            "title": "Напряжение источника",
+            "x-unit": " В"
+          },
+          "segments": {
+            "title": "Участки линии",
+            "items": {
+              "properties": {
+                "length_m": {
+                  "title": "Длина",
+                  "x-unit": " м"
+                },
+                "ohm_per_km": {
+                  "title": "Сопротивление",
+                  "x-unit": " Ом/км"
+                },
+                "load_ma": {
+                  "title": "Ток нагрузки",
+                  "x-unit": " мА"
+                },
+                "min_v": {
+                  "title": "Минимальное напряжение",
+                  "x-unit": " В"
+                }
+              },
+              "default": {
+                "length_m": 50,
+                "ohm_per_km": 10,
+                "load_ma": 100,
+                "min_v": 20
+              }
+            }
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Расчёты"
     }

@@ -17,7 +17,6 @@ const INK: Rgb = Rgb(25, 25, 25);
 const TOP: f32 = 12.0;
 const BLOCK_X: f32 = 134.0;
 const BLOCK_W: f32 = 132.0;
-const GROUPS: usize = 7;
 
 struct Block<'a> {
     row: &'a Row,
@@ -90,7 +89,11 @@ pub(super) fn draw(m: &Model, diagram: &Diagram, paper: DiagramPaper) -> Result<
             for (room, groups) in by_room {
                 let mut remaining = groups.into_iter().peekable();
                 while remaining.peek().is_some() {
-                    blocks.push(Block { row, room, groups: remaining.by_ref().take(GROUPS).collect() });
+                    blocks.push(Block {
+                        row,
+                        room,
+                        groups: remaining.by_ref().take(usize::from(m.low_voltage_graphics.overview.groups_per_block)).collect(),
+                    });
                 }
             }
         }
@@ -194,7 +197,7 @@ pub(super) fn draw(m: &Model, diagram: &Diagram, paper: DiagramPaper) -> Result<
                         }
                     }
                     group(&mut d, m, block, (x, row_y, block_w), color, &mut work)?;
-                    if row.len() == 1 {
+                    if row.len() == 1 && m.low_voltage_graphics.overview.inline_terminal {
                         inline_head(&mut d, m, block, (block_x, row_y, block_w, right), &strip.heads, &mut moved_heads, &mut work)?;
                     }
                 }

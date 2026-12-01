@@ -154,12 +154,40 @@ impl DiagramPaper {
     }
 }
 
+/// Bounded presentation settings shared by the live overview and the PDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverviewStyle {
+    #[serde(deserialize_with = "overview_group_count")]
+    pub groups_per_block: u8,
+    pub inline_terminal: bool,
+}
+
+fn overview_group_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let count = u8::deserialize(d)?;
+    if (1..=7).contains(&count) { Ok(count) } else { Err(serde::de::Error::custom("groups_per_block must be 1..7")) }
+}
+
+impl Default for OverviewStyle {
+    fn default() -> Self {
+        Self { groups_per_block: 7, inline_terminal: true }
+    }
+}
+
+impl OverviewStyle {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Graphics {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub colors: std::collections::BTreeMap<System, [u8; 3]>,
     pub paper: DiagramPaper,
+    #[serde(skip_serializing_if = "OverviewStyle::is_default")]
+    pub overview: OverviewStyle,
 }
 
 impl Graphics {
@@ -172,17 +200,20 @@ pub(crate) const GRAPHICS: crate::engine::Command = crate::commands::edit(
     "low_voltage_graphics",
     "Low Voltage Graphics",
     &[],
-    "{paper?:a4|a3, colors?:{system:[r,g,b]|null}} configure overview paper and project system colors. Null resets a color to its default.",
+    "{paper?:a4|a3, overview?:{groups_per_block?:1..7,inline_terminal?:bool}, colors?:{system:[r,g,b]|null}} configure overview paper and project system colors. Null resets a color to its default.",
     graphics,
 );
 
 fn graphics(s: &mut crate::engine::Session, p: &serde_json::Value) -> crate::commands::R {
     use crate::commands::{bad, only};
     let c = "low_voltage_graphics";
-    only(c, p, &["paper", "colors"])?;
+    only(c, p, &["paper", "colors", "overview"])?;
     let mut graphics = s.model.low_voltage_graphics.clone();
     if let Some(paper) = p.get("paper") {
         graphics.paper = serde_json::from_value(paper.clone()).map_err(|_| bad(c, "paper must be a4 or a3"))?;
+    }
+    if let Some(style) = p.get("overview") {
+        graphics.overview = serde_json::from_value(style.clone()).map_err(|e| bad(c, e.to_string()))?;
     }
     if let Some(colors) = p.get("colors") {
         let colors = colors

@@ -39,7 +39,16 @@
             "apply": false
           }
         ],
-        "x-bimcraft-selection": "lines"
+        "x-bimcraft-selection": "lines",
+        "properties": {
+          "lines": {
+            "title": "Выбрать линии на плане"
+          },
+          "mark_prefix": {
+            "title": "Префикс маркировки"
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Линии и маркировка"
     },

@@ -20,7 +20,29 @@
             "end_capacity_percent": 80,
             "load_factor": 1.2
           }
-        ]
+        ],
+        "properties": {
+          "standby_a": {
+            "title": "Ток в дежурном режиме",
+            "x-unit": " А"
+          },
+          "fire_a": {
+            "title": "Ток в режиме пожара",
+            "x-unit": " А"
+          },
+          "source_a": {
+            "title": "Ток источника",
+            "x-unit": " А"
+          },
+          "end_capacity_percent": {
+            "title": "Остаточная ёмкость",
+            "x-unit": " %"
+          },
+          "load_factor": {
+            "title": "Коэффициент нагрузки"
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Расчёты"
     }

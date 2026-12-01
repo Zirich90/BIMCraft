@@ -22,7 +22,42 @@
               }
             ]
           }
-        ]
+        ],
+        "properties": {
+          "room": {
+            "title": "Назначение помещения",
+            "enum": [
+              "other",
+              "apartment",
+              "sleeping"
+            ],
+            "x-labels": [
+              "Обычное",
+              "Квартира",
+              "Спальное"
+            ]
+          },
+          "points": {
+            "title": "Контрольные точки",
+            "items": {
+              "properties": {
+                "noise_dba": {
+                  "title": "Фоновый шум",
+                  "x-unit": " дБА"
+                },
+                "signal_dba": {
+                  "title": "Уровень сигнала",
+                  "x-unit": " дБА"
+                }
+              },
+              "default": {
+                "noise_dba": 50,
+                "signal_dba": 75
+              }
+            }
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Расчёты"
     }

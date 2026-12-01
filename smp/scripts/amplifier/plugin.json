@@ -22,7 +22,25 @@
               3
             ]
           }
-        ]
+        ],
+        "properties": {
+          "rated_w": {
+            "title": "Мощность усилителя",
+            "x-unit": " Вт"
+          },
+          "reserve_percent": {
+            "title": "Запас",
+            "x-unit": " %"
+          },
+          "taps_w": {
+            "title": "Мощности отводов",
+            "items": {
+              "x-unit": " Вт",
+              "default": 6
+            }
+          }
+        },
+        "x-bimcraft-form": true
       },
       "panel": "Расчёты"
     }

@@ -44,6 +44,7 @@ pub(crate) struct PluginReport {
 }
 
 pub(crate) struct PluginInput {
+    form: Option<crate::plugin_form::Form>,
     preview: bool,
     id: String,
     label: String,
@@ -197,10 +198,14 @@ impl BimApp {
             self.ask_file(ctx, dialog, save, move |app, path| {
                 let Some((command, mut params)) = app.plugin_pick.take() else { return };
                 params.insert(field, serde_json::Value::String(path.to_string_lossy().into_owned()));
-                app.finish_plugin_function(&command, label, params);
+                app.start_plugin_input(&command, label, params);
             });
             return;
         }
+        self.start_plugin_input(id, label, serde_json::Map::new());
+    }
+
+    fn start_plugin_input(&mut self, id: &str, label: String, params: serde_json::Map<String, serde_json::Value>) {
         let schema = self
             .plugins
             .plugins
@@ -219,16 +224,20 @@ impl BimApp {
             {
                 example[field] = serde_json::json!([id]);
             }
+            for (key, value) in &params {
+                example[key] = value.clone();
+            }
             let preview = example["apply"] == false;
             if preview && let Some(fields) = example.as_object_mut() {
                 fields.remove("apply");
             }
             if let Ok(text) = serde_json::to_string_pretty(&example) {
-                self.plugin_input = Some(PluginInput { id: id.to_string(), label, text, preview });
+                let form = (schema["x-bimcraft-form"] == true).then(|| crate::plugin_form::Form::new(example, schema));
+                self.plugin_input = Some(PluginInput { form, id: id.to_string(), label, text, preview });
                 return;
             }
         }
-        self.finish_plugin_function(id, label, serde_json::Map::new());
+        self.finish_plugin_function(id, label, params);
     }
 
     /// The plugin's name, when its function needs a file and the manifest asks for the `files` permission but the user
@@ -310,13 +319,58 @@ impl BimApp {
             return;
         }
         let Some(input) = self.plugin_input.as_mut() else { return };
+        if let Some(form) = &mut input.form
+            && form.picking
+        {
+            egui::Window::new(input.label.as_str()).id(UiId::new("plugin-pick-elements")).collapsible(false).resizable(false).show(
+                ctx,
+                |ui| {
+                    ui.label(format!("{} ({})", t("Select"), self.selection.len()));
+                    if ui.button(t("Done")).clicked() {
+                        if let Some(key) = form.schema["x-bimcraft-selection"].as_str() {
+                            form.values[key] = serde_json::json!(self.selection);
+                        }
+                        form.picking = false;
+                    }
+                    if ui.button(t("Cancel")).clicked() {
+                        form.picking = false;
+                    }
+                },
+            );
+            return;
+        }
         let mut submit = None;
         let mut cancel = false;
         let window = Modal::new(UiId::new("plugin-input"), input.label.clone()).width(560.0).show(ctx, |ui| {
             crate::popup::body(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut input.text).code_editor().desired_rows(12).desired_width(f32::INFINITY));
+                if let Some(form) = &mut input.form {
+                    if form.raw {
+                        let parsed = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&input.text);
+                        if ui.add_enabled(parsed.is_ok(), egui::Button::new(t("Parameters"))).clicked()
+                            && let Ok(map) = parsed
+                        {
+                            form.values = serde_json::Value::Object(map);
+                            form.raw = false;
+                        }
+                    } else if ui.small_button("JSON").clicked()
+                        && let Ok(text) = serde_json::to_string_pretty(&form.values)
+                    {
+                        input.text = text;
+                        form.raw = true;
+                    }
+                }
+                if let Some(form) = &mut input.form
+                    && !form.raw
+                {
+                    form.draw(ui);
+                } else {
+                    ui.add(egui::TextEdit::multiline(&mut input.text).code_editor().desired_rows(12).desired_width(f32::INFINITY));
+                }
             });
-            let params = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&input.text);
+            let params = match &input.form {
+                Some(form) if !form.raw => serde_json::from_value(form.values.clone()),
+                _ => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&input.text),
+            };
             if let Err(err) = &params {
                 ui.label(err.to_string());
             }
@@ -344,6 +398,8 @@ impl BimApp {
             }
         } else if cancel || window.should_close() {
             self.plugin_input = None;
+        } else if input.form.as_ref().is_some_and(|f| f.picking) {
+            self.set_tool(crate::Tool::Modify);
         }
     }
 

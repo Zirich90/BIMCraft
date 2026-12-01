@@ -175,6 +175,16 @@ mod tests {
     use crate::render::{Prim, Rgb};
 
     #[test]
+    fn overview_style_refuses_unusable_layouts() {
+        for groups in [0, 8] {
+            assert!(serde_json::from_value::<super::super::systems::OverviewStyle>(json!({"groups_per_block":groups})).is_err());
+        }
+        assert!(
+            serde_json::from_value::<super::super::systems::OverviewStyle>(json!({"groups_per_block":3,"inline_terminal":false})).is_ok()
+        );
+    }
+
+    #[test]
     fn preview_draws_custom_line_colours_and_family_marks_from_the_current_model() {
         let mut session = Session::new();
         let created = session
