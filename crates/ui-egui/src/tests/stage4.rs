@@ -287,16 +287,10 @@ fn stage4_drawing_carrier_offers_overlapping_wires_and_requires_confirmation() {
         for wire in &wires {
             assert!(h.state().session.model.elements.get(*wire).unwrap().run().unwrap().carrier.is_none());
         }
-        press(&mut h, &format!("Wire {}", wires[1]));
-        press(&mut h, "Attach Selected Wire");
-        let model = &h.state().session.model;
-        assert!(model.elements.get(wires[0]).unwrap().run().unwrap().carrier.is_none());
-        assert_eq!(model.elements.get(wires[1]).unwrap().run().unwrap().carrier, Some(model.guid(carrier)));
-        h.state_mut().selection = vec![carrier];
-        h.state_mut().act(crate::context::Action::AttachExistingWire);
-        h.run();
-        press(&mut h, &format!("Wire {}", wires[0]));
-        press(&mut h, "Attach Selected Wire");
+        for wire in &wires {
+            press(&mut h, &format!("Wire {wire}"));
+        }
+        press(&mut h, "Attach Selected Wires");
         let model = &h.state().session.model;
         let guids: Vec<_> = wires.iter().map(|id| model.guid(*id)).collect();
         for wire in &wires {

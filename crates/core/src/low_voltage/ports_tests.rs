@@ -272,3 +272,25 @@ fn tray_continuation_preserves_cable_type_and_requires_a_free_end() {
     assert_eq!(added.type_name, tail.type_name);
     assert_eq!(added.reserve, tail.reserve);
 }
+
+#[test]
+fn attaching_a_batch_checks_joint_fill_and_can_be_undone_together() {
+    let mut s = Session::new();
+    run(&mut s, "type", json!({"category":"cablecarrier","name":"Small","width":10,"depth":10}));
+    let a = run(&mut s, "wire", json!({"points":[[0,0],[2000,0]],"offset":2400}))["ids"][0].clone();
+    let b = run(&mut s, "wire", json!({"points":[[0,1],[2000,1]],"offset":2400}))["ids"][0].clone();
+    let tray = run(&mut s, "cable_carrier", json!({"points":[[0,0],[2000,0]],"offset":2400,"type":"Small"}))["ids"][0].clone();
+    run(&mut s, "cable_carrier_check", json!({"mode":"warn","fill_percent":20,"configure":true}));
+    let before = s.model.clone();
+    let request = json!({"carrier":tray,"ids":[a,b]});
+    assert!(s.execute("attach_carrier_wires", &request).is_err());
+    assert!(std::sync::Arc::ptr_eq(&before, &s.model));
+    run(&mut s, "cable_carrier_check", json!({"mode":"warn","fill_percent":100,"configure":true}));
+    let before = s.model.clone();
+    run(&mut s, "attach_carrier_wires", request);
+    for id in [a, b] {
+        assert_eq!(s.model.elements.get(id.as_u64().unwrap()).unwrap().run().unwrap().carrier, Some(s.model.guid(tray.as_u64().unwrap())));
+    }
+    run(&mut s, "undo", json!({}));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.model));
+}

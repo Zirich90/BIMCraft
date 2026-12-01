@@ -1260,6 +1260,40 @@ impl Model {
     }
 }
 
+fn attach_carrier_wires(s: &mut Session, p: &Value) -> R {
+    let c = "attach_carrier_wires";
+    only(c, p, &["carrier", "ids"])?;
+    let m = &s.model;
+    let carrier = element_id(c, m, &p["carrier"])?;
+    let ids = ids_param(c, m, p)?;
+    if ids.is_empty() {
+        return Err(bad(c, "select at least one wire"));
+    }
+    let available: BTreeSet<_> = m.carrier_wire_candidates(carrier)?.into_iter().collect();
+    if let Some(id) = ids.iter().find(|id| !available.contains(id)) {
+        return Err(bad(c, format!("wire {id} no longer fits this carrier or is already attached")));
+    }
+    if let Some(reason) = m.carrier_attachment_conflicts(carrier, &ids).values().next() {
+        return Err(bad(c, *reason));
+    }
+    let sharing = RingSharing::for_model(m);
+    for (i, &id) in ids.iter().enumerate() {
+        if let Some(reason) = ids[..i].iter().find_map(|&other| sharing.reason(m, id, other)) {
+            return Err(bad(c, reason));
+        }
+    }
+    let guid = m.guid(carrier);
+    let result = modify(s, &json!({"ids": ids, "carrier": guid}))?;
+    if !carrier_fill_fits(&s.model, guid) {
+        return Err(bad(c, "the selected wires together exceed the carrier's available section"));
+    }
+    let fill_percent = s.model.carrier_settings.as_ref().map_or(100.0, |policy| policy.fill_percent);
+    if let Some(note) = s.model.carrier_compartment_warnings(fill_percent).get(&guid).and_then(|notes| notes.first()) {
+        return Err(bad(c, note));
+    }
+    Ok(result)
+}
+
 fn cable_carrier_candidates(s: &mut Session, p: &Value) -> R {
     let c = "cable_carrier_candidates";
     only(c, p, &["carrier"])?;
@@ -1764,8 +1798,15 @@ pub(crate) fn electrical_after_delete(e: &Element, gone: &BTreeSet<Guid>) -> Opt
 pub(crate) const CABLE_CARRIER_CANDIDATES: Command = other(
     "cable_carrier_candidates",
     "Cable Carrier Candidates",
-    "{carrier: id|GUID} lists unlinked whole wire segments inside the carrier's actual 3D span and section; never attaches silently; ambiguous is true for multiple candidates. Confirm a selected wire through modify {id: wire, carrier}",
+    "{carrier: id|GUID} lists unlinked whole wire segments inside the carrier's actual 3D span and section; never attaches silently; ambiguous is true for multiple candidates. Confirm one or more selected wires with attach_carrier_wires",
     cable_carrier_candidates,
+);
+pub(crate) const ATTACH_CARRIER_WIRES: Command = edit(
+    "attach_carrier_wires",
+    "Attach Selected Wires",
+    &[],
+    "{carrier: id|GUID, ids: [wire id|GUID, …]} attach overlapping free wires as one operation, checking ring separation and combined fill. Any conflict leaves every selected wire unattached",
+    attach_carrier_wires,
 );
 pub(crate) const CARRIER_SECTION: Command = edit(
     "carrier_section",

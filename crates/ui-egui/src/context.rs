@@ -48,7 +48,8 @@ pub(crate) struct WireConnectionDialog {
 pub(crate) struct CarrierAttachmentDialog {
     carrier: bimcraft_core::model::Guid,
     wires: Vec<bimcraft_core::model::Guid>,
-    selected: Option<bimcraft_core::model::Guid>,
+    selected: std::collections::BTreeSet<bimcraft_core::model::Guid>,
+    error: String,
 }
 
 pub(crate) struct CarrierFromWireDialog {
@@ -1042,7 +1043,8 @@ impl BimApp {
             self.carrier_attachment = Some(CarrierAttachmentDialog {
                 carrier: m.guid(carrier),
                 wires: wires.into_iter().map(|id| m.guid(id)).collect(),
-                selected: None,
+                selected: Default::default(),
+                error: String::new(),
             });
         }
     }
@@ -1066,7 +1068,7 @@ impl BimApp {
         let mut cancel = false;
         let response = egui::Modal::new(egui::Id::new("carrier-attachment")).show(ctx, |ui| {
             ui.heading(t(msg!("Attach Existing Wire")));
-            ui.label(t(msg!("Overlapping wires: select a wire and confirm the attachment.")));
+            ui.label(t(msg!("Select the overlapping wire segments to attach.")));
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 for wire in &dialog.wires {
                     if let Some(id) = self.session.model.elements.id(*wire) {
@@ -1093,11 +1095,17 @@ impl BimApp {
                             let choice = mark.unwrap_or(&label);
                             if let Some(&reason) = conflicts.get(&id) {
                                 ui.label(format!("{choice} — {}", t(reason)));
-                                if dialog.selected == Some(*wire) {
-                                    dialog.selected = None;
-                                }
+                                dialog.selected.remove(wire);
                             } else {
-                                ui.radio_value(&mut dialog.selected, Some(*wire), choice);
+                                let mut selected = dialog.selected.contains(wire);
+                                if ui.checkbox(&mut selected, choice).changed() {
+                                    if selected {
+                                        dialog.selected.insert(*wire);
+                                    } else {
+                                        dialog.selected.remove(wire);
+                                    }
+                                    dialog.error.clear();
+                                }
                             }
                             ui.label(if mark.is_some() { label.as_str() } else { t(msg!("No cable mark")) });
                             if !line_labels.is_empty() {
@@ -1108,21 +1116,19 @@ impl BimApp {
                     }
                 }
             });
+            if !dialog.error.is_empty() {
+                ui.label(&dialog.error);
+            }
             ui.horizontal(|ui| {
-                attach = ui.add_enabled(dialog.selected.is_some(), Button::new(t(msg!("Attach Selected Wire")))).clicked();
+                attach = ui.add_enabled(!dialog.selected.is_empty(), Button::new(t(msg!("Attach Selected Wires")))).clicked();
                 cancel = ui.button(t("Cancel")).clicked();
             });
         });
-        if attach
-            && let (Some(carrier), Some(wire)) =
-                (self.session.model.elements.id(dialog.carrier), dialog.selected.and_then(|g| self.session.model.elements.id(g)))
-        {
-            if self.session.model.carrier_wire_candidates(carrier).is_ok_and(|wires| wires.contains(&wire)) {
-                if self.run("modify", serde_json::json!({"id":wire,"carrier":dialog.carrier})).is_some() {
-                    return;
-                }
-            } else {
-                self.status = crate::Status { text: t(msg!("The wire no longer overlaps this carrier.")).into(), error: true };
+        if attach {
+            let request = serde_json::json!({"carrier":dialog.carrier,"ids":dialog.selected});
+            match self.exec("attach_carrier_wires", &request) {
+                Ok(_) => return,
+                Err(error) => dialog.error = error,
             }
         }
         if !cancel && !response.should_close() {

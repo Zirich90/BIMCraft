@@ -184,6 +184,7 @@ pub static ALL: &[Command] = &[
         surface_query,
     ),
     low_voltage::lines::CABLE_CARRIER_CANDIDATES,
+    low_voltage::lines::ATTACH_CARRIER_WIRES,
     low_voltage::lines::CARRIER_SECTION,
     low_voltage::lines::CABLE_CARRIER_CHECK,
     low_voltage::ods::CATALOGUE_PENDING,

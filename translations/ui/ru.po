@@ -216,11 +216,11 @@ msgstr "Для прямой и обратной ветвей кольца ука
 msgid "Attach Existing Wire"
 msgstr "Привязать существующий кабель"
 
-msgid "Overlapping wires: select a wire and confirm the attachment."
-msgstr "Выберите подходящий участок кабеля и подтвердите привязку к КНС."
+msgid "Select the overlapping wire segments to attach."
+msgstr "Отметьте участки кабелей, которые нужно привязать к КНС."
 
-msgid "Attach Selected Wire"
-msgstr "Привязать выбранный кабель"
+msgid "Attach Selected Wires"
+msgstr "Привязать выбранные участки"
 
 msgid "Wire {}"
 msgstr "Кабель {}"
