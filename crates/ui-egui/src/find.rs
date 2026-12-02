@@ -36,6 +36,13 @@ pub(crate) fn matches(label: &str, query: &str) -> bool {
     words.peek().is_some() && words.all(|w| label.contains(&w.to_lowercase()))
 }
 
+pub(crate) fn action_matches(action: &str, query: &str) -> bool {
+    matches(t(action), query)
+        || matches(action, query)
+        || (matches!(action, "Low Voltage Appearance" | "Plugins")
+            && crate::lang::translated_in(crate::lang::Lang::Russian, action).is_some_and(|label| matches(label, query)))
+}
+
 /// The Find button on BIMCraft's title bar: a search icon, its name, and Ctrl K.
 pub(crate) fn button(ui: &mut egui::Ui) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(vec2(96.0, 24.0), Sense::click());
@@ -66,7 +73,7 @@ impl BimApp {
         if self.active_family().is_some() {
             return self.family_find_matches(query, &keys);
         }
-        let actions = crate::shortcuts::ACTIONS.iter().map(|a| {
+        let actions = crate::shortcuts::ACTIONS.iter().filter(|a| action_matches(a, query)).map(|a| {
             let key = keys.iter().find(|(_, does)| does == a).map(|(k, _)| *k);
             (t(a).to_string(), key, Found::Action(a))
         });
@@ -84,7 +91,7 @@ impl BimApp {
                 })
                 .collect::<Vec<_>>()
         });
-        actions.chain(plugin_commands).chain(views).filter(|(label, ..)| matches(label, query)).take(MOST).collect()
+        actions.chain(plugin_commands.chain(views).filter(|(label, ..)| matches(label, query))).take(MOST).collect()
     }
 
     /// What Find lists on a family tab: the family document's commands, then its views.

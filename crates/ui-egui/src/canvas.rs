@@ -1550,6 +1550,11 @@ impl BimApp {
         let sketching = self.sketch.is_some();
         let under = match (&self.tool, local) {
             (Tool::Modify, Some(q)) if !sketching => d.pick_all(q, PICK),
+            (Tool::Run("wire", Some(_)), Some(q)) => d
+                .pick_all(q, PICK)
+                .into_iter()
+                .filter(|id| matches!(model.elements.get(*id), Some(Element::Component(_)) | Some(Element::Wire(_))))
+                .collect(),
             _ => Vec::new(),
         };
         // A dimension under the cursor: Tab steps through its segments before its element.
@@ -1629,7 +1634,10 @@ impl BimApp {
             c.cycle = (c.cycle + 1) % c.under.len();
         }
         // While a rectangle is drawn, Tab moves between its width and its height; a line's or a wall's, its length and its angle.
-        if tabbed && (self.typed_fields() == 2 || self.line_angle_field()) {
+        if tabbed
+            && !(matches!(self.tool, Tool::Run("wire", Some(_))) && c.under.len() > 1)
+            && (self.typed_fields() == 2 || self.line_angle_field())
+        {
             std::mem::swap(&mut self.typed_length, &mut self.drawing.other);
             self.drawing.field = 1 - self.drawing.field.min(1);
         }
@@ -1731,7 +1739,7 @@ impl BimApp {
             _ => None,
         };
         let hovered = match (&tool, local) {
-            (Tool::Modify, Some(_)) => c.under.get(c.cycle).copied(),
+            (Tool::Modify | Tool::Run("wire", Some(_)), Some(_)) if !c.under.is_empty() => c.under.get(c.cycle).copied(),
             (_, Some(q)) => under_at(q),
             _ => None,
         };
@@ -2224,26 +2232,8 @@ impl BimApp {
         shapes
     }
 
-    /// A route's segment stands for its whole cable: picking one takes them all.
-    fn with_route_members(&self, found: Vec<Id>) -> Vec<Id> {
-        let m = &self.session.model;
-        let mut out = found.clone();
-        for id in found {
-            let Some(Element::Wire(w)) = m.elements.get(id) else { continue };
-            for guid in bimcraft_core::low_voltage::route_members(m, w.route.unwrap_or(m.guid(id))) {
-                if let Some(member) = m.elements.id(guid)
-                    && !out.contains(&member)
-                {
-                    out.push(member);
-                }
-            }
-        }
-        out
-    }
-
     /// Add `found` to the selection with Ctrl, take it away with Shift, else select just it.
     pub(crate) fn pick_up(&mut self, found: Vec<Id>, mods: Modifiers) {
-        let found = self.with_route_members(found);
         if mods.shift {
             self.selection.retain(|id| !found.contains(id));
         } else if mods.command {
@@ -2262,6 +2252,11 @@ impl BimApp {
 
     /// The parameters a click puts down for `cat`, with the type (and a door's or window's family) picked for the tool.
     pub(crate) fn typed(&self, cat: &str, mut p: Value) -> Value {
+        if cat == "wire"
+            && let Some(system) = self.wire_system
+        {
+            p["system"] = json!(system.code());
+        }
         if matches!(cat, "door" | "window") {
             // Of a family, by default the project's usual door or window of one; else one of the project's own types.
             let (family, ty) = self.opening_pick(cat);
@@ -2393,6 +2388,15 @@ impl BimApp {
             | Tool::Run(..) => {
                 // A fixture's centre is a snap while its symbol is thin: a wire starts or ends at either.
                 let picked = hovered.or_else(|| self.snap(m, level, v, at, &[], false).source);
+                if let Tool::Run("wire", Some(start)) = self.tool
+                    && !self.run_vertical
+                    && self.snaps_now().nearest
+                    && let Some(tee) = plan_tee_snap(m, level, v, at, hovered)
+                    && let Some(z) = m.units.parse(&self.beam_offset)
+                {
+                    self.finish_wire_at_tee(level, [start.0, start.1, m.elevation(level) + z], tee);
+                    return;
+                }
                 if self.start_wire_at_device(level, picked) {
                     return;
                 }
@@ -4922,6 +4926,7 @@ impl BimApp {
                         provision: None,
                         mount: None,
                         detector_space: None,
+                        automatic_junction: false,
                         connection_sides: Vec::new(),
                         systems: Vec::new(),
                         host: None,
@@ -4937,6 +4942,26 @@ impl BimApp {
             }
             // The beam or wall footing a click would make, and how long it is.
             &Tool::Run(category, Some(start)) => {
+                if category == "wire"
+                    && !self.run_vertical
+                    && self.snaps_now().nearest
+                    && let Some((main, xyz)) = plan_tee_snap(m, level, v, q, hovered)
+                {
+                    let end = P2(xyz[0], xyz[1]);
+                    p.line_segment([sc.screen(start), sc.screen(end)], stroke);
+                    let from = [start.0, start.1, m.elevation(level) + m.units.parse(&self.beam_offset).unwrap_or_default()];
+                    crate::structure::tee_marker(
+                        p,
+                        sc.screen(end),
+                        crate::structure::cable_hint(
+                            m,
+                            main,
+                            self.wire_start_connection.is_none().then_some((level, from)),
+                            self.tee_source(),
+                        ),
+                    );
+                    return;
+                }
                 let end = self.found(sc, q, &[start], shift);
                 for e in self.run_sketch(m, category, level, start, end) {
                     sketched(&e);
@@ -5327,4 +5352,11 @@ pub(crate) fn snap_mark(p: &Painter, at: Pos2, from: Option<Pos2>, kind: Kind, n
     if !matches!(kind, Kind::Free | Kind::Angle) {
         tag(p, at + vec2(12.0, 14.0), Align2::LEFT_TOP, name);
     }
+}
+
+fn plan_tee_snap(m: &Model, level: Id, v: &View, q: (f32, f32), hovered: Option<Id>) -> Option<(Id, [f64; 3])> {
+    crate::structure::tee_snap(m, level, hovered, egui::pos2(q.0, q.1), |p| {
+        let (x, y) = v.px(P2(p[0], p[1]));
+        egui::pos2(x, y)
+    })
 }

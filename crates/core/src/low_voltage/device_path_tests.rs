@@ -158,3 +158,100 @@ fn classified_chains_feed_the_reports_for_every_low_voltage_profile() {
         assert_eq!(s.model.elements.len(), before.elements.len());
     }
 }
+
+#[test]
+fn moving_main_segment_keeps_the_join_to_the_riser_and_undo_restores_the_route() {
+    let mut s = Session::new();
+    run(&mut s, "open", json!({"path":concat!(env!("CARGO_MANIFEST_DIR"),"/../../samples/route-field-audit/СПС-до-КНС.bimc")}));
+    let before = s.model.clone();
+    run(&mut s, "move", json!({"ids":[100023],"by":[0,250]}));
+    let axis = |id| s.model.run_geom(s.model.elements.get(id).unwrap()).unwrap();
+    assert_eq!(axis(100021).b, axis(100023).a);
+    assert_eq!(axis(100023).b, axis(100024).a);
+    assert_eq!(axis(100024).b, axis(100025).a);
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.model.to_json().unwrap(), before.to_json().unwrap());
+    assert!(s.execute("move", &json!({"ids":[100022],"by":[0,250]})).is_err());
+}
+
+#[test]
+fn tee_reuses_the_box_and_deletes_it_only_with_the_last_branch() {
+    let mut s = Session::new();
+    let main = run(&mut s, "wire", json!({"system":"sps","points":[[0,0],[4000,0]]}))["ids"][0].clone();
+    let a = run(&mut s, "wire", json!({"system":"sps","points":[[1200,-900],[1200,-100]]}))["ids"][0].clone();
+    let b = run(&mut s, "wire", json!({"system":"sps","points":[[1200,900],[1200,0]]}))["ids"][0].clone();
+    let tee = run(&mut s, "wire_tee", json!({"main":main,"branch":a}));
+    let box_id = tee["box"].as_u64().unwrap();
+    assert_eq!(run(&mut s, "wire_tee", json!({"main":main,"branch":b}))["box"], box_id);
+    run(&mut s, "delete", json!({"ids":[a]}));
+    assert!(s.model.elements.get(box_id).is_some());
+    run(&mut s, "delete", json!({"ids":[b]}));
+    assert!(s.model.elements.get(box_id).is_none());
+    run(&mut s, "undo", json!({}));
+    assert!(s.model.elements.get(box_id).is_some());
+    s.model.check().unwrap();
+}
+
+#[test]
+fn route_carrier_preview_covers_both_legs_and_leaves_the_neighbour_free() {
+    let mut s = Session::new();
+    let main = run(&mut s, "wire", json!({"points":[[0,0],[4000,0]]}))["ids"][0].clone();
+    let end = run(&mut s, "split", json!({"id":main,"fraction":0.5,"to":[2000,1000]}))["ids"][1].clone();
+    let other = run(&mut s, "wire", json!({"points":[[0,100],[2000,1100]]}))["ids"][0].as_u64().unwrap();
+    let before = s.model.to_json().unwrap();
+    let preview = run(&mut s, "carrier_layout", json!({"route":end,"kind":"tray"}));
+    assert_eq!(preview["status"], "ready");
+    assert_eq!(preview["corridors"].as_array().unwrap().len(), 2);
+    assert_eq!(s.model.to_json().unwrap(), before);
+    let applied = run(&mut s, "carrier_layout", json!({"route":end,"kind":"tray","apply":true,"expected":preview}));
+    assert_eq!(applied["ids"].as_array().unwrap().len(), 2);
+    assert!(s.model.elements.get(other).unwrap().run().unwrap().carrier.is_none());
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.model.to_json().unwrap(), before);
+}
+
+#[test]
+fn only_a_single_known_system_can_form_a_tee() {
+    for system in ["ots", "", "sps", "СПС"] {
+        let mut s = Session::new();
+        let main = run(&mut s, "wire", json!({"system":"sps","points":[[0,0],[4000,0]]}))["ids"][0].clone();
+        let branch = run(&mut s, "wire", json!({"system":system,"points":[[1000,1500],[1000,0]]}))["ids"][0].clone();
+        let before = s.model.to_json().unwrap();
+        let result = s.execute("wire_tee", &json!({"main":main,"branch":branch}));
+        assert_eq!(result.is_ok(), matches!(system, "sps" | "СПС"), "{system}");
+        if result.is_err() {
+            assert_eq!(s.model.to_json().unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn a_drawn_tee_inherits_the_trunk_system_and_refuses_an_incompatible_continuation() {
+    let mut s = Session::new();
+    let main = run(&mut s, "wire", json!({"points":[[0,0],[4000,0]],"system":"sps"}))["ids"][0].clone();
+    let before = s.model.to_json().unwrap();
+    for key in ["route", "end_tee"] {
+        let result = s.execute("wire", &json!({"points":[[1000,1000],[1000,0]],key:main,"system":"ots"}));
+        assert!(result.is_err());
+        assert_eq!(s.model.to_json().unwrap(), before);
+    }
+    let branch = run(&mut s, "wire", json!({"points":[[1000,1000],[1000,0]],"end_tee":main}))["ids"][0].as_u64().unwrap();
+    assert_eq!(s.model.elements.get(branch).unwrap().run().unwrap().system, "sps");
+    assert!(s.execute("modify", &json!({"id":branch,"system":"ots"})).is_err());
+}
+
+#[test]
+fn automatic_carriers_group_only_identical_assigned_systems() {
+    let mut s = Session::new();
+    let mut wires = Vec::new();
+    for (i, system) in ["sps", "СПС", "ots", "", ""].into_iter().enumerate() {
+        let y = 10 * i;
+        wires.push(run(&mut s, "wire", json!({"points":[[0,y],[5000,y]],"system":system}))["ids"][0].as_u64().unwrap());
+    }
+    let preview = run(&mut s, "carrier_layout", json!({"kind":"tray"}));
+    assert_eq!(preview["corridors"].as_array().unwrap().len(), 4);
+    run(&mut s, "cable_carrier", json!({"from_wires":{},"type":"Tray 200 x 50"}));
+    let carriers: Vec<_> = wires.iter().map(|id| s.model.elements.get(*id).unwrap().run().unwrap().carrier.unwrap()).collect();
+    assert_eq!(carriers[0], carriers[1]);
+    assert_eq!(carriers.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+}

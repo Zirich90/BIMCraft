@@ -1508,6 +1508,11 @@ impl BimApp {
                 && let Some(Element::Component(component)) = model.elements.get(*id)
             {
                 use bimcraft_core::model::DeviceSide;
+                if let Some(family) = model.families.get(&component.family) {
+                    let has_symbol = family.symbols.iter().any(|symbol| symbol.visibility.is_none_or(|v| v.plan));
+                    ui.label(t(if has_symbol { msg!("Family plan symbol defined") } else { msg!("Family has no plan symbol") }));
+                }
+                self.electrical_terminals(ui, *id);
                 let mut sides = component.connection_sides.clone();
                 ui.label(t("Cable entry sides (none selected allows any)"));
                 for (side, label) in [

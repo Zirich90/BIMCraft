@@ -125,6 +125,7 @@ fn free_wires_stay_independent_until_the_designer_groups_them() {
         .unwrap();
     press(&mut h, "Low Voltage");
     press(&mut h, "Wire");
+    h.state_mut().wire_system = Some(bimcraft_core::low_voltage::systems::System::Ots);
     h.state_mut().chain = false;
     click(&mut h, P2(1000.0, 1000.0));
     click(&mut h, P2(6000.0, 1000.0));
@@ -519,4 +520,48 @@ cable_carrier {"points":[[0,0],[6000,0]],"offset":2400,"type":"Tray 100 x 50"}
     assert_eq!(now.len(), 3);
     assert_eq!(model.elements.get(now[2]).unwrap().run().unwrap().route, Some(model.guid(wires[1])));
     assert!(model.elements.get(wires[0]).unwrap().run().unwrap().route.is_none());
+}
+
+#[test]
+fn selecting_a_cable_by_mark_for_attachment_and_undoing_keeps_its_journal() {
+    let mut h = app(r#"
+parameter {"name":"Mark","kind":"text","categories":["wire"]}
+@a = wire {"points":[[100,0],[5500,0]],"offset":2400,"system":"ots"}
+@b = wire {"points":[[800,12],[3600,12]],"offset":2400,"system":"ots"}
+modify {"id":"@a.ids.0","params":{"Mark":"OTS-01"}}
+modify {"id":"@b.ids.0","params":{"Mark":"OTS-02"}}
+cable_carrier {"points":[[0,0],[6000,0]],"offset":2400,"type":"Tray 100 x 50","system":"ots"}
+"#);
+    let wires = ids(&h, "wire");
+    let tray = ids(&h, "cablecarrier")[0];
+    let before = h.state_mut().session.execute("cable_journal", &json!({"scope":"project"})).unwrap();
+    h.state_mut().selection = vec![tray];
+    h.state_mut().act(crate::context::Action::AttachExistingWire);
+    h.run();
+    press(&mut h, "OTS-02");
+    press(&mut h, "Attach Selected Wires");
+    let m = &h.state().session.model;
+    assert_eq!(m.run_of(wires[1]).unwrap().carrier, Some(m.guid(tray)));
+    assert!(m.run_of(wires[0]).unwrap().carrier.is_none());
+    h.state_mut().session.execute("undo", &json!({})).unwrap();
+    assert!(h.state().session.model.run_of(wires[1]).unwrap().carrier.is_none());
+    assert_eq!(h.state_mut().session.execute("cable_journal", &json!({"scope":"project"})).unwrap(), before);
+}
+
+#[test]
+fn a_crossing_wire_stays_free_until_its_last_click_snaps_to_a_cable() {
+    let mut h = app(&format!("{BOX}\nwire {{\"points\":[[1000,3000],[7000,3000]],\"system\":\"sps\",\"offset\":900}}"));
+    press(&mut h, "Low Voltage");
+    press(&mut h, "Wire");
+    h.state_mut().chain = false;
+    click(&mut h, P2(1800.0, 1500.0));
+    click(&mut h, P2(1800.0, 4400.0));
+    assert!(ids(&h, "component").is_empty());
+    let before = h.state().session.model.to_json().unwrap();
+    click(&mut h, P2(4300.0, 1500.0));
+    click(&mut h, P2(4300.0, 3000.0));
+    assert_eq!(ids(&h, "component").len(), 1);
+    assert_eq!(ids(&h, "wire").len(), 4);
+    h.state_mut().session.execute("undo", &json!({})).unwrap();
+    assert_eq!(h.state().session.model.to_json().unwrap(), before);
 }

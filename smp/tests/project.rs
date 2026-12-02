@@ -55,6 +55,11 @@ fn openings_detectors_and_coverage() {
         let id = format!("plugin:smp-openings:{name}");
         let mut p = example("openings", name);
         p["openings"] = json!([door]);
+        for device in p["devices"].as_array_mut().unwrap() {
+            if device["face"] == "choose" {
+                device["face"] = json!("swing");
+            }
+        }
         let mut apply = p.clone();
         apply["apply"] = true.into();
         let r = run(tmp.path(), &[model.to_str().unwrap()], &[(&id, p), (&id, apply.clone()), (&id, apply)]);
@@ -62,6 +67,27 @@ fn openings_detectors_and_coverage() {
         assert_eq!(r[2]["ids"].as_array().unwrap().len(), n);
         assert_eq!(r[3]["ids"], json!([]));
     }
+    let manifest: Value = serde_json::from_slice(&fs::read(smp().join("scripts/openings/plugin.json")).unwrap()).unwrap();
+    let security = manifest["functions"].as_array().unwrap().iter().find(|f| f["id"] == "security").unwrap();
+    assert!(security["label"].as_str().unwrap().contains("СМК"));
+    let params = &security["params"];
+    let index = params["x-bimcraft-presets"].as_array().unwrap().iter().position(|v| v == "Только СМК").unwrap();
+    let mut contact = params["examples"][index].clone();
+    assert_eq!(contact["devices"][0]["face"], "choose");
+    contact["devices"][0]["face"] = json!("opposite");
+    contact["openings"] = json!([door]);
+    contact["apply"] = json!(true);
+    let command = "plugin:smp-openings:security";
+    let r = run(
+        tmp.path(),
+        &[model.to_str().unwrap()],
+        &[(command, contact.clone()), (command, contact), ("opening_context", json!({"ids":[door]}))],
+    );
+    assert_eq!(r[1]["ids"].as_array().unwrap().len(), 1);
+    assert_eq!(r[2]["ids"], json!([]));
+    let devices = r[3]["openings"][0]["installed"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["family"], "Magnetic Door Contact");
     let p = json!({"rooms":[room],"kind":"smoke","apply":true});
     let r = run(
         tmp.path(),

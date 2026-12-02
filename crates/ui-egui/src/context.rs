@@ -62,6 +62,9 @@ pub(crate) struct CarrierFromWireDialog {
 /// What an item of the menu does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
+    SelectWireRoute,
+    PreviewRouteCarriers,
+    ConnectWireTee,
     AddRoutePoint,
     Move,
     MountToSurface,
@@ -110,6 +113,9 @@ impl Action {
     /// Its label, in English: the menu translates it.
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Action::ConnectWireTee => msg!("Connect First Cable to Second (Tee)"),
+            Action::PreviewRouteCarriers => msg!("Preview Carriers for Entire Route"),
+            Action::SelectWireRoute => msg!("Select Entire Cable Route"),
             Action::AddRoutePoint => msg!("Add Route Point"),
             Action::Move => "Move",
             Action::Cancel => "Cancel",
@@ -220,6 +226,19 @@ impl BimApp {
                 groups.push(vec![Item::new(Action::Move, true)]);
             }
             let m = &self.session.model;
+            if let Some(&first) = self.selection.first()
+                && self
+                    .selection
+                    .iter()
+                    .all(|&id| matches!(m.elements.get(id),Some(bimcraft_core::model::Element::Wire(w)) if w.feeder.is_none()))
+            {
+                let head = bimcraft_core::low_voltage::route_head(m, m.guid(first));
+                if self.selection.iter().all(|&id| bimcraft_core::low_voltage::route_head(m, m.guid(id)) == head) {
+                    groups.push(vec![Item::new(Action::PreviewRouteCarriers, true)]);
+                } else if self.selection.len() == 2 {
+                    groups.push(vec![Item::new(Action::ConnectWireTee, true)]);
+                }
+            }
             if let [id] = self.selection.as_slice() {
                 if matches!(self.sheet, Sheet::Plan(_) | Sheet::Ceiling(_) | Sheet::View3D)
                     && matches!(
@@ -233,6 +252,9 @@ impl BimApp {
                     groups.push(vec![Item::new(Action::MountToSurface, true)]);
                 }
                 if let Some(bimcraft_core::model::Element::Wire(wire)) = m.elements.get(*id) {
+                    if wire.route.is_some() {
+                        groups.push(vec![Item::new(Action::SelectWireRoute, true)]);
+                    }
                     groups.push(vec![Item::new(Action::CreateCarrierFromWire, wire.carrier.is_none() && wire.feeder.is_none())]);
                 }
                 if matches!(m.elements.get(*id), Some(bimcraft_core::model::Element::CableCarrier(_))) {
@@ -320,6 +342,24 @@ impl BimApp {
     /// Do what `action` says.
     pub(crate) fn act(&mut self, action: Action) {
         match action {
+            Action::ConnectWireTee => {
+                if let [branch, main] = self.selection.as_slice() {
+                    self.run("wire_tee", serde_json::json!({"branch":branch,"main":main}));
+                }
+            }
+            Action::PreviewRouteCarriers => {
+                if let Some(&id) = self.selection.first() {
+                    self.open_route_carriers(id);
+                }
+            }
+            Action::SelectWireRoute => {
+                if let [id] = self.selection.as_slice() {
+                    let model = &self.session.model;
+                    let head = bimcraft_core::low_voltage::route_head(model, model.guid(*id));
+                    self.selection =
+                        bimcraft_core::low_voltage::route_members(model, head).into_iter().filter_map(|g| model.elements.id(g)).collect();
+                }
+            }
             Action::AddRoutePoint => self.set_tool(Tool::Split),
             Action::Move => self.set_tool(Tool::Move(None)),
             Action::Cancel => self.escape(),

@@ -2,7 +2,7 @@
   "id": "smp-openings",
   "name": "Приборы у проёмов",
   "description": "Приборы у проёмов",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "abi": 1,
   "permissions": [],
   "functions": [
@@ -40,7 +40,7 @@
               {
                 "family": "Magnetic Door Contact",
                 "system": "skud",
-                "face": "exterior",
+                "face": "choose",
                 "position": "head",
                 "height_mm": 50
               }
@@ -89,11 +89,17 @@
                   "title": "Сторона стены",
                   "enum": [
                     "interior",
-                    "exterior"
+                    "exterior",
+                    "choose",
+                    "swing",
+                    "opposite"
                   ],
                   "x-labels": [
                     "Внутренняя",
-                    "Наружная"
+                    "Наружная",
+                    "Укажите сторону охраняемого помещения",
+                    "Помещение со стороны открывания двери",
+                    "Помещение с другой стороны двери"
                   ]
                 },
                 "position": {
@@ -218,8 +224,8 @@
     },
     {
       "id": "security",
-      "label": "Охранные извещатели",
-      "description": "Охранные извещатели",
+      "label": "Охранные извещатели (СМК, ИК)",
+      "description": "Установить СМК над дверью или комплект с извещателем движения",
       "params": {
         "type": "object",
         "examples": [
@@ -229,7 +235,7 @@
               {
                 "family": "Magnetic Door Contact",
                 "system": "ots",
-                "face": "interior",
+                "face": "choose",
                 "position": "head",
                 "height_mm": 50
               },
@@ -241,6 +247,20 @@
                 "height_mm": 2300,
                 "range_mm": null,
                 "fov_degrees": null
+              }
+            ],
+            "jamb_clearance_mm": 150,
+            "apply": false
+          },
+          {
+            "openings": [],
+            "devices": [
+              {
+                "family": "Magnetic Door Contact",
+                "system": "ots",
+                "face": "choose",
+                "position": "head",
+                "height_mm": 50
               }
             ],
             "jamb_clearance_mm": 150,
@@ -266,11 +286,17 @@
                   "title": "Сторона стены",
                   "enum": [
                     "interior",
-                    "exterior"
+                    "exterior",
+                    "choose",
+                    "swing",
+                    "opposite"
                   ],
                   "x-labels": [
                     "Внутренняя",
-                    "Наружная"
+                    "Наружная",
+                    "Укажите сторону охраняемого помещения",
+                    "Помещение со стороны открывания двери",
+                    "Помещение с другой стороны двери"
                   ]
                 },
                 "position": {
@@ -303,7 +329,11 @@
             "x-unit": " мм"
           }
         },
-        "x-bimcraft-form": true
+        "x-bimcraft-form": true,
+        "x-bimcraft-presets": [
+          "СМК и извещатель движения",
+          "Только СМК"
+        ]
       },
       "panel": "Приборы у проёмов"
     },

@@ -110,7 +110,8 @@ fn stage4_visual_acceptance() {
         h.render().unwrap().save(output.join(format!("floor-3d-{name}.png"))).unwrap();
         press(&mut h, "Minimal interface");
         h.render().unwrap().save(output.join(format!("minimal-3d-{name}.png"))).unwrap();
-        press(&mut h, "Switch to 2D");
+        let target = h.state().view_title(Sheet::Plan(h.state().placement_level().unwrap()));
+        press(&mut h, &target);
         h.render().unwrap().save(output.join(format!("minimal-plan-{name}.png"))).unwrap();
         press(&mut h, "Revit interface");
         press(&mut h, "Switch to 3D");
@@ -235,7 +236,8 @@ fn stage4_interface_switches_plan_and_3d_without_dropping_the_wire_tool() {
     press(&mut h, "Switch to 3D");
     assert_eq!(h.state().sheet, Sheet::View3D);
     assert!(matches!(h.state().tool, Tool::Run("wire", None)));
-    press(&mut h, "Switch to 2D");
+    let target = h.state().view_title(Sheet::Plan(h.state().placement_level().unwrap()));
+    press(&mut h, &target);
     assert_eq!(h.state().sheet, Sheet::Plan(level));
     assert!(matches!(h.state().tool, Tool::Run("wire", None)));
 }
@@ -844,8 +846,10 @@ fn wire_chain_clicks_make_one_route_selected_and_deleted_as_a_whole() {
     // The chain shares exact vertices: no gaps between the segments of the cable.
     assert!((runs[0].end - runs[1].start).length() < 1e-6);
     assert!((runs[1].end - runs[2].start).length() < 1e-6);
-    // Picking one segment selects the whole cable.
+    // A single pick exposes segment tools; expanding the selection keeps whole-route operations available.
     h.state_mut().pick_up(vec![wires[1]], Modifiers::NONE);
+    assert_eq!(h.state().selection, vec![wires[1]]);
+    h.state_mut().act(crate::context::Action::SelectWireRoute);
     assert_eq!(h.state().selection.len(), 3);
     let selection = h.state().selection.clone();
     h.state_mut().run("delete", json!({"ids":selection})).unwrap();
@@ -1362,4 +1366,43 @@ fn a_detector_clicked_on_a_wall_in_3d_fits_its_mounting_base_to_the_face() {
     let points: Vec<_> = pieces.iter().flat_map(|piece| piece.tris.iter().flatten()).collect();
     assert!(points.iter().all(|p| p[1] <= -100.0 + 0.001));
     assert!(points.iter().any(|p| p[1] < -110.0));
+}
+
+#[test]
+fn russian_queries_open_project_colors_and_plugins_in_both_interfaces() {
+    for minimal in [false, true] {
+        let mut h = app("");
+        if minimal {
+            press(&mut h, "Minimal interface");
+        }
+        for (query, action) in [("цвет", "Low Voltage Appearance"), ("плагины", "Plugins")] {
+            assert!(h.state().find_matches(query).iter().any(|(_, _, f)| matches!(f,crate::find::Found::Action(a) if *a==action)));
+            if minimal {
+                type_role(&mut h, Role::TextInput, "Search tools", query);
+                press(&mut h, action);
+            } else {
+                assert!(h.state_mut().execute_shortcut_action(action));
+            }
+            if action == "Plugins" {
+                assert!(h.state().plugins_dialog);
+                h.state_mut().plugins_dialog = false;
+            } else {
+                assert!(h.state().low_voltage_appearance.is_some());
+                h.state_mut().low_voltage_appearance = None;
+            }
+            h.run();
+        }
+    }
+}
+
+#[test]
+fn a_click_on_a_thin_trunk_in_3d_makes_one_tee() {
+    let mut h = app(r#"wire {"points":[[500,1000],[3500,1000]],"system":"sps","offset":900}"#);
+    press(&mut h, "Default 3D View");
+    shortcut(&mut h, "EW");
+    h.state_mut().beam_offset = "900".into();
+    h.run();
+    stage4_click_world(&mut h, [2000.0, 1500.0, 900.0], true);
+    stage4_click_world(&mut h, [2000.0, 1000.0, 900.0], true);
+    assert_eq!(ids(&h, "component").len(), 1);
 }

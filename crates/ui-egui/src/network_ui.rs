@@ -19,7 +19,7 @@ pub(crate) struct NetworkDialog {
 enum Job {
     Devices { params: Value, height: String, profile: Option<System> },
     Line { id: Option<Id>, height: String, carrier: Option<Id>, closed: bool },
-    Layout { level: Option<Id>, spacing: String, kind: &'static str, fill: [String; 3] },
+    Layout { route: Option<Id>, level: Option<Id>, spacing: String, kind: &'static str, fill: [String; 3] },
 }
 
 impl BimApp {
@@ -62,6 +62,7 @@ impl BimApp {
     pub(crate) fn open_carrier_layout(&mut self) {
         self.network_dialog = Some(NetworkDialog {
             job: Job::Layout {
+                route: None,
                 level: self.plan_level(),
                 spacing: self.session.model.units.with_unit(300.0),
                 kind: "auto",
@@ -70,6 +71,13 @@ impl BimApp {
             preview: None,
             notice: String::new(),
         });
+    }
+
+    pub(crate) fn open_route_carriers(&mut self, route: Id) {
+        self.open_carrier_layout();
+        if let Some(NetworkDialog { job: Job::Layout { route: selected, .. }, .. }) = &mut self.network_dialog {
+            *selected = Some(route);
+        }
     }
 
     pub(crate) fn network_window(&mut self, ctx: &egui::Context) {
@@ -185,9 +193,13 @@ impl BimApp {
                 ui.checkbox(closed, t(msg!("Close Ring")));
                 Some(json!({"id":(*id)?,"height":model.units.parse(height)?,"carrier":carrier,"closed":closed}))
             }
-            Job::Layout { level, spacing, kind, fill } => {
+            Job::Layout { route, level, spacing, kind, fill } => {
                 let levels = model.levels().into_iter().map(|(id, level)| (id, level.name.clone())).collect::<Vec<_>>();
-                pick(ui, "layout-level", msg!("Level"), msg!("Project"), level, &levels);
+                if let Some(id) = route {
+                    ui.label(tf(msg!("Selected cable route: {}"), &[&id.to_string()]));
+                } else {
+                    pick(ui, "layout-level", msg!("Level"), msg!("Project"), level, &levels);
+                }
                 edit(ui, msg!("Merge Distance"), spacing);
                 let labels = [("auto", msg!("Automatic")), ("box", msg!("Box")), ("tray", msg!("Tray")), ("conduit", msg!("Conduit"))];
                 let caption = labels.iter().find(|(key, _)| *key == *kind).map_or(msg!("Automatic"), |(_, label)| *label);
@@ -221,7 +233,9 @@ impl BimApp {
                 }
                 let mut params = json!({"spacing":model.units.parse(spacing)?,"kind":kind,
                     "fill":{"box":ratios[0],"tray":ratios[1],"conduit":ratios[2]}});
-                if let Some(level) = level {
+                if let Some(id) = route {
+                    params["route"] = json!(id);
+                } else if let Some(level) = level {
                     params["level"] = json!(level);
                 }
                 Some(params)
@@ -259,6 +273,13 @@ fn show_report(ui: &mut Ui, report: &Value, model: &bimcraft_core::model::Model)
         ui.label(tf(msg!("Cable runs: {}"), &[&legs.len().to_string()]));
     }
     if let Some(corridors) = report["corridors"].as_array() {
+        if let Some(excluded) = report["excluded"].as_array() {
+            let ids = excluded.iter().map(Value::to_string).collect::<Vec<_>>().join(", ");
+            if !ids.is_empty() {
+                ui.label(tf(msg!("Excluded feeders and carried segments: {}"), &[&ids]));
+            }
+            route_sketch(ui, corridors);
+        }
         let missing = report["needs_type"].as_array().map_or(0, Vec::len);
         if missing > 0 {
             ui.label(tf(msg!("Sections without a fitting type: {}"), &[&missing.to_string()]));
@@ -312,5 +333,32 @@ fn show_report(ui: &mut Ui, report: &Value, model: &bimcraft_core::model::Model)
                 }
             }
         });
+    }
+}
+
+/// Oblique projection keeps vertical risers visible alongside the floor plan.
+fn route_sketch(ui: &mut Ui, corridors: &[Value]) {
+    let project = |p: &Value| -> Option<egui::Pos2> {
+        let (x, y, z) = (p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?);
+        Some(egui::pos2((x + 0.35 * y) as f32, (-y - 0.45 * z) as f32))
+    };
+    let lines: Vec<_> = corridors
+        .iter()
+        .flat_map(|c| c["sections"].as_array().into_iter().flatten())
+        .filter_map(|s| Some([project(&s["from"])?, project(&s["to"])?]))
+        .collect();
+    if lines.is_empty() {
+        ui.label(t(msg!("No uncarried segments on this route")));
+        return;
+    }
+    let mut bounds = egui::Rect::NOTHING;
+    for &p in lines.iter().flatten() {
+        bounds.extend_with(p);
+    }
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 96.0), egui::Sense::hover());
+    let scale = ((r.width() - 12.0) / bounds.width().max(1.0)).min((r.height() - 12.0) / bounds.height().max(1.0));
+    for line in lines {
+        let pts = line.map(|p| r.center() + (p - bounds.center()) * scale);
+        ui.painter().line_segment(pts, egui::Stroke::new(2.0, ui.visuals().selection.stroke.color));
     }
 }

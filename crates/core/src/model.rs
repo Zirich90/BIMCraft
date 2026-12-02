@@ -2080,6 +2080,8 @@ pub struct Feeder {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Component {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_junction: bool,
     /// Frames in component-local coordinates; None uses the definition test placement. A component whose frame comes from
     /// its adaptive points (this set, or its family adaptive: `Model::placed_by_points`) takes no `host`: `Model::check`
     /// refuses one, and `Model::component_placement` and `Model::settle_hosts` leave it as its points place it.
@@ -8322,6 +8324,11 @@ impl Model {
     /// checked with the whole drawing set.
     pub fn check_changed(&self, before: &Model) -> Result<(), String> {
         let Changed::Ids(changed) = self.changed_since(before) else { return self.check_all() };
+        if changed.iter().any(|&id| {
+            matches!(self.elements.get(id), Some(Element::Wire(_)) | Some(Element::Component(Component { automatic_junction: true, .. })))
+        }) {
+            crate::low_voltage::lines::check_junction_systems(self)?;
+        }
         // Circuits are held to each other, their boards and their devices, so all of them are checked, as `check` does before
         // the elements.
         crate::electrical::check_circuits(self)?;

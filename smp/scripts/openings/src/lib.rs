@@ -32,7 +32,10 @@ fn run(p: &Value) -> Result<Value, String> {
     }
     let mut roles = BTreeSet::new();
     for d in &input.devices {
-        if !matches!(d.face.as_str(), "interior" | "exterior")
+        if d.face == "choose" {
+            return Err("Укажите сторону охраняемого помещения относительно открывания двери".into());
+        }
+        if !matches!(d.face.as_str(), "interior" | "exterior" | "swing" | "opposite")
             || !matches!(d.position.as_str(), "handle" | "head")
             || d.range_mm.is_some() != d.fov_degrees.is_some()
             || d.range_mm.is_some_and(|r| r <= 0.0)
@@ -52,20 +55,43 @@ fn run(p: &Value) -> Result<Value, String> {
         for d in &input.devices {
             let family = &ctx["families"][&d.family];
             let name = family["name"].as_str().ok_or("Семейство не найдено")?;
-            if let Some(existing) =
-                o["installed"].as_array().ok_or("Нет списка приборов")?.iter().find(|v| v["family"] == name && v["face"] == d.face)
-            {
-                let mut systems = existing["systems"].as_array().cloned().ok_or("Нет данных о системах прибора")?;
-                if !systems.iter().any(|s| *s == d.system) {
-                    systems.push(json!(d.system));
-                    if input.apply {
-                        execute("modify", &json!({"id":existing["id"],"systems":systems}))?;
+            let face = match d.face.as_str() {
+                "swing" | "opposite" => {
+                    if (o["flip_facing"] == true) == (d.face == "swing") {
+                        "interior"
+                    } else {
+                        "exterior"
                     }
                 }
-                report.push(format!("{} · {name} · уже установлен", o["id"]));
-                continue;
+                side => side,
+            };
+            let contact = d.family == "Magnetic Door Contact";
+            let mut matches = o["installed"]
+                .as_array()
+                .ok_or("Нет списка приборов")?
+                .iter()
+                .filter(|v| v["family"] == name && (contact || v["face"] == face));
+            let existing = matches.next();
+            if contact && matches.next().is_some() {
+                return Err(format!("Проём {}: найдено несколько СМК, проверьте их на плане", o["id"]));
             }
-            let f = &o["faces"][&d.face];
+            if input.apply && loaded.insert(name) {
+                if !family["definition"].is_null() {
+                    execute("family", &family["definition"])?;
+                }
+                if contact {
+                    let current = execute("family", &json!({"name":name}))?;
+                    if current["family"]["symbols"].as_array().is_none_or(Vec::is_empty) {
+                        let mut lines = Vec::new();
+                        for y in [0, 45] {
+                            let corners = [[-95, y], [95, y], [95, y + 25], [-95, y + 25], [-95, y]];
+                            lines.extend(corners.windows(2).map(|line| json!({"line":line})));
+                        }
+                        execute("family", &json!({"name":name,"symbols":lines}))?;
+                    }
+                }
+            }
+            let f = &o["faces"][face];
             let vec2 = |key: &str| -> Result<[f64; 2], String> { serde_json::from_value(f[key].clone()).map_err(|e| e.to_string()) };
             let [x, y] = vec2("centre")?;
             let [dx, dy] = vec2("along")?;
@@ -80,11 +106,28 @@ fn run(p: &Value) -> Result<Value, String> {
             let at = [x + dx * shift, y + dy * shift];
             let height =
                 if head { o["top"].as_f64().ok_or("Нет отметки перемычки")? + d.height_mm } else { d.height_mm };
-            report.push(format!("{} · {name} · {} · {:.0} мм", o["id"], d.face, height));
-            if input.apply {
-                if !family["definition"].is_null() && loaded.insert(name) {
-                    execute("family", &family["definition"])?;
+            report.push(format!("{} · {name} · {} · {:.0} мм", o["id"], face, height));
+            let offset = height - family["mount_height"].as_f64().ok_or("Нет высоты семейства")?;
+            let angle = ny.atan2(nx).to_degrees() + 90.0;
+            if let Some(existing) = existing {
+                let mut systems = existing["systems"].as_array().cloned().ok_or("Нет данных о системах прибора")?;
+                let mut patch = json!({"id":existing["id"]});
+                if !systems.iter().any(|s| *s == d.system) {
+                    systems.push(json!(d.system));
+                    patch["systems"] = json!(systems);
                 }
+                if contact && existing["face"] != face {
+                    patch["at"] = json!(at);
+                    patch["angle"] = json!(angle);
+                    patch["offset"] = json!(offset);
+                    patch["mount"] = json!({"host":o["host"],"face":face});
+                }
+                if input.apply && patch.as_object().is_some_and(|p| p.len() > 1) {
+                    execute("modify", &patch)?;
+                }
+                continue;
+            }
+            if input.apply {
                 let mut params = serde_json::Map::new();
                 if let (Some(range), Some(angle)) = (d.range_mm, d.fov_degrees) {
                     params.insert(ctx["range_parameter"].as_str().ok_or("Нет параметра дальности")?.into(), json!(range));
@@ -92,9 +135,9 @@ fn run(p: &Value) -> Result<Value, String> {
                 }
                 let result = execute(
                     "component",
-                    &json!({"family":name,"params":params,"level":o["level"],"at":at,"angle":ny.atan2(nx).to_degrees()+90.0,
-                  "offset":height-family["mount_height"].as_f64().ok_or("Нет высоты семейства")?,
-                  "mount":{"host":o["host"],"face":d.face},"provision":{"placement":"placed","quantity":1,"system":d.system,"host":o["guid"]}}),
+                    &json!({"family":name,"params":params,"level":o["level"],"at":at,"angle":angle,
+                  "offset":offset,
+                  "mount":{"host":o["host"],"face":face},"provision":{"placement":"placed","quantity":1,"system":d.system,"host":o["guid"]}}),
                 )?;
                 execute("modify", &json!({"id":result["id"],"systems":[d.system]}))?;
                 ids.push(result["id"].clone());

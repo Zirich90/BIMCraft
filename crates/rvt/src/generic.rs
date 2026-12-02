@@ -240,6 +240,7 @@ fn boxes(
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
                 connection_sides: Vec::new(),
                 systems: Vec::new(),
                 adaptive: None,

@@ -260,6 +260,7 @@ fn ensure_terminal(model: &mut Model, end: Endpoint) -> Guid {
         address: String::new(),
         load_ma: None,
         limit_ma: None,
+        system: String::new(),
         network_port: Some(port),
     }));
     model.guid(id)

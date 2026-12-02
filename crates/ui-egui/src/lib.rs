@@ -669,6 +669,8 @@ pub struct BimApp {
     floor_structural: bool,
     run_justify: Justify,
     beam_offset: String,
+    wire_system: Option<bimcraft_core::low_voltage::systems::System>,
+    wire_ports: BTreeMap<Guid, Guid>,
     wire_start_connection: Option<(Guid, f64)>,
     wire_end_connection: Option<(Guid, f64)>,
     run_end_offset: String,
@@ -1568,6 +1570,8 @@ impl BimApp {
             floor_structural: false,
             run_justify: Justify::Top,
             beam_offset: units.length(0.0),
+            wire_system: None,
+            wire_ports: BTreeMap::new(),
             wire_start_connection: None,
             wire_end_connection: None,
             run_end_offset: String::new(),
@@ -4076,9 +4080,14 @@ impl BimApp {
                 if icon_button(ui, Icon::View3D, "Default 3D View").clicked() {
                     self.open_3d(None);
                 }
-                let (icon, label) =
-                    if self.sheet == Sheet::View3D { (Icon::Plan, msg!("Switch to 2D")) } else { (Icon::View3D, msg!("Switch to 3D")) };
-                if icon_button(ui, icon, label).clicked() {
+                let switch = if self.sheet == Sheet::View3D {
+                    let level = self.placement_level();
+                    let label = level.map(|id| self.view_title(Sheet::Plan(id))).unwrap_or_else(|| t("Floor Plan").to_owned());
+                    ui.add_enabled(level.is_some(), egui::Button::new(label).truncate()).on_hover_text(t(msg!("Switch to 2D")))
+                } else {
+                    icon_button(ui, Icon::View3D, msg!("Switch to 3D"))
+                };
+                if switch.clicked() {
                     self.toggle_design_view();
                 }
                 ui.separator();

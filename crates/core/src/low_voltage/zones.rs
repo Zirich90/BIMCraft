@@ -177,6 +177,7 @@ fn detectors(s: &mut Session, p: &Value) -> R {
         provision: None,
         mount: None,
         detector_space: space.as_ref().map(|space| space.kind),
+        automatic_junction: false,
         connection_sides: Vec::new(),
         systems: Vec::new(),
         host: None,

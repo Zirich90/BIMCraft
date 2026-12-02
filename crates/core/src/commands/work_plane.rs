@@ -213,6 +213,7 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
                 connection_sides: Vec::new(),
                 systems: Vec::new(),
             }
@@ -241,6 +242,7 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
                 connection_sides: Vec::new(),
                 systems: Vec::new(),
             }
@@ -268,6 +270,7 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
                 connection_sides: Vec::new(),
                 systems: Vec::new(),
             };

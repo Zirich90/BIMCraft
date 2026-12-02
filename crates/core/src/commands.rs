@@ -1030,6 +1030,7 @@ other_files(
     ),
     low_voltage::lines::CABLE_CARRIER,
     low_voltage::layout::CARRIER_LAYOUT,
+    low_voltage::junction::WIRE_TEE,
     edit(
         "duct",
         ui_msg!("Duct"),
@@ -8884,6 +8885,7 @@ fn import_mesh(s: &mut Session, p: &Value) -> R {
             provision: None,
             mount: None,
             detector_space: None,
+            automatic_junction: false,
             connection_sides: Vec::new(),
             systems: Vec::new(),
         }));
@@ -15168,7 +15170,7 @@ pub(crate) fn family_reload(mut incoming: crate::family::Family, old: &crate::fa
 /// or take one away. The whole change is worked out and checked before the model is touched, so
 /// reading and `dry_run` leave the project as they found it, and a family [`Model::check`] would
 /// refuse is never put in it: every error it has comes back at once, its warnings with them.
-fn family(s: &mut Session, p: &Value) -> R {
+pub(crate) fn family(s: &mut Session, p: &Value) -> R {
     let c = "family";
     let overwrite = match p.get("overwrite") {
         None => None,
@@ -18894,6 +18896,14 @@ fn move_elements(s: &mut Session, p: &Value) -> R {
     if end.is_some() && !matches!(ids.as_slice(), [one] if s.model.wall(*one).is_some() || s.model.run_of(*one).is_some()) {
         return Err(bad(c, "`end` moves an end of one wall or one run, or a part of one section or elevation; give `ids` one of those"));
     }
+    if let Some(owner) = ids.iter().filter_map(|id| s.model.run_of(*id)?.feeder.as_ref()).next() {
+        return Err(bad(
+            c,
+            format!("This equipment lead follows its connection. Move its main cable {} or edit the connection point", owner.wire),
+        ));
+    }
+    let before =
+        ids.iter().any(|id| matches!(s.model.elements.get(*id),Some(Element::Wire(w)) if w.route.is_some())).then(|| s.model.clone());
     relocate(c, s, &ids, &Motion { map: &|q| q + by, slide: Some(by), mirror: false }, end)?;
     if disconnect || dz != 0.0 {
         let carriers: BTreeSet<_> = ids
@@ -18956,6 +18966,9 @@ fn move_elements(s: &mut Session, p: &Value) -> R {
                 m.elements.remove(id);
             }
         }
+    }
+    if let Some(before) = before {
+        crate::low_voltage::wire_geometry::move_route_joints(&before, s.model_mut(), &ids)?;
     }
     Ok(json!({"moved": ids}))
 }
@@ -19674,6 +19687,7 @@ fn with_finishes(s: &Session, p: &Value) -> Result<Option<Value>, String> {
     let Ok(mut ids) = ids_param(c, m, p) else { return Ok(None) };
     let n = ids.len();
     low_voltage::sks::expand_deletion(m, &mut ids);
+    low_voltage::junction::expand_deletion(m, &mut ids);
     let expanded = ids.len() != n;
     let own: Vec<Id> = ids
         .iter()

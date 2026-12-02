@@ -1668,6 +1668,7 @@ impl BimApp {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
                 connection_sides: Vec::new(),
                 systems: Vec::new(),
                 adaptive: None,
@@ -1680,6 +1681,7 @@ impl BimApp {
         let work_axis = self.work_axis;
         let free_run = self.free_run_3d && matches!(self.tool, Tool::Run("wire" | "cablecarrier", _));
         let free_start = self.free_run_start.clone();
+        let wire_system = self.wire_system.filter(|_| matches!(self.tool, Tool::Run("wire", _)));
         let free_type = match self.tool {
             Tool::Run(category, _) if free_run => self.types.get(category).cloned(),
             _ => None,
@@ -1774,6 +1776,7 @@ impl BimApp {
         } else {
             None
         };
+        let tee_source = self.tee_source().map(str::to_owned);
         let o = &mut self.orbit;
         (o.rect, o.ppp) = (rect, ppp);
         // The camera changed elsewhere than by the hand in this view (dragged on a plan, a command, undo): the picture stands
@@ -2308,6 +2311,9 @@ impl BimApp {
                 "points":[[a[0],a[1]],[b[0],b[1]]],
                 "level":level,"offset":a[2]-base,"end_offset":b[2]-base,"justify":"centre"
             });
+            if let Some(system) = wire_system {
+                params["system"] = json!(system.code());
+            }
             if let Some(type_name) = &free_type {
                 params["type"] = json!(type_name);
             }
@@ -2770,8 +2776,48 @@ impl BimApp {
             under.and_then(|u| Some((u.id, model.face_role(u.id, u.at, u.normal)?, u.at)))
         });
         let target = click.filter(|_| drawing && !on_face).and_then(|at| aimed(&o.picker, at));
-        match clicked {
-            Some(found) if free_run => {
+        let tee_start = match (self.tool.clone(), placement_level) {
+            (Tool::Run("wire", Some(start)), Some(level)) if snaps.nearest && !self.run_vertical => {
+                if free_run {
+                    free_start.as_ref().map(|(p, _)| *p)
+                } else if let Some(coordinate) = run_plane {
+                    Some(world(start, coordinate))
+                } else {
+                    model
+                        .units
+                        .parse(&self.beam_offset)
+                        .map(|offset| [start.0, start.1, model.elevation(level) + offset + last3.map_or(0.0, |(_, plane)| plane.offset)])
+                }
+            }
+            _ => None,
+        };
+        let tee_at = |at: Pos2| {
+            let start = tee_start?;
+            let level = placement_level?;
+            let id = match pick(&o.picker, at).map(|hit| hit.id) {
+                Some(id) if matches!(model.elements.get(id), Some(Element::Wire(_) | Element::Component(_))) => id,
+                _ => split_near(at)?,
+            };
+            let tee = crate::structure::tee_snap(&model, level, Some(id), at, screen)?;
+            Some((level, start, tee))
+        };
+        if let Some((level, start, (main, end))) = hover.and_then(tee_at) {
+            p.line_segment([screen(start), screen(end)], Stroke::new(1.5, canvas_pal().accent));
+            crate::structure::tee_marker(
+                &p,
+                screen(end),
+                crate::structure::cable_hint(
+                    &model,
+                    main,
+                    self.wire_start_connection.is_none().then_some((level, start)),
+                    tee_source.as_deref(),
+                ),
+            );
+        }
+        let tee_click = click.and_then(tee_at);
+        match (tee_click, clicked) {
+            (Some((level, start, tee)), _) => self.finish_wire_at_tee(level, start, tee),
+            (None, Some(found)) if free_run => {
                 if let (Tool::Run(category, _), Some(level), Some((b, hit))) =
                     (self.tool.clone(), placement_level, click.and_then(free_point))
                 {
@@ -2797,10 +2843,10 @@ impl BimApp {
                                 }
                             }
                             if let Some((device_guid, height)) = self.wire_start_connection {
-                                params["start_connection"] = json!({"device":device_guid,"point":[0.0,0.0,height]});
+                                params["start_connection"] = self.wire_port_connection(device_guid, height);
                             }
                             let mounting = crate::structure::mounting_height(&model, device).unwrap_or_default();
-                            params["end_connection"] = json!({"device":model.guid(found_id),"point":[0.0,0.0,mounting]});
+                            params["end_connection"] = self.wire_port_connection(model.guid(found_id), mounting);
                             if self.run(crate::structure::command(category), params).is_some() {
                                 self.continue_wire_from_device(level, found_id, true);
                             }
@@ -2820,7 +2866,7 @@ impl BimApp {
                                     }
                                 }
                                 if let Some((device, height)) = self.wire_start_connection {
-                                    first["start_connection"] = json!({"device":device,"point":[0.0,0.0,height]});
+                                    first["start_connection"] = self.wire_port_connection(device, height);
                                 }
                                 let second = free_params(level, corner, b, hit.as_ref(), hit.as_ref());
                                 if *a != corner
@@ -2867,7 +2913,7 @@ impl BimApp {
                                     }
                                 }
                                 if let Some((device, height)) = self.wire_start_connection {
-                                    params["start_connection"] = json!({"device":device,"point":[0.0,0.0,height]});
+                                    params["start_connection"] = self.wire_port_connection(device, height);
                                 }
                                 if *a != b
                                     && let Some(result) = self.run(crate::structure::command(category), params)
@@ -2904,7 +2950,7 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if vertical_run => {
+            (None, Some(_)) if vertical_run => {
                 if let (Tool::Run(category, from), Some(coordinate), Some(at), Some(level)) =
                     (self.tool.clone(), run_plane, click, self.placement_level())
                     && let Some(to) = move_point(at, from, coordinate)
@@ -2916,7 +2962,7 @@ impl BimApp {
                         let mut params = self.typed(
                             category,
                             json!({"points":[[a[0],a[1]],[b[0],b[1]]],
-                            "level":level,"offset":a[2]-base,"end_offset":b[2]-base,"justify":self.run_justify}),
+                        "level":level,"offset":a[2]-base,"end_offset":b[2]-base,"justify":self.run_justify}),
                         );
                         if category == "wire"
                             && let Some(route) = bimcraft_core::low_voltage::wire_ending_at(&model, model.guid(level), P2(a[0], a[1]), a[2])
@@ -2939,7 +2985,7 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if move_equipment.is_some() => {
+            (None, Some(_)) if move_equipment.is_some() => {
                 if let Some((id, component)) = move_equipment
                     && let Some((c, _)) = click.and_then(|at| surface_component(component.clone(), at))
                     && self.run("modify", json!({"id":id,"at":[c.at.0,c.at.1],"angle":c.angle,"offset":c.offset,"mount":c.mount})).is_some()
@@ -2947,7 +2993,7 @@ impl BimApp {
                     self.tool = Tool::Modify;
                 }
             }
-            Some(_) if matches!(self.tool, Tool::Move(_)) => {
+            (None, Some(_)) if matches!(self.tool, Tool::Move(_)) => {
                 if let (Tool::Move(from), Some(height), Some(at)) = (&self.tool, move_plane, click)
                     && let Some((to, target, start)) = move_target(at, *from, height)
                 {
@@ -2964,19 +3010,19 @@ impl BimApp {
                     }
                 }
             }
-            Some(found) if modify => self.pick_up(found.into_iter().collect(), click_modifiers(ui)),
-            Some(Some(id)) if demolish => self.demolish(id),
-            Some(Some(id)) if paint || unpaint => self.paint_face(id, face, unpaint),
+            (None, Some(found)) if modify => self.pick_up(found.into_iter().collect(), click_modifiers(ui)),
+            (None, Some(Some(id))) if demolish => self.demolish(id),
+            (None, Some(Some(id))) if paint || unpaint => self.paint_face(id, face, unpaint),
             // Nothing under the cursor: nothing to take down, or to paint.
-            Some(None) if demolish || paint || unpaint => {}
-            Some(_) if on_face => match face_target.flatten() {
+            (None, Some(None)) if demolish || paint || unpaint => {}
+            (None, Some(_)) if on_face => match face_target.flatten() {
                 Some((id, face, at)) => self.place_component_on_face(id, face, at),
                 None => {
                     self.status =
                         Status { text: t("Pick a face of a wall, a floor, a ceiling or a roof to place it on.").into(), error: true }
                 }
             },
-            Some(_) if equipment.is_some() => {
+            (None, Some(_)) if equipment.is_some() => {
                 if let Some(mut c) = equipment_on_face {
                     if click_modifiers(ui).shift
                         && let Some(normative) = self.normative_placement_offset(&model, c.level)
@@ -2986,11 +3032,11 @@ impl BimApp {
                     self.run(
                         "component",
                         json!({"family":c.family,"type":c.type_name,"level":c.level,
-                        "at":[c.at.0,c.at.1],"angle":c.angle,"offset":c.offset,"mount":c.mount}),
+                    "at":[c.at.0,c.at.1],"angle":c.angle,"offset":c.offset,"mount":c.mount}),
                     );
                 }
             }
-            Some(Some(id)) if self.tool == Tool::Split => {
+            (None, Some(Some(id))) if self.tool == Tool::Split => {
                 if let Some(at) = click
                     && let Some(e @ (Element::Wire(_) | Element::CableCarrier(_))) = model.elements.get(id)
                     && let Some(g) = model.run_geom(e)
@@ -3004,7 +3050,7 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if matches!(self.tool, Tool::SplitRoute3D { .. }) => {
+            (None, Some(_)) if matches!(self.tool, Tool::SplitRoute3D { .. }) => {
                 if let Tool::SplitRoute3D { id, fraction, origin } = self.tool
                     && let Some(run) = model.elements.get(id).and_then(Element::run)
                     && let Some([x, y, z]) = click.and_then(|at| split_point(at, id, origin))
@@ -3022,19 +3068,19 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if drawing => match target {
+            (None, Some(_)) if drawing => match target {
                 Some((q, plane, _)) => self.draw3d(q, plane),
                 None => self.status = Status { text: self.needs_face(), error: true },
             },
-            Some(_) if dimming || measuring || specifying => {}
-            Some(Some(id)) if attaching && attach_target(&model, id) => self.attach_to(id),
-            Some(Some(id)) if trimming && model.wall(id).is_some() => {
+            (None, Some(_)) if dimming || measuring || specifying => {}
+            (None, Some(Some(id))) if attaching && attach_target(&model, id) => self.attach_to(id),
+            (None, Some(Some(id))) if trimming && model.wall(id).is_some() => {
                 let on = trim_at.map_or_else(|| model.wall(id).map_or(P2(0.0, 0.0), |w| (w.start + w.end) * 0.5), |q| P2(q[0], q[1]));
                 self.trim_click(Some(id), on);
             }
-            Some(_) if trimming => {}
-            Some(_) if attaching => {}
-            Some(found) if matches!(self.tool, Tool::Run(..) | Tool::Component | Tool::Fixture(_)) => {
+            (None, Some(_)) if trimming => {}
+            (None, Some(_)) if attaching => {}
+            (None, Some(found)) if matches!(self.tool, Tool::Run(..) | Tool::Component | Tool::Fixture(_)) => {
                 if let (Some(level), Some(at)) = (self.placement_level(), click)
                     && !self.start_wire_at_device(level, found)
                 {
@@ -3066,11 +3112,11 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) => {
+            (None, Some(_)) => {
                 self.status =
                     Status { text: crate::lang::t("this tool works in plan views: open one from the Project Browser").into(), error: true }
             }
-            None => {}
+            (None, None) => {}
         }
         if let Some(r) = specify_click {
             self.specify_at(r.at);

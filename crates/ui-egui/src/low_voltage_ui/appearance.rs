@@ -22,7 +22,7 @@ enum ElementAppearance {
     Run { name: String, color: Option<[u8; 3]>, whole: bool },
 }
 
-fn combo(ui: &mut egui::Ui, id: &str, profile: &mut Option<System>, empty: &str) {
+pub(crate) fn combo(ui: &mut egui::Ui, id: &str, profile: &mut Option<System>, empty: &str) {
     let label = |profile| t(super::profile_label(profile));
     egui::ComboBox::from_id_salt(id).selected_text(profile.map_or(t(empty), label)).show_ui(ui, |ui| {
         ui.selectable_value(profile, None, t(empty));

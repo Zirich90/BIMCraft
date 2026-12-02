@@ -1,6 +1,6 @@
 mod appearance;
 mod diagram;
-pub(crate) use appearance::Appearance;
+pub(crate) use appearance::{Appearance, combo as system_combo};
 pub(crate) mod nodes;
 pub(crate) use diagram::DiagramWindow;
 pub(crate) use nodes::NodePanel;
@@ -287,7 +287,7 @@ impl BimApp {
         });
     }
 
-    fn electrical_terminals(&mut self, ui: &mut Ui, device: bimcraft_core::ids::Id) {
+    pub(crate) fn electrical_terminals(&mut self, ui: &mut Ui, device: bimcraft_core::ids::Id) {
         use bimcraft_core::model::Element;
 
         ui.menu_button(crate::lang::t(msg!("Electrical Terminals")), |ui| {
@@ -298,11 +298,78 @@ impl BimApp {
                 .iter()
                 .filter_map(|(&id, element)| {
                     let Element::ElectricalTerminal(terminal) = element else { return None };
-                    (terminal.device == owner).then(|| (id, terminal.name.clone()))
+                    (terminal.device == owner).then(|| {
+                        (
+                            id,
+                            model.guid(id),
+                            terminal.clone(),
+                            bimcraft_core::low_voltage::ports::terminal_occupied(model, model.guid(id), None),
+                        )
+                    })
                 })
                 .collect();
-            for (id, name) in terminals {
-                self.electrical_terminal_name(ui, device, Some(id), name);
+            if self.wire_ports.contains_key(&owner) && ui.button(crate::lang::t(msg!("Automatic"))).clicked() {
+                self.wire_ports.remove(&owner);
+            }
+            for (id, guid, port, occupied) in terminals {
+                ui.horizontal(|ui| {
+                    ui.label(&port.name);
+                    ui.label(if port.system.is_empty() {
+                        crate::lang::t(msg!("Infer from Model")).to_string()
+                    } else {
+                        port.system.clone()
+                    });
+                    if occupied {
+                        ui.label(crate::lang::t(msg!("Port in use")));
+                    } else if port.network_port.is_none()
+                        && ui.selectable_label(self.wire_ports.get(&owner) == Some(&guid), crate::lang::t(msg!("Use cable port"))).clicked()
+                    {
+                        if self.wire_ports.get(&owner) == Some(&guid) {
+                            self.wire_ports.remove(&owner);
+                        } else {
+                            self.wire_ports.insert(owner, guid);
+                        }
+                    }
+                });
+                if port.network_port.is_some() {
+                    continue;
+                }
+                if !occupied
+                    && ui.small_button(crate::lang::t(msg!("Draw cable from port"))).clicked()
+                    && let Some(level) = self.placement_level()
+                {
+                    self.wire_ports.insert(owner, guid);
+                    self.tool = crate::Tool::Run("wire", None);
+                    self.free_run_start = None;
+                    if self.start_wire_at_device(level, Some(device))
+                        && let crate::Tool::Run(_, Some(at)) = self.tool
+                        && let Some(height) = self.session.model.units.parse(&self.beam_offset)
+                    {
+                        self.free_run_start = Some(([at.0, at.1, self.session.model.elevation(level) + height], None));
+                    }
+                    ui.close();
+                }
+                egui::ComboBox::from_id_salt(("terminal-system", guid))
+                    .selected_text(if port.system.is_empty() {
+                        crate::lang::t(msg!("Infer from Model")).to_string()
+                    } else {
+                        port.system.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        let choices = std::iter::once(("", crate::lang::t(msg!("Infer from Model"))))
+                            .chain(std::iter::once(("power", crate::lang::t(msg!("Power supply")))))
+                            .chain(
+                                bimcraft_core::low_voltage::systems::System::GRAPHIC_SYSTEMS
+                                    .into_iter()
+                                    .map(|s| (s.code(), crate::lang::t(profile_label(s)))),
+                            );
+                        for (key, label) in choices {
+                            if ui.add_enabled(!occupied, egui::Button::selectable(port.system == key, label)).clicked() {
+                                self.run("electrical_terminal", serde_json::json!({"id":id,"system":key}));
+                            }
+                        }
+                    });
+                self.electrical_terminal_name(ui, device, Some(id), port.name);
             }
             self.electrical_terminal_name(ui, device, None, String::new());
         });

@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn electrical_terminal(s: &mut Session, p: &Value) -> R {
     let c = "electrical_terminal";
-    only(c, p, &["id", "device", "name", "purpose", "address", "load_ma", "limit_ma"])?;
+    only(c, p, &["id", "device", "name", "purpose", "address", "load_ma", "limit_ma", "system"])?;
     let name = string(c, p, "name")?;
     let purpose = string(c, p, "purpose")?;
     let address = string(c, p, "address")?;
+    let system = string(c, p, "system")?.map(|name| system_key(&name));
     let current = |key| match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
@@ -32,6 +33,12 @@ fn electrical_terminal(s: &mut Session, p: &Value) -> R {
             return Err(bad(c, "terminal device is fixed"));
         }
         let id = element_id(c, &s.model, id)?;
+        if let Some(ref system) = system
+            && matches!(s.model.elements.get(id),Some(Element::ElectricalTerminal(t)) if t.system != *system)
+            && super::ports::terminal_occupied(&s.model, s.model.guid(id), None)
+        {
+            return Err(bad(c, "Перед изменением системы клеммы отсоедините кабель."));
+        }
         let Some(Element::ElectricalTerminal(t)) = s.model_mut().elements.get_mut(id) else {
             return Err(bad(c, "select an electrical terminal"));
         };
@@ -43,6 +50,9 @@ fn electrical_terminal(s: &mut Session, p: &Value) -> R {
         }
         if let Some(purpose) = purpose {
             t.purpose = purpose;
+        }
+        if let Some(system) = system {
+            t.system = system;
         }
         if let Some(address) = address {
             t.address = address;
@@ -60,6 +70,7 @@ fn electrical_terminal(s: &mut Session, p: &Value) -> R {
         s.model_mut().insert(Element::ElectricalTerminal(crate::model::ElectricalTerminal {
             device,
             name,
+            system: system.unwrap_or_default(),
             purpose: purpose.unwrap_or_default(),
             address: address.unwrap_or_default(),
             load_ma,
@@ -226,7 +237,7 @@ fn electrical_line_inspect(s: &mut Session, p: &Value) -> R {
         .iter()
         .filter_map(|guid| {
             let Element::ElectricalTerminal(t) = s.model.elements.get(*guid)? else { return None };
-            Some(json!({"guid":guid,"address":t.address,"load_ma":t.load_ma,"limit_ma":t.limit_ma,
+            Some(json!({"guid":guid,"name":t.name,"system":t.system,"address":t.address,"load_ma":t.load_ma,"limit_ma":t.limit_ma,
             "overload":t.load_ma.zip(t.limit_ma).map(|(load, limit)| load > limit)}))
         })
         .collect();
@@ -508,8 +519,8 @@ fn wire_in_carrier(s: &mut Session, p: &Value) -> R {
             .ok_or_else(|| bad(c, "the selected cable has no free end at the entry"))?;
         if let Some(Element::Wire(incoming)) = s.model.elements.get(tail) {
             if !incoming.system.is_empty() {
-                if (!host.system.is_empty() && host.system != incoming.system)
-                    || string(c, p, "system")?.is_some_and(|system| system != incoming.system)
+                if (!host.system.is_empty() && system_key(&host.system) != system_key(&incoming.system))
+                    || string(c, p, "system")?.is_some_and(|system| system_key(&system) != system_key(&incoming.system))
                 {
                     return Err(bad(c, "incoming cable and selected carrier have different systems"));
                 }
@@ -559,9 +570,45 @@ pub(super) fn wire(s: &mut Session, p: &Value) -> R {
     let (start, end, route) = (p.get("start_connection"), p.get("end_connection"), p.get("route"));
     let mut params = p.clone();
     if let Some(params) = params.as_object_mut() {
+        params.remove("end_tee");
         params.remove("start_connection");
         params.remove("end_connection");
         params.remove("route");
+    }
+    if route.is_some() || p.get("end_tee").is_some() || start.is_some() {
+        let systems = RouteSystems::for_model(&s.model);
+        let assigned = |target| -> Result<Option<&str>, String> {
+            let id = element_id("wire", &s.model, target)?;
+            systems.system(route_head(&s.model, s.model.guid(id)))
+        };
+        let requested = string("wire", p, "system")?.filter(|v| !v.trim().is_empty());
+        let device_systems = start
+            .filter(|p| p.get("terminal").is_none() && p["free_port"] != true)
+            .and_then(|c| element_id("wire", &s.model, &c["device"]).ok())
+            .and_then(|id| s.model.elements.get(id))
+            .and_then(|e| if let Element::Component(c) = e { Some(c.systems.as_slice()) } else { None })
+            .unwrap_or_default();
+        let source = if let Some(route) = route {
+            let system = assigned(route)?;
+            if requested.as_ref().is_some_and(|v| Some(system_key(v).as_str()) != system) {
+                return Err(bad("wire", "Для продолжения нужна та же система, что у исходного кабеля."));
+            }
+            system
+        } else if let Some(ref name) = requested {
+            Some(name.as_str())
+        } else if let Some(main) = p.get("end_tee") {
+            assigned(main)?
+        } else {
+            device_systems.first().map(|profile| profile.code())
+        };
+        if let Some(name) = source {
+            if !device_systems.is_empty() && !device_systems.iter().any(|profile| profile.code() == system_key(name)) {
+                return Err(bad("wire", "Система кабеля не назначена исходному прибору."));
+            }
+            if requested.is_none() {
+                params["system"] = json!(name);
+            }
+        }
     }
     if let Some(route) = route {
         let id = element_id("wire", &s.model, route)?;
@@ -576,19 +623,26 @@ pub(super) fn wire(s: &mut Session, p: &Value) -> R {
     let result = chain(s, &params, "wire")?;
     link_route(s, &result, route)?;
     if let Some(connection) = start {
-        only("wire", connection, &["device", "point", "terminal"])?;
+        only("wire", connection, &["device", "point", "terminal", "free_port"])?;
         wire_connect(
             s,
-            &json!({"wire":result["ids"][0],"device":connection["device"],"point":connection["point"],"terminal":connection["terminal"]}),
+            &json!({"wire":result["ids"][0],"device":connection["device"],"point":connection["point"],"terminal":connection["terminal"],"free_port":connection["free_port"].as_bool().unwrap_or(false)}),
         )?;
     }
     if let Some(connection) = end {
-        only("wire", connection, &["device", "point", "terminal"])?;
+        only("wire", connection, &["device", "point", "terminal", "free_port"])?;
         let last = result["ids"].as_array().and_then(|ids| ids.last()).cloned().ok_or_else(|| bad("wire", "missing created wire"))?;
         wire_connect(
             s,
-            &json!({"wire":last,"device":connection["device"],"end":1,"point":connection["point"],"terminal":connection["terminal"]}),
+            &json!({"wire":last,"device":connection["device"],"end":1,"point":connection["point"],"terminal":connection["terminal"],"free_port":connection["free_port"].as_bool().unwrap_or(false)}),
         )?;
+    }
+    if let Some(main) = p.get("end_tee") {
+        if end.is_some() {
+            return Err(bad("wire", "choose a junction or a device at the cable end"));
+        }
+        let branch = result["ids"].as_array().and_then(|v| v.last()).ok_or_else(|| bad("wire", "missing end segment"))?;
+        super::junction::snapped_tee(s, main, branch)?;
     }
     Ok(result)
 }
@@ -685,6 +739,51 @@ pub fn route_head(m: &Model, guid: Guid) -> Guid {
     }
 }
 
+pub(super) fn system_key(name: &str) -> String {
+    super::systems::System::named(name).map_or_else(|| name.trim().to_owned(), |profile| profile.code().to_owned())
+}
+
+/// A route may obtain its system from its physical segments or a logical line.
+/// An ambiguous membership must never act as a wildcard when joining cables.
+#[derive(Default)]
+pub(super) struct RouteSystems(BTreeMap<Guid, BTreeSet<String>>);
+
+impl RouteSystems {
+    pub(super) fn for_model(m: &Model) -> Self {
+        let mut systems = Self::default();
+        for (_, guid, element) in m.elements.with_guids() {
+            match element {
+                Element::Wire(w) if w.feeder.is_none() && !w.system.trim().is_empty() => {
+                    systems.0.entry(w.route.unwrap_or(guid)).or_default().insert(system_key(&w.system));
+                }
+                Element::ElectricalLine(line) => {
+                    let name = super::network_reports::network_name(line);
+                    if !name.is_empty() {
+                        for &segment in &line.segments {
+                            systems.0.entry(route_head(m, segment)).or_default().insert(system_key(name));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        systems
+    }
+
+    pub(super) fn system(&self, head: Guid) -> Result<Option<&str>, String> {
+        let Some(names) = self.0.get(&head) else { return Ok(None) };
+        if names.len() > 1 {
+            return Err("Участки трассы относятся к разным системам. Проверьте назначение системы кабеля.".into());
+        }
+        Ok(names.first().map(String::as_str))
+    }
+
+    pub(super) fn same(&self, m: &Model, a: Id, b: Id) -> bool {
+        let system = |id| self.system(route_head(m, m.guid(id))).ok().flatten();
+        system(a).is_some_and(|name| system(b) == Some(name))
+    }
+}
+
 /// Every main wire of the route headed by `head`, in model order; the head itself included.
 pub fn route_members(m: &Model, head: Guid) -> Vec<Guid> {
     m.elements
@@ -711,9 +810,9 @@ fn expand_route_segments(m: &Model, segments: Vec<Guid>) -> Vec<Guid> {
     out
 }
 
-fn wire_connect(s: &mut Session, p: &Value) -> R {
+pub(super) fn wire_connect(s: &mut Session, p: &Value) -> R {
     let c = "wire_connect";
-    only(c, p, &["wire", "device", "end", "point", "surface", "carrier", "in_carrier", "min_bend_radius", "terminal"])?;
+    only(c, p, &["wire", "device", "end", "point", "surface", "carrier", "in_carrier", "min_bend_radius", "terminal", "free_port"])?;
     let end = count_opt(c, p, "end", 0)?;
     if end > 1 {
         return Err(bad(c, "end must be 0 or 1"));
@@ -763,12 +862,17 @@ fn wire_connect(s: &mut Session, p: &Value) -> R {
     if min_bend_radius.is_some() && surface.is_none() {
         return Err(bad(c, "min_bend_radius requires a free surface"));
     }
-    let terminal = id_opt(c, p, "terminal")?
+    let mut terminal = id_opt(c, p, "terminal")?
         .map(|g| match s.model.elements.get(g) {
             Some(Element::ElectricalTerminal(t)) if t.device == s.model.guid(device_id) => Ok(s.model.guid(g)),
             _ => Err(bad(c, "terminal must belong to the connected device")),
         })
         .transpose()?;
+    if flag(c, p, "free_port")?
+        || terminal.is_some_and(|g| matches!(s.model.elements.get(g),Some(Element::ElectricalTerminal(t)) if !t.system.is_empty()))
+    {
+        terminal = super::ports::connect(s, wire_id, device_id, end, terminal)?;
+    }
     let mut connection = crate::model::WireConnection {
         terminal,
         min_bend_radius,
@@ -839,12 +943,26 @@ fn cable_carrier(s: &mut Session, p: &Value) -> R {
         {
             return Ok(json!({"ids":[carrier]}));
         }
+        let fresh = s.model.elements.get(id).and_then(|e| s.model.run_geom(e)).ok_or("wire has no physical axis")?;
+        let section = chosen
+            .as_deref()
+            .or_else(|| s.model.default_type("cablecarrier"))
+            .and_then(|name| s.model.types.runs.get("cablecarrier")?.get(name));
+        let (_, across, up) = fresh.frame();
         let candidates: Vec<Id> = s
             .model
             .elements
             .iter()
             .filter_map(|(id, element)| {
-                matches!(element, Element::Wire(w) if w.feeder.is_none() && w.carrier.is_none() && w.level == level).then_some(*id)
+                if !matches!(element, Element::Wire(w) if w.feeder.is_none() && w.carrier.is_none() && w.level == level) {
+                    return None;
+                }
+                let g = s.model.run_geom(element)?;
+                let delta = view3d::sub(g.a, fresh.a);
+                if section.is_some_and(|t| view3d::dot(delta, across).abs() > t.width || view3d::dot(delta, up).abs() > t.depth) {
+                    return None;
+                }
+                Some(*id)
             })
             .collect();
         // Group the fresh wire with its parallel partners over their common envelope; a lone wire never gets its own carrier here.
@@ -1046,6 +1164,7 @@ fn carrier_fill_fits(m: &Model, carrier: Guid) -> bool {
 /// Physical ring ends and explicitly closed lines with incomplete physical connections.
 #[derive(Default)]
 pub(super) struct RingSharing {
+    pub systems: RouteSystems,
     pub pairs: Vec<[Guid; 2]>,
     pub unresolved: BTreeMap<Guid, BTreeSet<Id>>,
     profiles: BTreeMap<Guid, BTreeSet<super::systems::System>>,
@@ -1053,7 +1172,7 @@ pub(super) struct RingSharing {
 
 impl RingSharing {
     pub fn for_model(model: &Model) -> Self {
-        let mut rings = Self::default();
+        let mut rings = Self { systems: RouteSystems::for_model(model), ..Self::default() };
         for (&id, element) in model.elements.iter() {
             let Element::ElectricalLine(line) = element else { continue };
             if let Some(profile) = line.system_profile() {
@@ -1097,8 +1216,7 @@ impl RingSharing {
     }
 }
 
-/// Uncarried wires that may share one carrier: same level and mount, compatible system (an empty/default system matches
-/// any, so freshly drawn cables group), parallel axes, overlapping spans.
+/// Uncarried wires that may share one carrier: same level and mount, one assigned system, parallel axes, overlapping spans.
 fn parallel_wire_groups(m: &Model, wires: &[Id], opposed: &RingSharing) -> Vec<Vec<Id>> {
     let mut groups: Vec<Vec<Id>> = Vec::new();
     for &id in wires {
@@ -1112,9 +1230,7 @@ fn parallel_wire_groups(m: &Model, wires: &[Id], opposed: &RingSharing) -> Vec<V
             let (head_axis, _, _) = head_geometry.frame();
             if head.level != wire.level
                 || group.iter().any(|&member| opposed.reason(m, id, member).is_some())
-                || (!wire.system.is_empty() && group.iter().any(|id| {
-                    matches!(m.elements.get(*id), Some(Element::Wire(member)) if !member.system.is_empty() && member.system != wire.system)
-                }))
+                || !opposed.systems.same(m, id, group[0])
                 || head.mount != wire.mount
                 || view3d::dot(axis, head_axis).abs() < 1.0 - 1e-8
             {
@@ -1215,7 +1331,7 @@ fn share_carrier(m: &mut Model, id: Id, chosen: Option<&str>, opposed: &RingShar
         .iter()
         .filter_map(|(id, element)| {
             matches!(element, Element::CableCarrier(run)
-            if run.level == original.level && run.system == original.system && run.compartments.is_empty()
+            if run.level == original.level && system_key(&run.system) == system_key(&original.system) && run.compartments.is_empty()
                 && (original.mount.is_none() || run.mount == original.mount)
                 && chosen.is_none_or(|name| run.type_name == name))
             .then_some(*id)
@@ -1225,7 +1341,7 @@ fn share_carrier(m: &mut Model, id: Id, chosen: Option<&str>, opposed: &RingShar
         let guid = m.guid(carrier);
         let compatible = m.elements.iter().all(|(&member, element)| {
             !matches!(element, Element::Wire(run)
-            if run.carrier == Some(guid) && (run.system != original.system || opposed.reason(m, id, member).is_some()))
+            if run.carrier == Some(guid) && (!opposed.systems.same(m, id, member) || opposed.reason(m, id, member).is_some()))
         });
         if !compatible || !m.carrier_wire_candidates(carrier).is_ok_and(|wires| wires.contains(&id)) {
             continue;
@@ -1842,14 +1958,14 @@ pub(crate) const WIRE: Command = edit(
     "{points: [[x,y],…], closed?, type?, level?, offset?, end_offset?, justify?: top|centre|bottom, system?, source?, devices?: [id,…], cable?, reserve?, along_walls?, carrier?, local_offset?} a wire (the one \
          physical and logical cable) for each segment of the points, as `pipe` lays them: round, `width` its outside diameter; `system` \
          names its circuit or shield; `source` and `devices` give the panel-to-device loop it carries; `carrier` is the cable carrier it runs in. \
-         Alternatively {in_carrier: id|GUID, entry?: mm from start, exit?: mm from start, type?, system?, cable?, reserve?, route?, compartment?, continue_at_entry?} draws directly along the selected carrier axis. Optional `start_connection: {device: id|GUID, point: [x,y,z]}` connects equipment at a local point to the first segment, `end_connection` likewise to the last segment's far end; mount: {host: id|GUID, face} defines a supported contact line as for cable_carrier",
+         Alternatively {in_carrier: id|GUID, entry?: mm from start, exit?: mm from start, type?, system?, cable?, reserve?, route?, compartment?, continue_at_entry?} draws directly along the selected carrier axis. Optional `end_tee: id|GUID` connects the last endpoint at its exact contact with the selected trunk in the same undo step. Optional `start_connection: {device: id|GUID, point: [x,y,z]}` connects equipment at a local point to the first segment, `end_connection` likewise to the last segment's far end; mount: {host: id|GUID, face} defines a supported contact line as for cable_carrier",
     wire,
 );
 pub(crate) const ELECTRICAL_TERMINAL: Command = edit(
     "electrical_terminal",
     "Electrical Terminal",
     &[],
-    "{device:id|GUID, name:string, purpose?:string, address?:string, load_ma?:number|null, limit_ma?:number|null} add a logical terminal; give id instead of device to edit supplied fields",
+    "{device:id|GUID, name:string, purpose?:string, system?:string, address?:string, load_ma?:number|null, limit_ma?:number|null} add a logical terminal; give id instead of device to edit supplied fields",
     electrical_terminal,
 );
 pub(crate) const ELECTRICAL_LINE: Command = edit(
@@ -1916,7 +2032,7 @@ pub(crate) const WIRE_CONNECT: Command = edit(
     "wire_connect",
     ui_msg!("Connect Wire"),
     &[],
-    "{wire: id|GUID, device: id|GUID, end?: 0|1, point?: [x,y,z], surface?: {host: id|GUID, face: interior|exterior}, carrier?: id|GUID|null, in_carrier?: bool, min_bend_radius?: mm|null, terminal?: id|GUID|null} choose exactly one of a fixed local point or a free wall-surface contact. Free contacts slide on the device connection_sides (bottom/top/right/left, empty means any), independent of cable diameter; the physical cable is tangent to the wall. end defaults to 0 and distinguishes returning cable ends. An explicit carrier selects this end's route independently; omitted/null uses the main wire route. Deleting an explicit carrier preserves the last landing and detaches its carrier branches; reconnect to choose a route again. Creates and updates physical feeder legs without duplicating them. A free surface lead follows the wall with a vertical transition when needed. min_bend_radius checks space for the transition and at the route entry. Reconnecting a free end keeps the previous radius if omitted; null clears it",
+    "{wire: id|GUID, device: id|GUID, end?: 0|1, point?: [x,y,z], surface?: {host: id|GUID, face: interior|exterior}, carrier?: id|GUID|null, in_carrier?: bool, min_bend_radius?: mm|null, terminal?: id|GUID|null, free_port?:bool} free_port selects a compatible unoccupied terminal and infers the route system. Choose exactly one of a fixed local point or a free wall-surface contact. Free contacts slide on the device connection_sides (bottom/top/right/left, empty means any), independent of cable diameter; the physical cable is tangent to the wall. end defaults to 0 and distinguishes returning cable ends. An explicit carrier selects this end's route independently; omitted/null uses the main wire route. Deleting an explicit carrier preserves the last landing and detaches its carrier branches; reconnect to choose a route again. Creates and updates physical feeder legs without duplicating them. A free surface lead follows the wall with a vertical transition when needed. min_bend_radius checks space for the transition and at the route entry. Reconnecting a free end keeps the previous radius if omitted; null clears it",
     wire_connect,
 );
 
@@ -1964,6 +2080,8 @@ pub struct ElectricalBranch {
 pub struct ElectricalTerminal {
     pub device: Guid,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub purpose: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2061,8 +2179,36 @@ impl ElectricalLine {
     }
 }
 
+pub(crate) fn check_junction_systems(m: &Model) -> Result<(), String> {
+    let boxes: BTreeSet<_> = m
+        .elements
+        .with_guids()
+        .filter_map(|(_, guid, e)| matches!(e, Element::Component(c) if c.automatic_junction).then_some(guid))
+        .collect();
+    if !boxes.is_empty() {
+        let systems = RouteSystems::for_model(m);
+        let mut attached = BTreeMap::new();
+        for (id, _, element) in m.elements.with_guids() {
+            let Element::Wire(w) = element else { continue };
+            if w.feeder.is_some() {
+                continue;
+            }
+            for link in &w.connections {
+                if boxes.contains(&link.device)
+                    && let Some(previous) = attached.insert(link.device, id)
+                    && !systems.same(m, previous, id)
+                {
+                    return Err("Кабели в Т-ответвлении должны принадлежать одной системе.".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check(m: &Model) -> Result<(), String> {
     m.check_wire_connections()?;
+    check_junction_systems(m)?;
     if m.electrical_mark_templates.len() > MAX_POINTS {
         return Err("Too many electrical mark templates".into());
     }
@@ -2136,6 +2282,7 @@ pub(super) fn check(m: &Model) -> Result<(), String> {
 pub(super) fn check_terminal(model: &Model, who: &str, t: &ElectricalTerminal) -> Result<(), String> {
     text(who, "name", &t.name)?;
     text(who, "purpose", &t.purpose)?;
+    text(who, "system", &t.system)?;
     text(who, "address", &t.address)?;
     for current in [t.load_ma, t.limit_ma].into_iter().flatten() {
         if !current.is_finite() || !(0.0..=MAX_COORD).contains(&current) {

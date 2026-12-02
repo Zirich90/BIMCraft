@@ -294,3 +294,51 @@ fn attaching_a_batch_checks_joint_fill_and_can_be_undone_together() {
     run(&mut s, "undo", json!({}));
     assert!(std::sync::Arc::ptr_eq(&before, &s.model));
 }
+
+#[test]
+fn distant_parallel_run_does_not_prevent_local_sharing() {
+    let mut s = Session::new();
+    let mut wires = Vec::new();
+    for x in [0, 10000, 10012] {
+        wires.push(run(&mut s, "wire", json!({"points":[[x,0],[x,3400]],"system":"ots"}))["ids"][0].as_u64().unwrap());
+    }
+    let result = run(&mut s, "cable_carrier", json!({"share_wire":wires[2],"type":"Tray 100 x 50"}));
+    assert_eq!(result["ids"].as_array().unwrap().len(), 1);
+    assert!(s.model.run_of(wires[0]).unwrap().carrier.is_none());
+    assert_eq!(s.model.run_of(wires[1]).unwrap().carrier, s.model.run_of(wires[2]).unwrap().carrier);
+}
+
+#[test]
+fn drawing_to_a_device_uses_a_free_typed_terminal_and_keeps_other_ports_independent() {
+    let mut s = Session::new();
+    let dev = run(&mut s, "component", json!({"family":"Fire Alarm Panel","at":[1000,0]}))["id"].clone();
+    let als = run(&mut s, "electrical_terminal", json!({"device":dev,"name":"АЛС 1","system":"sps","limit_ma":20}))["id"].clone();
+    let power = run(&mut s, "electrical_terminal", json!({"device":dev,"name":"L","system":"power"}))["id"].clone();
+    let draw =
+        |system: &str| json!({"system":system,"points":[[0,0],[1000,0]],"end_connection":{"device":dev,"point":[0,0,0],"free_port":true}});
+    assert!(s.execute("wire", &draw("")).is_err());
+    for (system, term) in [("sps", als), ("power", power)] {
+        let id = run(&mut s, "wire", draw(system))["ids"][0].as_u64().unwrap();
+        assert_eq!(s.model.run_of(id).unwrap().connections[0].terminal, Some(s.model.guid(term.as_u64().unwrap())));
+        let before = s.model.clone();
+        assert!(s.execute("wire", &draw(system)).is_err());
+        assert!(std::sync::Arc::ptr_eq(&s.model, &before));
+    }
+}
+
+#[test]
+fn a_free_route_drawn_into_a_detector_inherits_its_system_around_a_bend() {
+    let mut s = Session::new();
+    let detector = run(&mut s, "component", json!({"family":"Smoke Detector","at":[1000,2000]}))["id"].clone();
+    let first = run(&mut s, "wire", json!({"points":[[0,0],[1000,0]]}))["ids"][0].as_u64().unwrap();
+    let last = run(
+        &mut s,
+        "wire",
+        json!({"route":first,"points":[[1000,0],[1000,2000]],"end_connection":{"device":detector,"free_port":true,"point":[0,0,0]}}),
+    )["ids"][0]
+        .as_u64()
+        .unwrap();
+    for id in [first, last] {
+        assert_eq!(s.model.run_of(id).unwrap().system, "sps");
+    }
+}

@@ -15,7 +15,7 @@ pub(crate) const CARRIER_LAYOUT: Command = edit(
     LAYOUT,
     "Carrier Layout",
     &[],
-    "{level?: name|id|GUID, spacing?: mm (300), fill?: {box?: 0.35, tray?: 0.40, conduit?: 0.40}, kind?: auto|tray|box|conduit, apply?: bool, expected?: preview} plan sections and pick the smallest fitting catalogue types; apply the reviewed layout in one undo step",
+    "{level?: name|id|GUID OR route?: wire id|GUID, spacing?: mm (300), fill?: {box?: 0.35, tray?: 0.40, conduit?: 0.40}, kind?: auto|tray|box|conduit, apply?: bool, expected?: preview} plan sections and pick the smallest fitting catalogue types; apply the reviewed layout in one undo step",
     carrier_layout,
 );
 
@@ -52,9 +52,19 @@ struct Section {
 }
 
 fn carrier_layout(s: &mut Session, p: &Value) -> R {
-    only(LAYOUT, p, &["level", "spacing", "fill", "kind", "apply", "expected"])?;
+    only(LAYOUT, p, &["level", "route", "spacing", "fill", "kind", "apply", "expected"])?;
     let apply = flag(LAYOUT, p, "apply")?;
     let level = p.get("level").map(|_| level_param(LAYOUT, &s.model, p, "level")).transpose()?;
+    let route = p
+        .get("route")
+        .map(|value| {
+            let id = crate::commands::element_id(LAYOUT, &s.model, value)?;
+            if level.is_some() || !matches!(s.model.elements.get(id), Some(Element::Wire(w)) if w.feeder.is_none()) {
+                return Err(bad(LAYOUT, "select one main cable route or a level"));
+            }
+            Ok(super::route_head(&s.model, s.model.guid(id)))
+        })
+        .transpose()?;
     let spacing = num(LAYOUT, p, "spacing")?.unwrap_or(300.0);
     if !(0.0..=MAX_COORD).contains(&spacing) {
         return Err(bad(LAYOUT, "spacing must be nonnegative and within the coordinate limits"));
@@ -78,9 +88,11 @@ fn carrier_layout(s: &mut Session, p: &Value) -> R {
     let mut trial = Session::new();
     trial.model = s.model.clone();
     let sharing = super::lines::RingSharing::for_model(&s.model);
-    separate_ring_returns(&mut trial, &sharing.pairs, level, spacing)?;
+    if route.is_none() {
+        separate_ring_returns(&mut trial, &sharing.pairs, level, spacing)?;
+    }
     let model = &trial.model;
-    let (corridors, systems) = collect(model, &sharing.pairs, level, spacing)?;
+    let (corridors, systems) = collect(model, &sharing, level, route, spacing)?;
     let mut sections = Vec::with_capacity(corridors.len());
     let mut needs_type = Vec::new();
     let mut section_count = 0;
@@ -183,6 +195,20 @@ fn carrier_layout(s: &mut Session, p: &Value) -> R {
     }
     let preview = json!({"status":if ready {"ready"} else {"blocked"},"spacing":spacing,"kind":kind,
         "corridors":plans,"needs_type":needs_type,"blocked":blocked});
+    let mut preview = preview;
+    if let Some(route) = route {
+        let model = &s.model;
+        let excluded: Vec<_> = model
+            .elements
+            .with_guids()
+            .filter_map(|(id, guid, e)| {
+                let Element::Wire(w) = e else { return None };
+                let owner = w.feeder.as_ref().map_or(guid, |f| f.wire);
+                (super::route_head(model, owner) == route && (w.feeder.is_some() || w.carrier.is_some())).then_some(id)
+            })
+            .collect();
+        preview["excluded"] = json!(excluded);
+    }
     if !apply {
         return Ok(preview);
     }
@@ -201,28 +227,28 @@ fn carrier_layout(s: &mut Session, p: &Value) -> R {
     Ok(result)
 }
 
-fn collect(model: &Model, rings: &[[Guid; 2]], level: Option<Guid>, spacing: f64) -> Result<(Vec<Corridor>, Vec<String>), String> {
+fn collect(
+    model: &Model,
+    sharing: &super::lines::RingSharing,
+    level: Option<Guid>,
+    route: Option<Guid>,
+    spacing: f64,
+) -> Result<(Vec<Corridor>, Vec<String>), String> {
     let mut opposed = BTreeMap::<Guid, BTreeSet<Guid>>::new();
-    for &[a, b] in rings {
+    for &[a, b] in &sharing.pairs {
         opposed.entry(a).or_default().insert(b);
         opposed.entry(b).or_default().insert(a);
-    }
-    let mut line_systems = BTreeMap::<Guid, BTreeSet<&str>>::new();
-    for element in model.elements.values() {
-        let Element::ElectricalLine(line) = element else { continue };
-        let system = super::network_reports::network_name(line);
-        if !system.is_empty() {
-            for &segment in &line.segments {
-                line_systems.entry(segment).or_default().insert(system);
-            }
-        }
     }
     let mut corridors: Vec<Corridor> = Vec::new();
     let mut systems: Vec<String> = Vec::new();
     let mut count = 0;
     for (id, guid, element) in model.elements.with_guids() {
         let Element::Wire(wire) = element else { continue };
-        if wire.feeder.is_some() || wire.carrier.is_some() || level.is_some_and(|level| wire.level != level) {
+        if route.is_some_and(|head| wire.route.unwrap_or(guid) != head)
+            || wire.feeder.is_some()
+            || wire.carrier.is_some()
+            || level.is_some_and(|level| wire.level != level)
+        {
             continue;
         }
         let Some(geometry) = model.run_geom(element) else { continue };
@@ -230,18 +256,15 @@ fn collect(model: &Model, rings: &[[Guid; 2]], level: Option<Guid>, spacing: f64
         if count > MAX_POINTS {
             return Err(bad(LAYOUT, "too many wires; select a smaller scope"));
         }
-        let names = line_systems.get(&guid);
-        if names.is_some_and(|group| group.len() > 1) {
-            return Err(bad(LAYOUT, format!("wire {id} belongs to different named systems; resolve its membership before layout")));
-        }
-        let system = names.and_then(BTreeSet::first).copied().unwrap_or(&wire.system).to_owned();
+        let system = sharing.systems.system(wire.route.unwrap_or(guid))?.unwrap_or_default().to_owned();
         let (axis, _, _) = geometry.frame();
         let route = wire.route.unwrap_or(guid);
         let matching = corridors.iter_mut().zip(&mut systems).find(|(corridor, corridor_system)| {
             let head = &corridor.cables[0];
             if head.level != wire.level
                 || head.mount != wire.mount
-                || (!corridor_system.is_empty() && !system.is_empty() && corridor_system.as_str() != system)
+                || system.is_empty()
+                || corridor_system.as_str() != system
                 || dot(axis, corridor.axis).abs() < 1.0 - 1e-8
             {
                 return false;

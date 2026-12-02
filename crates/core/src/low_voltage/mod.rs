@@ -14,6 +14,7 @@ pub(crate) mod documents;
 pub mod equipment;
 pub(crate) mod faults;
 pub(crate) mod fire_design;
+pub(crate) mod junction;
 pub(crate) mod layout;
 pub(crate) mod lines;
 pub(crate) mod network_reports;
@@ -24,6 +25,7 @@ pub(crate) mod ods;
 mod odt;
 #[cfg(test)]
 mod odt_tests;
+pub mod ports;
 pub(crate) mod routing;
 pub mod sks;
 mod sks_sheet;

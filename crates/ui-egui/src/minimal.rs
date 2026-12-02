@@ -108,7 +108,7 @@ impl BimApp {
         let mut matched = false;
         let mut chosen = false;
         for &action in crate::shortcuts::ACTIONS {
-            if action.to_lowercase().contains(&needle) || t(action).to_lowercase().contains(&needle) {
+            if crate::find::action_matches(action, &needle) {
                 matched = true;
                 if ui.button(t(action)).clicked() {
                     self.execute_shortcut_action(action);
