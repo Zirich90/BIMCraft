@@ -691,9 +691,9 @@ fn stage5_visual_acceptance() {
 #[test]
 fn carrier_ribbon_routes_current_level_then_remaining_project_wires() {
     let mut h = app(r#"level {"name":"Upper","elevation":3000}
-wire {"points":[[0,0],[2000,0]]}
-wire {"points":[[0,0],[2000,0]]}
-wire {"level":"Upper","points":[[0,1000],[2000,1000]]}"#);
+wire {"system":"ots","points":[[0,0],[2000,0]]}
+wire {"system":"ots","points":[[0,0],[2000,0]]}
+wire {"system":"ots","level":"Upper","points":[[0,1000],[2000,1000]]}"#);
     press(&mut h, "Low Voltage");
     press(&mut h, "Route Carriers");
     press(&mut h, "Route Carriers on Level ⏵");
@@ -722,7 +722,7 @@ fn carrier_batch_shares_one_tray_for_three_wall_wires() {
         let result = h.state_mut().run(
             "wire",
             json!({"points":[[1000,-100],[6000,-100]],"offset":1200,
-            "cable":cable,"mount":{"host":wall,"face":"interior"}}),
+            "system":"ots","cable":cable,"mount":{"host":wall,"face":"interior"}}),
         );
         assert!(result.is_some(), "{}", h.state().status.text);
     }
@@ -744,8 +744,8 @@ fn carrier_batch_keeps_wires_separate_when_combined_fill_exceeds_limit() {
     let mut h = app(r#"type {"category":"wire","name":"Test wire","width":8,"round":true}
 type {"category":"cablecarrier","name":"Test tray","width":10,"depth":10,"round":false}
 cable_carrier_check {"mode":"warn","fill_percent":75,"configure":true,"default_type":"Test tray"}
-wire {"type":"Test wire","points":[[0,0],[2000,0]]}
-wire {"type":"Test wire","points":[[0,0],[2000,0]]}"#);
+wire {"system":"ots","type":"Test wire","points":[[0,0],[2000,0]]}
+wire {"system":"ots","type":"Test wire","points":[[0,0],[2000,0]]}"#);
     press(&mut h, "Low Voltage");
     press(&mut h, "Route Carriers");
     press(&mut h, "Route Carriers in Project ⏵");
