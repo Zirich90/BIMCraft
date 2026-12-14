@@ -201,6 +201,9 @@ pub(crate) fn primitive(m: &Model, id: Id) -> Bounds {
         let top = lo + (hi - lo);
         return padded(m.column_outline(e).into_iter().flat_map(|p| [[p.0, p.1, lo], [p.0, p.1, top]]));
     }
+    if matches!(e, crate::model::Element::CableCarrier(_)) {
+        return Bounds::Unknown;
+    }
     if e.run().is_some() {
         let Some(g) = m.run_geom(e) else { return Bounds::Unknown };
         if g.width <= 0.0 || g.depth <= 0.0 {
@@ -231,7 +234,7 @@ pub(crate) fn primitive(m: &Model, id: Id) -> Bounds {
                     _ => None,
                 }
             }),
-            None => family.conservative_bounds(&values),
+            None => family.device_bounds(&c.type_name).or_else(|| family.conservative_bounds(&values)),
         };
         let Some(bounds) = local else { return Bounds::Unknown };
         return place_component(m, c, bounds);

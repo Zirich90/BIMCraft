@@ -9,7 +9,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+detector-test-reference = []
+
 [dependencies]
+bimcraft-design-calculations = { path = "../../shared/calculations" }
 bimcraft-i18n = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,150 +1,23 @@
 use crate::engine::{Command, Session};
-use crate::model::{MAX_POINTS, MAX_TEXT};
+use crate::model::MAX_TEXT;
 use serde_json::{Value, json};
 
 use crate::commands::*;
-
-fn rows<'a>(c: &str, p: &'a Value, key: &str) -> Result<&'a [Value], String> {
-    p[key]
-        .as_array()
-        .filter(|values| (1..=MAX_POINTS).contains(&values.len()))
-        .map(Vec::as_slice)
-        .ok_or_else(|| bad(c, format!("{key} must have 1 to {MAX_POINTS} entries")))
-}
 
 fn positive(c: &str, p: &Value, key: &str) -> Result<f64, String> {
     num(c, p, key)?.filter(|value| *value > 0.0).ok_or_else(|| bad(c, format!("{key} must be positive")))
 }
 
 pub(crate) fn amplifier(_: &mut Session, p: &Value) -> R {
-    const C: &str = "soue_amplifier_load";
-    only(C, p, &["rated_w", "reserve_percent", "taps_w"])?;
-    const MAX_WATTS: f64 = 1_000_000.0;
-    let rated = positive(C, p, "rated_w")?;
-    if rated > MAX_WATTS {
-        return Err(bad(C, "rated_w must not exceed 1000000 W"));
-    }
-    let reserve = num(C, p, "reserve_percent")?.unwrap_or_default();
-    if !(0.0..=100.0).contains(&reserve) {
-        return Err(bad(C, "reserve_percent must be between 0 and 100"));
-    }
-    let allowed = rated * (1.0 - reserve / 100.0);
-    let mut known = 0.0;
-    let mut missing = Vec::new();
-    for (i, tap) in rows(C, p, "taps_w")?.iter().enumerate() {
-        if tap.is_null() {
-            missing.push(i + 1);
-        } else {
-            known += tap
-                .as_f64()
-                .filter(|w| *w > 0.0 && *w <= MAX_WATTS)
-                .ok_or_else(|| bad(C, format!("tap {} must be a positive bounded wattage", i + 1)))?;
-        }
-    }
-    let status = if known - allowed > 1e-9 {
-        "overload"
-    } else if missing.is_empty() {
-        "within_limit"
-    } else {
-        "missing_data"
-    };
-    Ok(json!({"known_w":known,"total_w":missing.is_empty().then_some(known),"allowed_w":allowed,"missing_taps":missing,"status":status}))
+    bimcraft_design_calculations::amplifier(p)
 }
 
 pub(crate) fn sound(_: &mut Session, p: &Value) -> R {
-    const C: &str = "soue_sound_check";
-    only(C, p, &["room", "class_f11", "design_max_dba", "points"])?;
-    let (base, margin, maximum, sleeping): (f64, f64, f64, bool) = match p["room"].as_str() {
-        Some("apartment") => (55.0, 10.0, 110.0, false),
-        Some("other") => (65.0, 15.0, 110.0, false),
-        Some("sleeping") => (75.0, 15.0, 95.0, true),
-        _ => return Err(bad(C, "room must be apartment, other or sleeping")),
-    };
-    let maximum = if flag(C, p, "class_f11")? { maximum.min(95.0) } else { maximum };
-    let maximum = match num(C, p, "design_max_dba")? {
-        Some(limit) if limit > 0.0 && limit <= maximum => limit,
-        Some(_) => return Err(bad(C, "design_max_dba must be positive and no greater than the normative maximum")),
-        None => maximum,
-    };
-    let mut report = Vec::new();
-    for (i, point) in rows(C, p, "points")?.iter().enumerate() {
-        only(C, point, &["noise_dba", "signal_dba", "supplementary_alarm"])?;
-        let level = |key| {
-            let value = num(C, point, key)?;
-            if value.is_some_and(|db| !(0.0..=200.0).contains(&db)) {
-                return Err(bad(C, format!("point {}: {key} must be between 0 and 200 dBA", i + 1)));
-            }
-            Ok(value)
-        };
-        let noise = level("noise_dba")?;
-        let signal = level("signal_dba")?;
-        let supplementary = point
-            .get("supplementary_alarm")
-            .map(|value| value.as_bool().ok_or_else(|| bad(C, "supplementary_alarm must be boolean")))
-            .transpose()?;
-        let mut missing = Vec::new();
-        let mut violations = Vec::new();
-        let minimum = noise.map(|db| {
-            let minimum = base.max(db + margin);
-            if db > 85.0 && !sleeping {
-                match supplementary {
-                    Some(true) => {}
-                    Some(false) => violations.push("supplementary_alarm_required"),
-                    None => missing.push("supplementary_alarm"),
-                }
-                minimum.max(105.0)
-            } else {
-                minimum
-            }
-        });
-        if noise.is_none() {
-            missing.push("noise_dba");
-        }
-        if let Some(db) = signal {
-            if db < minimum.unwrap_or(base) {
-                violations.push("below_minimum");
-            }
-            if db > maximum {
-                violations.push("above_maximum");
-            }
-        } else {
-            missing.push("signal_dba");
-        }
-        report.push(json!({"point":i + 1,"minimum_dba":minimum,"maximum_dba":maximum,"missing":missing,"violations":violations}));
-    }
-    Ok(json!({"standard":"SP 3.13130.2026","points":report}))
+    bimcraft_design_calculations::sound(p)
 }
 
 pub(crate) fn parts(_: &mut Session, p: &Value) -> R {
-    const C: &str = "fire_carrier_parts";
-    only(C, p, &["runs", "bends", "tees", "unlicensed_workstations"])?;
-    let mut supports = 0;
-    let mut connectors = 0;
-    for run in rows(C, p, "runs")? {
-        only(C, run, &["length_m", "support_pitch_m", "section_m"])?;
-        let length = positive(C, run, "length_m")?;
-        let intervals = |pitch: f64| {
-            let count = length / pitch;
-            if pitch <= 0.0 || !count.is_finite() || count > 1_000_000.0 {
-                return Err(bad(C, "pitch must be positive and yield at most 1000000 intervals"));
-            }
-            Ok(count.ceil().max(1.0) as u64)
-        };
-        supports += intervals(positive(C, run, "support_pitch_m")?)? + 1;
-        if let Some(section) = num(C, run, "section_m")? {
-            connectors += intervals(section)? - 1;
-        }
-    }
-    let count = |key| {
-        p.get(key)
-            .map(|value| {
-                value.as_u64().filter(|n| *n <= 1_000_000).ok_or_else(|| bad(C, format!("{key} must be an integer from 0 to 1000000")))
-            })
-            .transpose()
-            .map(Option::unwrap_or_default)
-    };
-    Ok(json!({"supports":supports,"connectors":connectors,"bends":count("bends")?,"tees":count("tees")?,
-        "software_licenses":count("unlicensed_workstations")?}))
+    bimcraft_design_calculations::parts(p)
 }
 
 pub(crate) fn okl(_: &mut Session, p: &Value) -> R {

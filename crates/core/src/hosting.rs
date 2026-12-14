@@ -296,6 +296,23 @@ impl Model {
         if self.placed_by_points(c) {
             return upright;
         }
+        if let Some(wall_detector) = self.wall_detector_placement(c) {
+            return wall_detector;
+        }
+        if let Some(mount) = &c.mount
+            && matches!(mount.face.as_str(), "interior" | "exterior")
+            && let Ok((_, _, n)) = self.run_mount_frame(mount)
+        {
+            // The mount stores the contact point on the wall. A family's origin may be inside its body.
+            let nearest = self
+                .component_local_pieces(c)
+                .iter()
+                .flat_map(|piece| &piece.outline)
+                .map(|p| p.0 * dot(upright.axes[0], n) + p.1 * dot(upright.axes[1], n))
+                .min_by(f64::total_cmp)
+                .unwrap_or_default();
+            return Placement { origin: std::array::from_fn(|i| origin[i] - n[i] * nearest), ..upright };
+        }
         let Some(h) = c.host else { return upright };
         let Some(at) = self.host_at(&h) else { return upright };
         let always_vertical = self.families.get(&c.family).is_none_or(|f| f.always_vertical);

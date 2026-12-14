@@ -170,6 +170,13 @@ pub fn tip(s: Shape) -> &'static str {
     }
 }
 
+pub(crate) fn shapes_for(target: Target) -> impl Iterator<Item = Shape> {
+    Shape::ALL.into_iter().filter(move |s| match target {
+        Target::Wall => s.for_walls(),
+        Target::Detail | Target::Sketch => s.for_lines(),
+    })
+}
+
 impl BimApp {
     /// What the tool in hand draws for.
     pub(crate) fn target(&self) -> Option<Target> {
@@ -226,12 +233,23 @@ impl BimApp {
         }
     }
 
+    pub(crate) fn has_drawing_offset(&self) -> bool {
+        !matches!(self.shape(), Shape::Spline | Shape::FitSpline | Shape::Ellipse | Shape::PartialEllipse | Shape::Fillet)
+    }
+
+    pub(crate) fn drawing_length(&self, text: &str) -> Option<f64> {
+        if self.interface == crate::settings::Interface::Engineer {
+            crate::engineer::parse_length(&self.session.model, text)
+        } else {
+            self.session.model.units.parse(text)
+        }
+    }
+
     /// The Options Bar's settings, read from what's typed.
     pub(crate) fn draw_options(&self) -> Options {
-        let units = self.session.model.units;
         let sides = self.drawing.sides.trim().parse::<usize>().unwrap_or(6).clamp(3, draw::MAX_SIDES);
-        let radius = self.drawing.radius_on.then(|| units.parse(&self.drawing.radius)).flatten().filter(|r| *r > TOL);
-        let offset = units.parse(&self.drawing.offset).filter(|o| o.is_finite()).unwrap_or(0.0);
+        let radius = self.drawing.radius_on.then(|| self.drawing_length(&self.drawing.radius)).flatten().filter(|r| *r > TOL);
+        let offset = self.drawing_length(&self.drawing.offset).unwrap_or(0.0);
         Options { sides, radius, offset }
     }
 
@@ -244,12 +262,14 @@ impl BimApp {
         if polygon && d.sides.trim().parse::<usize>().is_err() {
             return Some((Field::Sides, &d.sides));
         }
-        if d.radius_on && (polygon || matches!(shape, Shape::Circle | Shape::Fillet)) && length(&d.radius) {
+        if d.radius_on
+            && (polygon || matches!(shape, Shape::Circle | Shape::Fillet))
+            && self.drawing_length(&d.radius).is_none_or(|v| v <= 0.)
+        {
             return Some((Field::Radius, &d.radius));
         }
         // A blank Offset is none; one that isn't a length (it may be negative, to the other side) is a mistake.
-        let offsets = !matches!(shape, Shape::Spline | Shape::FitSpline | Shape::Ellipse | Shape::PartialEllipse | Shape::Fillet);
-        if offsets && !d.offset.trim().is_empty() && units.parse(&d.offset).is_none_or(|o| !o.is_finite()) {
+        if self.has_drawing_offset() && !d.offset.trim().is_empty() && self.drawing_length(&d.offset).is_none() {
             return Some((Field::Offset, &d.offset));
         }
         if self.target() == Some(Target::Detail) {
@@ -289,13 +309,7 @@ impl BimApp {
 
     /// The Draw panel for `target`: a button for each shape it draws, two rows of them as Revit's are.
     pub(crate) fn draw_panel(&mut self, ui: &mut Ui, target: Target) {
-        let shapes: Vec<Shape> = Shape::ALL
-            .into_iter()
-            .filter(|s| match target {
-                Target::Wall => s.for_walls(),
-                Target::Detail | Target::Sketch => s.for_lines(),
-            })
-            .collect();
+        let shapes: Vec<_> = shapes_for(target).collect();
         let now = match target {
             Target::Detail => self.drawing.detail,
             Target::Sketch => self.drawing.sketch,
@@ -332,21 +346,28 @@ impl BimApp {
         let shape = self.shape();
         // What the shape can't read is in the error colour.
         let bad = self.unreadable().map(|(f, _)| f);
+        let wall_grid = self.interface == crate::settings::Interface::Engineer && matches!(self.tool, Tool::Wall(_));
         if matches!(shape, Shape::Inscribed | Shape::Circumscribed) {
             let l = ui.label(t("Sides:"));
             ui.add(field(&mut self.drawing.sides, 40.0, bad == Some(Field::Sides))).labelled_by(l.id);
+            if wall_grid {
+                ui.end_row();
+            }
         }
         if matches!(shape, Shape::Inscribed | Shape::Circumscribed | Shape::Circle | Shape::Fillet) {
             ui.checkbox(&mut self.drawing.radius_on, t("Radius:"));
             let r = ui.add_enabled(self.drawing.radius_on, field(&mut self.drawing.radius, 70.0, bad == Some(Field::Radius)));
             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, t("Radius")));
+            if wall_grid {
+                ui.end_row();
+            }
         }
         // A detail arc or circle can mark its centre, as Revit's Center Mark Visible.
         let round = matches!(shape, Shape::Circle | Shape::Arc | Shape::CentreArc | Shape::TangentArc);
         if round && self.target() == Some(Target::Detail) {
             ui.checkbox(&mut self.drawing.centre_mark, t("Show Centre"));
         }
-        if !matches!(shape, Shape::Spline | Shape::FitSpline | Shape::Ellipse | Shape::PartialEllipse | Shape::Fillet) {
+        if self.has_drawing_offset() {
             let l = ui.label(t("Offset:"));
             ui.add(field(&mut self.drawing.offset, 70.0, bad == Some(Field::Offset))).labelled_by(l.id);
         }
@@ -516,14 +537,13 @@ impl BimApp {
         let field = self.drawing.field.min(names.len().saturating_sub(1));
         let (typed, other) = (std::mem::take(&mut self.typed_length), std::mem::take(&mut self.drawing.other));
         self.drawing.field = 0;
-        let units = self.session.model.units;
         let mut values = vec![None; names.len()];
         for (i, text) in [(field, typed), (1 - field.min(1), other)] {
             let Some(name) = names.get(i) else { continue };
             if text.trim().is_empty() {
                 continue;
             }
-            let value = if *name == "Angle" { text.trim().trim_end_matches('°').parse::<f64>().ok() } else { units.parse(&text) };
+            let value = if *name == "Angle" { text.trim().trim_end_matches('°').parse::<f64>().ok() } else { self.drawing_length(&text) };
             match value.filter(|v| v.is_finite() && *v > 0.0 && *v <= bimcraft_core::model::MAX_COORD) {
                 Some(v) => values[i] = Some(v),
                 None => {
@@ -793,7 +813,7 @@ impl BimApp {
 
     /// The radius typed for Fillet Arc, when what's typed is one.
     pub(crate) fn typed_radius(&self) -> Option<f64> {
-        let radius = self.session.model.units.parse(&self.typed_length);
+        let radius = self.drawing_length(&self.typed_length);
         radius.filter(|r| r.is_finite() && *r > 0.0 && *r <= bimcraft_core::model::MAX_COORD)
     }
 

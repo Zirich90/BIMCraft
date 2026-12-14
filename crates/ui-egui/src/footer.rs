@@ -18,11 +18,11 @@ use egui::{
 };
 use serde_json::{Value, json};
 
-use crate::graphics::controlled_note;
 use crate::icons::Icon;
 use crate::lang::{t, tf};
 use crate::style::pal;
 use crate::{BimApp, Sheet, Status, small_button};
+use crate::{engineer::directory::Visibility as NetworkVisibility, graphics::controlled_note};
 
 /// What Revit draws round a view that is hiding or isolating for now.
 pub(crate) const FRAME: Color32 = Color32::from_rgb(0, 190, 220);
@@ -30,6 +30,7 @@ pub(crate) const FRAME: Color32 = Color32::from_rgb(0, 190, 220);
 /// What a view hides or reveals for now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Temp {
+    pub(crate) fade_architecture: bool,
     elements: BTreeSet<Id>,
     categories: BTreeSet<String>,
     /// What the view hides for good is drawn instead, in magenta.
@@ -49,6 +50,8 @@ pub(crate) struct Shadow {
     base: Arc<Model>,
     sheet: Sheet,
     temp: Temp,
+    network: Option<NetworkVisibility>,
+    three_d: Option<Id>,
     model: Arc<Model>,
 }
 
@@ -92,7 +95,13 @@ pub(crate) const HIGH_CONTRAST: [u8; 3] = [220, 20, 60];
 
 /// `base` with the graphics of the view `sheet` changed as `temp` says. `three_d` is the 3D view on screen (a camera view
 /// by id, or none for the default `{3D}`).
-fn shadowed(base: &Arc<Model>, sheet: Sheet, three_d: Option<Id>, temp: &Temp) -> Result<Arc<Model>, String> {
+fn shadowed(
+    base: &Arc<Model>,
+    sheet: Sheet,
+    three_d: Option<Id>,
+    temp: &Temp,
+    network: Option<&NetworkVisibility>,
+) -> Result<Arc<Model>, String> {
     let (view, id) = match sheet {
         // A dependent view hides what its parent does.
         Sheet::Plan(l) | Sheet::Ceiling(l) => {
@@ -104,13 +113,18 @@ fn shadowed(base: &Arc<Model>, sheet: Sheet, three_d: Option<Id>, temp: &Temp) -
         Sheet::Paper(_) | Sheet::Schedule(_) | Sheet::Table(_) | Sheet::Family(..) => return Ok(Arc::clone(base)),
     };
     let drawn = |id: &Id| base.elements.get(id).is_some_and(|e| graphics::drawn(e.category()));
-    let mut p = json!({
-        "view": view,
-        "hide_elements": temp.elements.iter().copied().filter(drawn).collect::<Vec<_>>(),
-    });
+    let mut hidden: BTreeSet<Id> = temp.elements.iter().copied().filter(drawn).collect();
+    if let Some(network) = network {
+        hidden.extend(base.elements.keys().copied().filter(|id| drawn(id) && network.hides(*id)));
+    }
+    let mut p = json!({"view": view, "hide_elements": hidden});
     // An empty list is still asking for categories, which a view template that controls them refuses.
     if !temp.categories.is_empty() {
         p["hide"] = json!(temp.categories);
+    }
+    if temp.fade_architecture && sheet == Sheet::View3D {
+        p["categories"] =
+            json!({"walls":{"transparency":75},"floors":{"transparency":75},"roofs":{"transparency":75},"ceilings":{"transparency":75}});
     }
     if temp.reveal
         && let Some(own) = id.and_then(|id| graphics::graphics_of(base, id))
@@ -130,13 +144,14 @@ fn shadowed(base: &Arc<Model>, sheet: Sheet, three_d: Option<Id>, temp: &Temp) -
         if !cats.is_empty() {
             p["show"] = json!(cats);
         }
-        p["show_elements"] = json!(els);
+        // The dispatcher is another temporary layer, including over Reveal Hidden Elements.
+        p["show_elements"] = json!(els.iter().copied().filter(|id| network.is_none_or(|n| !n.hides(*id))).collect::<Vec<_>>());
         p["elements"] =
             els.iter().copied().chain(by_category).map(|i| (i.to_string(), paint.clone())).collect::<serde_json::Map<_, _>>().into();
     }
     let mut s = Session::new();
     s.reset((**base).clone(), None);
-    if temp.hides() || temp.reveal {
+    if temp.hides() || temp.reveal || temp.fade_architecture || network.is_some() {
         s.execute("graphics", &p)?;
     }
     if let Some((min, max)) = temp.section_box {
@@ -151,26 +166,53 @@ impl BimApp {
         self.temporary.get(&self.sheet)
     }
 
+    pub(crate) fn issue_target_temporarily_hidden(&self, id: Id) -> bool {
+        self.temporary().is_some_and(|temp| {
+            temp.elements.contains(&id)
+                || self.session.model.elements.get(id).is_some_and(|e| {
+                    let category = graphics::category_of(&self.session.model, e);
+                    temp.categories.contains(category)
+                        || (graphics::COMPONENTS.contains(&category) && temp.categories.contains(graphics::COMPONENT))
+                })
+        })
+    }
+
+    pub(crate) fn reveal_issue_hidden(&mut self) {
+        self.temporary.entry(self.sheet).or_default().reveal = true;
+    }
+
     /// The model the active view draws: the project's, but for what it hides or reveals for now. A setting the project's
     /// graphics refuse (categories that follow a view template) ends it, and says why.
     pub(crate) fn view_model(&mut self) -> Arc<Model> {
         let base = self.linked_model();
-        let Some(temp) = self.temporary().filter(|t| t.hides() || t.reveal || t.section_box.is_some()).cloned() else { return base };
+        let network = self.network_view().and_then(|n| n.visibility.clone());
+        let temp = self.temporary().filter(|t| t.hides() || t.reveal || t.fade_architecture || t.section_box.is_some());
+        if temp.is_none() && network.is_none() {
+            return base;
+        }
+        let temp = temp.cloned().unwrap_or_default();
+        let three_d = (self.sheet == Sheet::View3D).then(|| self.active_3d()).flatten();
         if let Some(s) = &self.shadow
             && s.sheet == self.sheet
+            && s.three_d == three_d
             && s.temp == temp
+            && s.network == network
             && Arc::ptr_eq(&s.base, &base)
         {
             return Arc::clone(&s.model);
         }
-        match shadowed(&base, self.sheet, self.active_3d(), &temp) {
+        match shadowed(&base, self.sheet, three_d, &temp, network.as_ref()) {
             Ok(model) => {
-                self.shadow = Some(Shadow { base, sheet: self.sheet, temp, model: Arc::clone(&model) });
+                self.shadow = Some(Shadow { base, sheet: self.sheet, three_d, temp, network, model: Arc::clone(&model) });
                 model
             }
             Err(e) => {
-                self.temporary.remove(&self.sheet);
                 self.status = Status { text: e, error: true };
+                if network.is_some() {
+                    self.network_view.visibility = None;
+                    return self.view_model();
+                }
+                self.temporary.remove(&self.sheet);
                 base
             }
         }
@@ -178,7 +220,7 @@ impl BimApp {
 
     /// The project with what its links build, which its views draw and snap to; the project itself where it links nothing.
     /// Made again only when the project changes.
-    fn linked_model(&mut self) -> Arc<Model> {
+    pub(crate) fn linked_model(&mut self) -> Arc<Model> {
         let model = Arc::clone(&self.session.model);
         if let Some((from, seen)) = &self.seen
             && Arc::ptr_eq(from, &model)
@@ -279,7 +321,7 @@ impl BimApp {
     }
 
     /// The Scale and Detail Level menus of a plan, a ceiling plan, a section or an elevation, `view`: what the view keeps.
-    fn scale_and_detail(&mut self, ui: &mut Ui, view: &Value) {
+    pub(crate) fn scale_and_detail(&mut self, ui: &mut Ui, view: &Value) {
         let now = self.graphics_shown();
         let units = self.session.model.units;
         let n_now = now.scale_n(units);
@@ -496,7 +538,7 @@ impl BimApp {
                             self.toggle_scan_contrast();
                         }
                     }
-                    if temp.hides() || temp.reveal {
+                    if temp.hides() || temp.reveal || temp.fade_architecture {
                         ui.add_space(8.0);
                         let note = if temp.reveal && !temp.hides() { msg!("Revealing hidden elements") } else { "Temporary Hide/Isolate" };
                         ui.label(RichText::new(tf("{} (HR resets)", &[t(note)])).color(FRAME));
@@ -535,7 +577,7 @@ impl BimApp {
 
     /// The cyan frame round a view that hides, isolates or reveals for now, as Revit draws.
     pub(crate) fn temp_frame(&self, ui: &Ui) {
-        if self.temporary().is_some_and(|t| t.hides() || t.reveal) {
+        if self.temporary().is_some_and(|t| t.hides() || t.reveal) || self.network_view().is_some_and(|n| n.visibility.is_some()) {
             ui.painter().rect_stroke(self.view_rect.shrink(1.5), 0.0, Stroke::new(3.0, FRAME), StrokeKind::Inside);
         }
     }

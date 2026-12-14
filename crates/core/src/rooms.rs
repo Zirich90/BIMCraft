@@ -155,7 +155,8 @@ impl<'a> Rooms<'a> {
     pub fn room_holding(&self, level: Guid, [x, y, z]: [f64; 3]) -> Option<Id> {
         let rooms = self.placed(level);
         let within = |r: &Room| {
-            let (bottom, top) = self.m.room_span(r);
+            let bottom = self.m.room_span(r).0;
+            let top = self.m.room_top_plane(r).at(P2(x, y));
             bottom - TOL <= z && z <= top + TOL
         };
         rooms.iter().find(|(id, r)| within(r) && self.cached_region(*id, r).is_some_and(|g| region_holds(&g, P2(x, y)))).map(|(id, _)| *id)

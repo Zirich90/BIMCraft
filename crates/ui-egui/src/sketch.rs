@@ -3,6 +3,8 @@
 //! (`bimcraft_core::sketch`) or names what's wrong; the lines it names are drawn in the error colour until the sketch
 //! changes. A line the element kept from its last sketch keeps its id and GUID; a new one gets them at Finish.
 
+pub(crate) mod zone;
+
 use bimcraft_i18n::msg;
 
 use std::collections::BTreeSet;
@@ -56,9 +58,13 @@ pub enum Drag {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sketch {
     pub of: Of,
+    pub(crate) zone: Option<zone::Draft>,
     pub lines: Vec<SketchLine>,
     pub picked: BTreeSet<usize>,
     pub wrong: Vec<usize>,
+    // Focus exposes all vertices of the edited floor, without selecting any lines for deletion.
+    direct_grips: bool,
+    issues: Vec<Problem>,
     pub drag: Option<Drag>,
     /// A new region's type and its boundary's line style (none, invisible), as the Options Bar sets them.
     pub region: (String, Option<String>),
@@ -109,10 +115,13 @@ impl Sketch {
     pub(crate) fn of_form(of: Of, lines: Vec<SketchLine>) -> Sketch {
         Sketch {
             of,
+            zone: None,
             seen: lines.clone(),
             lines,
             picked: BTreeSet::new(),
             wrong: Vec::new(),
+            direct_grips: false,
+            issues: vec![],
             drag: None,
             region: (String::new(), None),
             styled: false,
@@ -145,14 +154,14 @@ impl Sketch {
             .min_by(|a, b| a.2.total_cmp(&b.2))
     }
 
+    fn grip_lines(&self) -> impl Iterator<Item = &SketchLine> {
+        let extra = if self.direct_grips && self.picked.is_empty() { self.lines.as_slice() } else { &[] };
+        self.picked.iter().filter_map(|&i| self.lines.get(i)).chain(extra)
+    }
+
     /// The end of a picked line within `reach` mm of `p`: a grip.
     pub fn grip_at(&self, p: P2, reach: f64) -> Option<P2> {
-        self.picked
-            .iter()
-            .filter_map(|&i| self.lines.get(i))
-            .flat_map(|l| l.curve.handles())
-            .filter(|q| q.dist(p) <= reach)
-            .min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))
+        self.grip_lines().flat_map(|l| l.curve.handles()).filter(|q| q.dist(p) <= reach).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))
     }
 
     /// Every line end at `from` moved to `to`: the lines joined there stay joined.
@@ -161,6 +170,7 @@ impl Sketch {
             l.curve = l.curve.moved(from, to);
         }
         self.wrong.clear();
+        self.issues.clear();
     }
 
     /// The lines a box between pixels `a` and `b` of `view` picks: from the left, those wholly inside; from the right, those
@@ -203,6 +213,7 @@ impl Sketch {
     pub(crate) fn changed(&mut self) {
         self.picked.clear();
         self.wrong.clear();
+        self.issues.clear();
     }
 
     /// Notes the lines if they are not as the last frame saw them: the change is a step Ctrl+Z takes back. True for a change.
@@ -238,22 +249,45 @@ impl Sketch {
         };
         for (i, l) in self.lines.iter().enumerate() {
             let (width, colour) = match () {
+                () if self.direct_grips && self.wrong.contains(&i) => (3.0, canvas_pal().error),
                 () if self.picked.contains(&i) || lit.contains(&i) => (3.0, canvas_pal().accent),
                 () if hovered == Some(i) => (3.0, canvas_pal().hover),
                 () if self.wrong.contains(&i) => (3.0, canvas_pal().error),
                 () => (2.0, SKETCH),
             };
+            if self.direct_grips
+                && let Some(Drag::Grip(from)) = self.drag
+                && l.curve.handles().into_iter().any(|q| q.dist(from) <= TOL)
+            {
+                let original: Vec<_> = l.points().into_iter().map(&at).collect();
+                p.extend(Shape::dashed_line(&original, Stroke::new(1.5, canvas_pal().muted), 5., 4.));
+            }
             let shown = match (self.drag, cursor) {
                 (Some(Drag::Grip(from)), Some(to)) => SketchLine { curve: l.curve.moved(from, to), ..l.clone() },
                 _ => l.clone(),
             };
             p.add(Shape::line(shown.points().into_iter().map(&at).collect(), Stroke::new(width, colour)));
         }
-        for l in self.picked.iter().filter_map(|&i| self.lines.get(i)) {
+        for l in self.grip_lines() {
             for q in l.curve.handles() {
                 let r = Rect::from_center_size(at(moved(q)), vec2(8.0, 8.0));
                 p.rect_filled(r, 0.0, canvas_pal().surface);
                 p.rect_stroke(r, 0.0, Stroke::new(1.5, pal().accent), StrokeKind::Middle);
+            }
+        }
+        for issue in &self.issues {
+            let stroke = Stroke::new(2., canvas_pal().error);
+            match issue {
+                Problem::Open { at: q, .. } => {
+                    p.circle_stroke(at(moved(*q)), 8., stroke);
+                }
+                Problem::Cross { at: q, .. } if self.drag.is_none() => {
+                    let center = at(*q);
+                    let x = vec2(9., 0.);
+                    let y = vec2(0., 9.);
+                    p.add(Shape::closed_line(vec![center - x, center - y, center + x, center + y], stroke));
+                }
+                _ => {}
             }
         }
         if let Some(l) = hovered.and_then(|i| self.lines.get(i).map(|l| (i, l))).map(|(i, l)| (name(l, i), l)) {
@@ -280,7 +314,10 @@ pub fn friendly(problems: &[Problem], lines: &[SketchLine], units: Units) -> Str
         names.join(", ")
     };
     let place = |p: &Problem| match p.at() {
-        Some(q) => tf("{} at x {}, y {}", &[&named(&p.lines()), &units.with_unit(q.0), &units.with_unit(q.1)]),
+        Some(q) => tf(
+            "{} at x {}, y {}",
+            &[&named(&p.lines()), &crate::engineer::localized_length(units, q.0), &crate::engineer::localized_length(units, q.1)],
+        ),
         None => named(&p.lines()),
     };
     let mut out: Vec<String> = Vec::new();
@@ -359,9 +396,12 @@ impl BimApp {
         let plan = self.sheet;
         self.sketch = Some(Sketch {
             of,
+            zone: None,
             lines,
             picked: BTreeSet::new(),
             wrong: Vec::new(),
+            direct_grips: false,
+            issues: vec![],
             drag: None,
             region,
             styled,
@@ -385,7 +425,19 @@ impl BimApp {
             && let Ok(lines) = serde_json::from_value::<Vec<SketchLine>>(r["sketch"].clone())
         {
             self.start_sketch(Of::Edit(id), lines);
+            if self.interface == crate::settings::Interface::Engineer
+                && self.plan_key().is_some()
+                && matches!(self.session.model.elements.get(id), Some(Element::Floor(_)))
+                && let Some(sk) = &mut self.sketch
+            {
+                sk.direct_grips = true;
+                self.tool = Tool::Modify;
+            }
         }
+    }
+
+    pub(crate) fn focus_floor_draft(&self) -> bool {
+        self.sketch.as_ref().is_some_and(|sk| sk.direct_grips)
     }
 
     /// The one element selected, when it has an outline Edit Boundary redraws.
@@ -416,6 +468,9 @@ impl BimApp {
             Err(problems) => {
                 sk.wrong = problems.iter().flat_map(Problem::lines).collect();
                 self.status = Status { text: friendly(&problems, &sk.lines, self.session.model.units), error: true };
+                if sk.direct_grips {
+                    sk.issues = problems;
+                }
                 return;
             }
         };
@@ -445,45 +500,61 @@ impl BimApp {
             }
             return;
         }
-        let (id, p) = match sk.of {
-            Of::Floor(level) => {
-                ("floor", self.typed("floor", json!({"level": level, "structural": self.floor_structural, "sketch": lines})))
+        let (id, p) = if let Some(draft) = &sk.zone {
+            let Some(region) = region else { return };
+            if !region.holes.is_empty() {
+                self.status =
+                    Status { text: t(msg!("A fire zone needs one outline. Use room exclusions for holes.")).to_string(), error: true };
+                return;
             }
-            Of::Ceiling(level) => {
-                let mut p = self.typed("ceiling", json!({"level": level, "sketch": lines}));
-                if let Some(offset) = m.units.parse(&self.ceiling_height) {
-                    p["offset"] = json!(offset);
+            let Some(params) = draft.params(m, sk.of, region.outer) else {
+                self.status = Status { text: t(msg!("Enter a valid base offset and a positive height.")).to_string(), error: true };
+                return;
+            };
+            ("fire_zone", params)
+        } else {
+            match sk.of {
+                Of::Floor(level) => {
+                    ("floor", self.typed("floor", json!({"level": level, "structural": self.floor_structural, "sketch": lines})))
                 }
-                ("ceiling", p)
-            }
-            Of::Roof(level) => {
-                let on = m.level_above(level).unwrap_or(m.guid(level));
-                let slope = number(&self.roof_slope).unwrap_or(30.0);
-                ("roof", self.typed("roof", json!({"level": on, "slope": slope, "sketch": lines})))
-            }
-            Of::Shaft(level) => ("shaft", json!({"level": level, "sketch": lines})),
-            Of::FireZone(level, kind) => {
-                let Some(region) = region else { return };
-                if !region.holes.is_empty() {
-                    self.status =
-                        Status { text: t(msg!("A fire zone needs one outline. Use room exclusions for holes.")).to_string(), error: true };
-                    return;
+                Of::Ceiling(level) => {
+                    let mut p = self.typed("ceiling", json!({"level": level, "sketch": lines}));
+                    if let Some(offset) = m.units.parse(&self.ceiling_height) {
+                        p["offset"] = json!(offset);
+                    }
+                    ("ceiling", p)
                 }
-                let label = match kind {
-                    bimcraft_core::model::FireZoneKind::Detection => msg!("Detection Zone"),
-                    bimcraft_core::model::FireZoneKind::Notification => msg!("Notification Zone"),
-                };
-                let height =
-                    m.level_above(level).map_or(bimcraft_core::model::DEFAULT_HEIGHT, |above| m.elevation(above) - m.elevation(level));
-                let name = format!("{} {}", t(label), m.rare("fire_zone").len() + 1);
-                ("fire_zone", json!({"zone":{"name":name,"kind":kind,"level":level,"height":height,"boundary":region.outer}}))
+                Of::Roof(level) => {
+                    let on = m.level_above(level).unwrap_or(m.guid(level));
+                    let slope = number(&self.roof_slope).unwrap_or(30.0);
+                    ("roof", self.typed("roof", json!({"level": on, "slope": slope, "sketch": lines})))
+                }
+                Of::Shaft(level) => ("shaft", json!({"level": level, "sketch": lines})),
+                Of::FireZone(level, kind) => {
+                    let Some(region) = region else { return };
+                    if !region.holes.is_empty() {
+                        self.status = Status {
+                            text: t(msg!("A fire zone needs one outline. Use room exclusions for holes.")).to_string(),
+                            error: true,
+                        };
+                        return;
+                    }
+                    let label = match kind {
+                        bimcraft_core::model::FireZoneKind::Detection => msg!("Detection Zone"),
+                        bimcraft_core::model::FireZoneKind::Notification => msg!("Notification Zone"),
+                    };
+                    let height =
+                        m.level_above(level).map_or(bimcraft_core::model::DEFAULT_HEIGHT, |above| m.elevation(above) - m.elevation(level));
+                    let name = format!("{} {}", t(label), m.rare("fire_zone").len() + 1);
+                    ("fire_zone", json!({"zone":{"name":name,"kind":kind,"level":level,"height":height,"boundary":region.outer}}))
+                }
+                Of::Region { view, .. } => {
+                    ("filled_region", json!({"view": view, "sketch": lines, "type": sk.region.0, "line_style": sk.region.1}))
+                }
+                Of::Edit(id) => ("edit_boundary", json!({"id": id, "sketch": lines})),
+                // A family's form is the family document's to finish (`editor/sketch.rs`), never the project's.
+                Of::Form { .. } => return,
             }
-            Of::Region { view, .. } => {
-                ("filled_region", json!({"view": view, "sketch": lines, "type": sk.region.0, "line_style": sk.region.1}))
-            }
-            Of::Edit(id) => ("edit_boundary", json!({"id": id, "sketch": lines})),
-            // A family's form is the family document's to finish (`editor/sketch.rs`), never the project's.
-            Of::Form { .. } => return,
         };
         // Solved, it may still be refused for what it makes (a shaft with a hole): the command says why.
         if let Some(made) = self.run(id, p) {
@@ -497,7 +568,9 @@ impl BimApp {
 
     /// Cancel Edit Mode: the lines dropped, the model as it was.
     pub(crate) fn cancel_sketch(&mut self) {
-        let edited = match self.sketch.take() {
+        let sketch = self.sketch.take();
+        let origin = sketch.as_ref().and_then(|sk| sk.zone.as_ref().map(|zone| zone.origin));
+        let edited = match sketch {
             Some(Sketch { of: Of::Edit(id), .. }) => Some(id),
             _ => None,
         };
@@ -505,6 +578,9 @@ impl BimApp {
         self.status = Status::default();
         self.forget_picks();
         self.selection = edited.into_iter().collect();
+        if let Some(origin) = origin.filter(|&origin| origin != self.sheet) {
+            self.open_sheet(origin);
+        }
     }
 
     /// Once a frame while sketching: the changes made to the lines are steps for Ctrl+Z, and the places of lines picked for
@@ -517,6 +593,9 @@ impl BimApp {
         let keep_trim = matches!(self.tool, Tool::TrimTo { many: true, .. })
             && self.drawing.trim.is_some_and(|(i, _)| sk.lines.get(i).is_some() && sk.lines.get(i) == sk.seen.get(i));
         if sk.track() {
+            if sk.zone.is_some() || sk.direct_grips {
+                self.status = Status::default();
+            }
             self.drawing.fillet.retain(|(l, _)| matches!(l, draw::Picked::Element(_)));
             if !keep_trim {
                 self.drawing.trim = None;
@@ -564,6 +643,9 @@ impl BimApp {
         if let Some(sk) = &mut self.sketch
             && sk.undo()
         {
+            if sk.direct_grips {
+                self.status = Status::default();
+            }
             self.drawing.fillet.retain(|(l, _)| matches!(l, draw::Picked::Element(_)));
             self.drawing.trim = None;
             self.drawing.align_reference = None;

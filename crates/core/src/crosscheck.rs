@@ -169,7 +169,7 @@ pub fn ours(m: &Model) -> Vec<Row> {
                 // Its volume as Revit's: its area up its unbounded height, while nothing lower (a ceiling) bounds it.
                 let height = m.room_height(r);
                 rows.push(Row::new("room", id, "height_m", height / 1e3));
-                rows.push(Row::new("room", id, "volume_m3", region.as_ref().map_or(0.0, |r| r.area() * height / 1e9)));
+                rows.push(Row::new("room", id, "volume_m3", region.as_ref().map_or(0.0, |g| m.room_volume(r, g) / 1e9)));
             }
             Element::Wall(w) => {
                 rows.push(Row::new("wall", id, "length_m", centre_line(m, w).3 / 1e3));

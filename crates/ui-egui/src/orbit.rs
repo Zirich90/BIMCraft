@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use bimcraft_i18n::msg;
 
+use crate::engineer::grips3d;
 use bimcraft_core::dims3d;
 use bimcraft_core::geom::{self, P2};
 use bimcraft_core::graphics::{Look, VisualStyle};
@@ -75,12 +76,13 @@ struct SceneJob {
     height: u32,
     lens: Option<f64>,
     card: bool,
+    fit: bool,
 }
 
 struct SceneDone {
     model: Arc<Model>,
     scene: Arc<Scene>,
-    fitted: Camera,
+    fitted: Option<Camera>,
     mesh: Option<Result<Arc<Mesh>, String>>,
 }
 
@@ -94,7 +96,8 @@ fn build_scene(job: SceneJob, cancel: &crate::view_worker::Cancel) -> Option<Sce
         return None;
     }
     let look = Look::of_3d(&job.model);
-    let fitted = scene.fit_from(Camera { lens: job.lens, ..scene.fit_in(AZIMUTH, ELEVATION, job.width, job.height, &look) }, &look);
+    let fitted =
+        job.fit.then(|| scene.fit_from(Camera { lens: job.lens, ..scene.fit_in(AZIMUTH, ELEVATION, job.width, job.height, &look) }, &look));
     if cancel.cancelled() {
         return None;
     }
@@ -229,6 +232,7 @@ const WAIT_FADE: u8 = 150;
 /// What the hand, the wheel and the navigation triad did over a 3D view in a frame, read as the frame begins.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Input {
+    right_orbit: bool,
     /// Where the view is, in points, and the pixels a point holds; the picture's size, pixels.
     pub(crate) rect: Rect,
     pub(crate) ppp: f32,
@@ -272,7 +276,20 @@ impl Input {
         });
         let motion = device.filter(|_| focused);
         let wheel = if motion.is_some() { 0.0 } else { wheel };
-        Input { rect, ppp, size: (side(rect.width()), side(rect.height())), hover, wheel, pinch, shift, latest, asked, motion, frame }
+        Input {
+            right_orbit: false,
+            rect,
+            ppp,
+            size: (side(rect.width()), side(rect.height())),
+            hover,
+            wheel,
+            pinch,
+            shift,
+            latest,
+            asked,
+            motion,
+            frame,
+        }
     }
 
     /// Screen point `p` as a pixel of the picture.
@@ -317,8 +334,15 @@ fn card_failed(e: &str) -> Status {
     crate::updates::failed(crate::lang::tf("The graphics card couldn't draw the 3D view ({}): it is drawn on the processor", &[e]))
 }
 
+struct EquipmentCoverageOverlay {
+    model: Arc<Model>,
+    selection: Option<Vec<Id>>,
+    outlines: Vec<bimcraft_core::low_voltage::coverage::EquipmentCoverage>,
+}
+
 /// The 3D view between frames.
 pub struct Orbit {
+    focus_space: crate::engineer::space::Space,
     /// `None` until the view first shows, which fits it to the model.
     pub(crate) camera: Option<Camera>,
     /// Where the view showed last, in points, and the pixels a point holds.
@@ -379,7 +403,8 @@ pub struct Orbit {
     /// means the camera changed elsewhere (dragged on a plan, a command, undo), so the picture stands from the model anew.
     pub(crate) built: Option<(Id, ViewCamera, Option<f64>)>,
     /// Each room's solid as the model shown last has it: its outline, bottom and top. Found once for each model.
-    rooms: Option<(Arc<Model>, std::collections::BTreeMap<Id, RoomSolid>)>,
+    rooms: Option<(Arc<Model>, std::collections::BTreeMap<Id, RoomOverlay>)>,
+    equipment_coverage: Option<EquipmentCoverageOverlay>,
     /// The last point a drawing tool clicked here, in plan, and the plane it went on: a wall chain under way stays on it, and
     /// a run's end falls back to it where nothing is under the cursor.
     plane: Option<(P2, CursorPlane)>,
@@ -420,11 +445,19 @@ pub struct Orbit {
 static NEXT_SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A room as the 3D view draws it: its outline in plan (an unbounded one's square), swept from `bottom` to `top`.
-type RoomSolid = (Vec<P2>, f64, f64);
+type RoomSolid = (Vec<P2>, f64, bimcraft_core::walls::Plane);
+
+struct RoomOverlay {
+    center: P2,
+    solid: RoomSolid,
+    caption: bimcraft_core::render::Drawing,
+    caption_bounds: Rect,
+}
 
 impl Default for Orbit {
     fn default() -> Orbit {
         Orbit {
+            focus_space: Default::default(),
             camera: None,
             rect: Rect::ZERO,
             ppp: 1.0,
@@ -460,6 +493,7 @@ impl Default for Orbit {
             lift: None,
             built: None,
             rooms: None,
+            equipment_coverage: None,
             plane: None,
             wall_base: None,
             triad: Default::default(),
@@ -545,6 +579,26 @@ fn corner_point(model: &Model, scene: &Scene, a: P3, hit_a: &SurfaceHit, b: P3, 
         }
     }
     Some(corner)
+}
+
+/// A manual cable begun on a straight wall face keeps within a wall's breadth of it: a later end nearer the face than that is
+/// pulled back onto it at the height it was pointed at, so the segment runs tangent to the wall. Coplanar points, and other
+/// surfaces, keep the point as drawn.
+fn wall_tangent(model: &Model, start: &SurfaceHit, end: P3) -> Option<P3> {
+    if !matches!(start.face, "interior" | "exterior") {
+        return None;
+    }
+    let Element::Wall(w) = model.elements.get(start.host)? else { return None };
+    if w.arc.abs() > 1e-9 {
+        return None;
+    }
+    onto_face(start.point, start.normal, model.thickness(w), end)
+}
+
+/// `end` pulled onto the plane through `on` with normal `n`, when it lies no farther than `reach` from it.
+fn onto_face(on: P3, n: P3, reach: f64, end: P3) -> Option<P3> {
+    let off = dot(n, end) - dot(n, on);
+    (off.abs() <= reach).then(|| sub(end, mul(n, off)))
 }
 
 /// What the Aligned Dimension tool picks at pixel `at` of the 3D view through `cam` (`ppp` pixels a point): a corner seen within
@@ -672,11 +726,11 @@ fn base_point(tool: &Tool) -> Option<P2> {
 fn room_solid(p: &egui::Painter, (outline, bottom, top): &RoomSolid, selected: bool, screen: &dyn Fn(P3) -> Pos2) {
     let (bottom, top) = (*bottom, *top);
     let n = outline.len();
-    if n < 3 || top.partial_cmp(&bottom) != Some(std::cmp::Ordering::Greater) {
+    if n < 3 {
         return;
     }
     let low: Vec<Pos2> = outline.iter().map(|q| screen([q.0, q.1, bottom])).collect();
-    let high: Vec<Pos2> = outline.iter().map(|q| screen([q.0, q.1, top])).collect();
+    let high: Vec<Pos2> = outline.iter().map(|q| screen([q.0, q.1, top.at(*q)])).collect();
     if low.iter().chain(&high).any(|q| !q.is_finite()) {
         return;
     }
@@ -728,10 +782,16 @@ fn equipment_pose(model: &Model, mut component: Component, hit: &SurfaceHit, by_
         component.angle = nx.atan2(-ny).to_degrees();
     }
     // A wall face in bottom-edge mode stands the equipment's bottom at the clicked height; floors and ceilings keep their contact.
+    let contact_height = model.component_contact_height(&component, hit.face);
     let local_z = if by_bottom && matches!(hit.face, "interior" | "exterior") {
-        model.component_local_pieces(&component).iter().map(|piece| piece.bottom).min_by(f64::total_cmp).unwrap_or_default()
+        if model.component_placement(&component).upright {
+            model.component_local_pieces(&component).iter().map(|piece| piece.bottom).min_by(f64::total_cmp).unwrap_or_default()
+        } else {
+            let level = model.elevation(component.level) + component.offset;
+            model.component_pieces(&component).iter().map(|piece| piece.bottom - level).min_by(f64::total_cmp).unwrap_or(contact_height)
+        }
     } else {
-        model.component_contact_height(&component, hit.face)
+        contact_height
     };
     component.offset = micron(hit.point[2] - model.elevation(component.level) - local_z);
     component
@@ -1014,6 +1074,7 @@ impl Orbit {
                     height,
                     lens,
                     card: needs_mesh,
+                    fit: self.camera.is_none(),
                 };
                 if !current {
                     self.last = self.scene.take().or_else(|| self.last.take());
@@ -1026,7 +1087,7 @@ impl Orbit {
                     self.fit_from = None;
                 }
                 self.loading_error = None;
-                self.fitting = true;
+                self.fitting = job.fit;
                 if self.hold_build {
                 } else if cfg!(test) {
                     if let Some(done) = build_scene(job, &crate::view_worker::Cancel::default()) {
@@ -1058,9 +1119,11 @@ impl Orbit {
 
     /// What the worker made for a model, in place: its scene, its mesh if it made one, and its fitted camera if the view has none.
     fn install(&mut self, done: SceneDone) {
-        if self.camera.is_none() {
-            self.camera = Some(done.fitted);
-            self.fitted = Some((done.fitted.width, done.fitted.height));
+        if self.camera.is_none()
+            && let Some(fitted) = done.fitted
+        {
+            self.camera = Some(fitted);
+            self.fitted = Some((fitted.width, fitted.height));
         }
         if let Some(mesh) = done.mesh {
             self.mesh = Some((Arc::clone(&done.model), mesh));
@@ -1183,10 +1246,11 @@ impl Orbit {
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         {
             let primary = response.dragged_by(PointerButton::Primary);
+            let turn = input.right_orbit && response.dragged_by(PointerButton::Secondary);
             if primary && boxes {
                 self.select = Some(origin);
-            } else if (primary && self.hand_orbits) || response.dragged_by(PointerButton::Middle) {
-                let orbit = (primary && self.hand_orbits) || input.shift;
+            } else if turn || (primary && self.hand_orbits) || response.dragged_by(PointerButton::Middle) {
+                let orbit = turn || (primary && self.hand_orbits) || input.shift;
                 let pivot = orbit.then(|| self.picker.as_ref()?.surface(scene, &cam, input.px(origin))).flatten().map(|s| s.at);
                 self.drag = Some((orbit, origin, pivot));
                 self.before = Some(cam);
@@ -1610,8 +1674,16 @@ impl BimApp {
         // has focus; a 3D view drawn beside the active one it leaves alone, as the hand does.
         let nav_corner = self.nav_corner(rect);
         let device = self.space_mouse.as_ref().and_then(crate::spacemouse::SpaceMouse::motion).filter(|_| !self.passive);
-        let input = self.orbit.input(ui, rect, &response, nav_corner, device);
+        let focus = self.interface == crate::settings::Interface::Engineer;
+        let faded = focus && self.temporary().is_some_and(|t| t.fade_architecture);
+        if focus && response.double_clicked_by(PointerButton::Middle) {
+            self.home3d();
+        }
+        let mut input = self.orbit.input(ui, rect, &response, nav_corner, device);
+        input.right_orbit = focus;
         let Input { ppp, size: (w, h), hover, wheel, pinch, shift, latest, asked, .. } = input;
+        let precise = focus && crate::engineer::precision::active(ui.ctx());
+        let hover = hover.filter(|_| !precise);
         let px = |p: Pos2| input.px(p);
         let model = self.view_model();
         // Place on Face: the Component tool placing a work plane-based family on the face clicked.
@@ -1629,7 +1701,12 @@ impl BimApp {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
+                rack: None,
+                rack_rating: None,
+                patch_cord_mm: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
                 adaptive: None,
                 host: None,
                 panel: None,
@@ -1640,6 +1717,7 @@ impl BimApp {
         let work_axis = self.work_axis;
         let free_run = self.free_run_3d && matches!(self.tool, Tool::Run("wire" | "cablecarrier", _));
         let free_start = self.free_run_start.clone();
+        let wire_system = self.wire_system.filter(|_| matches!(self.tool, Tool::Run("wire", _)));
         let free_type = match self.tool {
             Tool::Run(category, _) if free_run => self.types.get(category).cloned(),
             _ => None,
@@ -1727,6 +1805,29 @@ impl BimApp {
         // Site's points the view shows, and which is selected: read before the view's state is borrowed.
         let shown_points = self.points_in_3d();
         let lit_ids = self.selection.clone();
+        let graphics = self.graphics_shown();
+        let coverage_on = graphics.detector_coverage;
+        let ground_z = self.placement_level().map_or(0., |id| model.elevation(id));
+        // Shift stands a new placement at its normative height, as the click does; the preview shows that height too.
+        let shift_normative = if click_modifiers(ui).shift {
+            equipment.as_ref().and_then(|c| self.normative_placement_offset(&model, c.level))
+        } else {
+            None
+        };
+        let fault_inks = self.fault_inks();
+        let fault_active = fault_inks.is_some();
+        let network_tints: Vec<_> = if let Some(inks) = fault_inks {
+            inks.iter().map(|(&id, &ink)| (id, rgb(ink))).collect()
+        } else {
+            self.network_highlight()
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|id| !selection.contains(id) && trim_first != Some(*id) && shaped != Some(*id))
+                .map(|id| (id, rgb(crate::engineer::directory::HIGHLIGHT)))
+                .collect()
+        };
+        let tee_source = self.tee_source().map(str::to_owned);
         let o = &mut self.orbit;
         (o.rect, o.ppp) = (rect, ppp);
         // The camera changed elsewhere than by the hand in this view (dragged on a plan, a command, undo): the picture stands
@@ -1843,11 +1944,21 @@ impl BimApp {
             &[id] if modify && !lifting && sketch_z.is_none() => Some(id),
             _ => None,
         };
-        let own_handles = single.map(|id| handles::of(&model, id)).unwrap_or_default();
+        let mut own_handles = single.map(|id| handles::of(&model, id)).unwrap_or_default();
+        let spatial = focus
+            && single.is_some_and(|id| matches!(self.session.model.elements.get(id), Some(Element::Wire(_) | Element::CableCarrier(_))));
+        if spatial && let Some(id) = single {
+            own_handles = grips3d::grips(&self.session.model, id);
+        }
+        let shift_handle = |h: Handle| if spatial && h.vertical() { vec2(24., -28.) } else { egui::Vec2::ZERO };
         let handle_at = |cam: &Camera, at: Pos2| {
-            own_handles.iter().find(|(_, q)| on_screen(cam, rect, ppp, *q).distance(at) <= crate::section_box::GRIP + 2.0).copied()
+            own_handles
+                .iter()
+                .find(|(h, q)| (on_screen(cam, rect, ppp, *q) + shift_handle(*h)).distance(at) <= crate::section_box::GRIP + 2.0)
+                .copied()
         };
         if let Some(id) = single
+            && !(spatial && shift)
             && o.grip.is_none()
             && o.boxing.is_none()
             && !held
@@ -1857,7 +1968,7 @@ impl BimApp {
         {
             o.handle = Some((id, h, q, origin));
         }
-        if !o.handle.is_some_and(|(id, ..)| Some(id) == single) {
+        if !o.handle.is_some_and(|(id, ..)| Some(id) == single) || spatial && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             o.handle = None;
         }
         // Where the held handle is now: an arrow at its height, up or down its plumb line and on a level within a few pixels; the
@@ -1877,12 +1988,27 @@ impl BimApp {
             }),
             _ => None,
         };
+        let snap = if spatial && ui.input(|i| i.modifiers.ctrl) {
+            o.handle.zip(latest).and_then(|((id, h, q, _), at)| {
+                let (x, y) = px(at);
+                let hit = o.picker.as_ref()?.at(&cam, x, y)?;
+                grips3d::snap(&model, id, h, q, &scene.surface_at(hit.id, &cam, (x, y))?)
+            })
+        } else {
+            None
+        };
+        let held_to = snap.map(|(to, z, _)| (to, z)).or(held_to);
+        let spatial_edit = o
+            .handle
+            .zip(held_to)
+            .filter(|_| spatial)
+            .and_then(|((id, h, q, _), (to, z))| grips3d::edit(&self.session.model, id, h, q, to, z));
         let mut handled = None;
         if response.drag_stopped()
             && let (Some((id, h, ..)), Some((to, z))) = (o.handle.take(), held_to)
             && !self.canvas.quick()
         {
-            handled = handles::command(&model, id, h, to, z);
+            handled = if spatial { spatial_edit.clone() } else { handles::command(&model, id, h, to, z) };
         }
         o.hot_handle = if o.grip.is_none() && o.boxing.is_none() && o.drag.is_none() && o.handle.is_none() {
             hover.and_then(|at| handle_at(&cam, at)).map(|(h, _)| h)
@@ -2001,6 +2127,7 @@ impl BimApp {
                     && o.drag.is_none()
                     && o.hot_grip.is_none()
                     && o.hot_handle.is_none()
+                    && !(spatial && o.handle.is_some())
                     && sketch_z.is_none()
                     && !picking
             })
@@ -2010,12 +2137,14 @@ impl BimApp {
             .filter(|id| !attaching || attach_target(&model, *id))
             .filter(|id| !trimming || model.wall(*id).is_some());
         // The floor or roof being shaped is drawn as it is, not in the selection's colour: edit mode's marks are what's lit.
-        let tints: Vec<(Id, Rgb)> = selection
+        let fault_marked = |id| fault_active && network_tints.binary_search_by_key(&id, |(id, _)| *id).is_ok();
+        let mut tints: Vec<(Id, Rgb)> = selection
             .iter()
             .chain(trim_first.iter())
-            .filter(|id| Some(**id) != shaped)
+            .filter(|id| Some(**id) != shaped && !fault_marked(**id))
             .map(|id| (*id, rgb(canvas_pal().accent)))
-            .chain(hovered.filter(|id| !selection.contains(id)).map(|id| (id, rgb(canvas_pal().hover))))
+            .chain(hovered.filter(|id| !selection.contains(id) && !fault_marked(*id)).map(|id| (id, rgb(canvas_pal().hover))))
+            .chain(network_tints.iter().copied().filter(|(id, _)| fault_active || Some(*id) != hovered))
             .collect();
         // The work plane and its patch, drawn into the picture so what stands in front of them hides them: the plane while it's
         // being set, shown (Show) or a new outline is sketched on it; the patch in Modify, lit while the pointer is on it where
@@ -2038,7 +2167,13 @@ impl BimApp {
         let on_patch =
             |picker: &Option<Picker>, at: Pos2| patch.is_some_and(|ring| crate::workplane::on_patch(&ring, at)) && patch_seen(picker, at);
         let patch_lit = hover.is_some_and(|at| on_patch(&o.picker, at));
-        let plane_marks = crate::workplane::marks(m, &cam, ppp, planed, new_sketch.map(Frame::from), patch.is_some(), patch_lit);
+        let mut plane_marks = crate::workplane::marks(m, &cam, ppp, planed, new_sketch.map(Frame::from), patch.is_some(), patch_lit);
+        if focus {
+            o.focus_space.refresh(&model, &mut tints);
+            if !planed && let Some(grid) = crate::engineer::space::ground(graphics.background_grid, &cam, ground_z - 1.) {
+                plane_marks.insert(0, grid);
+            }
+        }
         // What the section box cuts, filled (Settings > Performance), once the worker has cut it: hollow meanwhile.
         let cut_now = reboxed.or(boxed).filter(|_| self.cut_fills_3d && look3.style() != VisualStyle::Wireframe);
         let caps = cut_now.and_then(|cut| o.caps_for(ui.ctx(), &model, cut));
@@ -2047,6 +2182,19 @@ impl BimApp {
         let shot = Shown { model: &model, scene, cam, tints: &tints, marks: &plane_marks, dragged: reboxed, cut: boxed, caps };
         if let Some(status) = o.paint(ui.ctx(), &p, &mut self.card, mesh.as_ref(), shot) {
             self.status = status;
+        }
+        if focus {
+            if cam.lens.is_none() && reboxed.or(boxed).is_none() {
+                o.focus_space.ink(&p, &model, &look3, &cam, &tints, |at| surface(&o.picker, &cam, at));
+            }
+            if !graphics.hides("grid") {
+                o.focus_space.axes(&p, &model, &look3, &cam, ground_z, |at| pick(&o.picker, at).is_some());
+            }
+            if let Some((true, _, pivot)) = o.drag {
+                let at = on_screen(&cam, rect, ppp, pivot.unwrap_or(cam.target));
+                p.circle_stroke(at, 6., Stroke::new(1.5, canvas_pal().accent));
+                p.circle_filled(at, 2., canvas_pal().accent);
+            }
         }
         let on_view = |(x, y): (f32, f32)| rect.min + vec2(x / ppp, y / ppp);
         let draw_marks = |marks: &[dims3d::Mark], ink: &dyn Fn(Id, Rgb) -> Color32| {
@@ -2151,20 +2299,88 @@ impl BimApp {
             .default_3d()
             .and_then(|v| bimcraft_core::graphics::graphics_of(&model, v))
             .is_some_and(|g| g.resolved(&model).shows_in_3d("room"));
-        let look = all_rooms.then(|| Look::of_3d(&model));
+        let labels_on = model.low_voltage_graphics.room_labels.model_3d != bimcraft_core::low_voltage::systems::RoomLabel::Hidden;
         if !o.rooms.as_ref().is_some_and(|(m, _)| Arc::ptr_eq(m, &model)) {
             o.rooms = None;
         }
         let solids = &mut o.rooms.get_or_insert_with(|| (Arc::clone(&model), std::collections::BTreeMap::new())).1;
         let selected: std::collections::HashSet<Id> = selection.iter().copied().collect();
-        for (id, e) in model.elements.iter() {
-            let shown = selected.contains(id) || look.as_ref().is_some_and(|l| l.shows(*id));
-            if let (true, bimcraft_core::model::Element::Room(r)) = (shown, e) {
-                let solid = solids.entry(*id).or_insert_with(|| {
-                    let (bottom, top) = model.room_span(r);
-                    (model.room_outline(r).0, bottom, top)
+        let room_geometry = bimcraft_core::rooms::Rooms::new(&model);
+        for id in model.rare("room") {
+            let Some(bimcraft_core::model::Element::Room(r)) = model.elements.get(id) else { continue };
+            let show_solid = selected.contains(&id) || all_rooms && look3.shows(id);
+            if !show_solid && !(labels_on && look3.shows(id)) {
+                continue;
+            }
+            let overlay = solids.entry(id).or_insert_with(|| {
+                let region = room_geometry.bound(r, model.room_area);
+                let area = model.room_caption_area(
+                    region.as_ref().ok().map(|g| g.area()),
+                    matches!(region, Err(bimcraft_core::model::Unbound::Shared(_))),
+                );
+                let center = r.automatic_caption_position(region.as_ref().ok());
+                let outline = region.map_or_else(|_| bimcraft_core::model::unbounded_square(r.point), |region| region.outer);
+                let caption = bimcraft_core::render::Drawing::room_caption_3d(&model, r, &area);
+                let mut caption_bounds = Rect::NOTHING;
+                for (x, y) in caption.prims.iter().flat_map(|prim| prim.points()) {
+                    caption_bounds.extend_with(pos2(x, y));
+                }
+                RoomOverlay { center, solid: (outline, model.room_span(r).0, model.room_top_plane(r)), caption, caption_bounds }
+            });
+            let RoomOverlay { center, solid, caption, caption_bounds } = overlay;
+            if show_solid {
+                room_solid(&p, solid, selected.contains(&id), &|q: P3| on_screen(&cam, rect, ppp, q));
+            }
+            let point = [center.0, center.1, solid.1];
+            let anchor = on_screen(&cam, rect, ppp, point);
+            if labels_on
+                && rect.contains(anchor)
+                && look3.section_box().is_none_or(|(lo, hi)| (0..3).all(|i| (lo[i]..=hi[i]).contains(&point[i])))
+            {
+                if caption_bounds.is_positive() {
+                    p.rect_filled(caption_bounds.translate(anchor.to_vec2()).expand(1.5), 2., Color32::from_white_alpha(212));
+                }
+                for (prim, part) in caption.prims.iter().zip(&caption.parts) {
+                    crate::canvas::paint_prim(
+                        &mut |shape| {
+                            p.add(shape);
+                        },
+                        rect,
+                        crate::canvas::Place { paper: true, ..crate::canvas::Place::at(anchor) },
+                        (prim, Some(id), *part),
+                        &selected,
+                        None,
+                        false,
+                        &mut [].iter(),
+                    );
+                }
+            }
+        }
+        if !coverage_on && selection.is_empty() {
+            o.equipment_coverage = None;
+        } else {
+            let scope = (!coverage_on).then_some(selection.as_slice());
+            if !o
+                .equipment_coverage
+                .as_ref()
+                .is_some_and(|overlay| Arc::ptr_eq(&model, &overlay.model) && overlay.selection.as_deref() == scope)
+            {
+                let outlines = bimcraft_core::low_voltage::coverage::equipment_coverage(&model, |id, _, _| {
+                    look3.shows(id) && (coverage_on || selected.contains(&id))
                 });
-                room_solid(&p, solid, selected.contains(id), &|q: P3| on_screen(&cam, rect, ppp, q));
+                o.equipment_coverage =
+                    Some(EquipmentCoverageOverlay { model: Arc::clone(&model), selection: scope.map(<[Id]>::to_vec), outlines });
+            }
+            for coverage in o.equipment_coverage.iter().flat_map(|overlay| &overlay.outlines) {
+                let z = model.elevation(coverage.level);
+                let ring = coverage
+                    .ring
+                    .iter()
+                    .chain(coverage.ring.first())
+                    .map(|q| on_screen(&cam, rect, ppp, [q.0, q.1, z]))
+                    .collect::<Vec<_>>();
+                let color = if coverage.directional { Color32::from_rgb(50, 115, 155) } else { Color32::from_rgb(180, 65, 50) };
+                p.extend(egui::Shape::dashed_line(&ring, Stroke::new(1.5, color), 8.0, 5.0));
             }
         }
         // The selected level's grips, and its plane as the held one would leave it.
@@ -2184,6 +2400,9 @@ impl BimApp {
         }
         // The section box's frame, as the held grip would leave it.
         let screen = |p: P3| on_screen(&cam, rect, ppp, p);
+        if let Some(preview) = &self.port_route_preview {
+            preview.paint(&p, screen);
+        }
         let move_point = |at, from: Option<P2>, height| {
             cam.on_axis_plane(px(at), work_axis, height).map(|point| {
                 let (x, y) = (point[u], point[v]);
@@ -2200,6 +2419,37 @@ impl BimApp {
             point[v] = p.1;
             point
         };
+        let guides = placement_level
+            .filter(|_| {
+                focus
+                    && work_axis == 2
+                    && !free_run
+                    && !shift
+                    && !constrain
+                    && matches!(self.tool, Tool::Run("wire" | "cablecarrier", _))
+                    && ui.input(|i| i.modifiers.ctrl)
+            })
+            .map(|level| crate::engineer::precision::projected(ui.ctx(), &model, level));
+        let guided = |at, from, height| {
+            let pt = move_point(at, from, height)?;
+            if let Some(axes) = &guides {
+                let reach = SNAP * f64::from(ppp) / cam.scale.max(1e-9);
+                if let Some((point, name)) = crate::engineer::precision::guide(axes, from, pt, reach, &snaps) {
+                    let q = screen(world(point, height));
+                    if q.is_finite() {
+                        p.circle_stroke(q, 5., Stroke::new(1.5, canvas_pal().accent));
+                        crate::canvas::tag(&p, q + vec2(12., -12.), egui::Align2::LEFT_BOTTOM, crate::lang::t(name));
+                    }
+                    return Some(point);
+                }
+            }
+            Some(pt)
+        };
+        if let (Some(_), Tool::Run(_, None), Some(at), Some(level), Some(off)) =
+            (&guides, &self.tool, hover, placement_level, model.units.parse(&self.beam_offset))
+        {
+            guided(at, None, model.elevation(level) + off);
+        }
         let split_point = |at, id, origin: P3| {
             let run = model.elements.get(id)?.run()?;
             if let Some(mount) = &run.mount {
@@ -2222,6 +2472,8 @@ impl BimApp {
             let point = if let Some((start, _)) = free_start.as_ref().filter(|_| shift || constrain) {
                 let axis = (0..3).max_by(|&a, &b| (point[a] - start[a]).abs().total_cmp(&(point[b] - start[b]).abs()))?;
                 std::array::from_fn(|i| if i == axis { point[i] } else { start[i] })
+            } else if let Some(start) = free_start.as_ref().and_then(|(_, hit)| hit.as_ref()) {
+                wall_tangent(&model, start, point).unwrap_or(point)
             } else {
                 point
             };
@@ -2233,6 +2485,9 @@ impl BimApp {
                 "points":[[a[0],a[1]],[b[0],b[1]]],
                 "level":level,"offset":a[2]-base,"end_offset":b[2]-base,"justify":"centre"
             });
+            if let Some(system) = wire_system {
+                params["system"] = json!(system.code());
+            }
             if let Some(type_name) = &free_type {
                 params["type"] = json!(type_name);
             }
@@ -2249,10 +2504,59 @@ impl BimApp {
             }
             params
         };
+        let vertical_run = !free_run && matches!(self.tool, Tool::Run("wire" | "cablecarrier", _)) && work_axis != 2;
+        // Only the cable tool reaches through temporarily faded architecture. Ordinary selection stays on the face.
+        let device_at = |picker: &Option<Picker>, at: Pos2| {
+            let front = pick(picker, at)?.id;
+            if faded
+                && matches!(self.tool, Tool::Run("wire", _))
+                && !vertical_run
+                && !self.run_vertical
+                && model.elements.get(front).is_some_and(|e| matches!(e.category(), "roof" | "ceiling" | "floor" | "wall"))
+            {
+                let (x, y) = px(at);
+                let solid = match picker.as_ref()? {
+                    Picker::Image(i) => i.pick_opaque(x, y),
+                    Picker::Mesh(m, _, cut) => m.pick_opaque(&cam, *cut, x, y),
+                };
+                if let Some(id) = solid
+                    && o.focus_space.devices.contains(&id)
+                {
+                    return Some(id);
+                }
+            }
+            Some(front)
+        };
+        let hovered_device =
+            hover.filter(|_| modify && focus || matches!(self.tool, Tool::Run("wire", _))).and_then(|at| device_at(&o.picker, at));
+        if focus
+            && self.port_pick.is_none()
+            && o.handle.is_none()
+            && !response.dragged()
+            && (modify || matches!(self.tool, Tool::Run("wire", _)) && !vertical_run && !self.run_vertical)
+            && let Some(at) = hover
+            && let Some(id) = hovered_device
+            && matches!(model.elements.get(id), Some(Element::Component(_)))
+        {
+            crate::engineer::pick::hover(ui.ctx(), id, at);
+        }
+        let hover_terminal = hovered_device.and_then(|id| {
+            if !matches!(self.tool, Tool::Run("wire", Some(_))) || self.run_vertical {
+                return None;
+            }
+
+            let Element::Component(device) = model.elements.get(id)? else { return None };
+            let mounting = crate::structure::mounting_height(&model, device).unwrap_or_default();
+            device.is_placed().then_some([device.at.0, device.at.1, model.elevation(device.level) + device.offset + mounting])
+        });
         if free_run
             && let (Tool::Run(category, _), Some(level), Some((a, start_hit)), Some((b, hit))) =
                 (&self.tool, placement_level, &free_start, hover.and_then(free_point))
         {
+            let (b, hit) = match hover_terminal.filter(|_| focus) {
+                Some([x, y, _]) if x != a[0] || y != a[1] => ([x, y, a[2]], None),
+                _ => (b, hit),
+            };
             let corner = match (start_hit.as_ref(), hit.as_ref()) {
                 (Some(ha), Some(hb)) => corner_point(&model, scene, *a, ha, b, hb),
                 _ => None,
@@ -2261,16 +2565,38 @@ impl BimApp {
                 Some(c) => vec![(*a, c, start_hit.as_ref(), start_hit.as_ref()), (c, b, hit.as_ref(), hit.as_ref())],
                 None => vec![(*a, b, start_hit.as_ref(), hit.as_ref())],
             };
-            for (a, b, from_hit, surface) in legs {
+            let mut length = 0.;
+            for &(a, b, from_hit, surface) in &legs {
                 let params = free_params(level, a, b, from_hit, surface);
                 let geometry = bimcraft_core::runs_of(&model, &params, category)
                     .ok()
                     .and_then(|runs| runs.first().and_then(|run| model.run_geom(run)));
                 let (a, b) = geometry.map_or((a, b), |g| (g.a, g.b));
+                length += crate::engineer::routing3d::distance(a, b);
                 p.line_segment([screen(a), screen(b)], Stroke::new(1.5, canvas_pal().accent));
             }
+            // The height the click will stand the cable at, and the terminal it drops (or rises) to over a hovered device.
+            if let Some(end) = legs.last().map(|leg| leg.1) {
+                if focus {
+                    crate::engineer::routing3d::dimensions(&p, &model, screen(end), *a, end, length);
+                }
+                crate::canvas::tag(
+                    &p,
+                    screen(end) + vec2(14.0, -8.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    model.units.with_unit(end[2] - model.elevation(level)),
+                );
+                if let Some(terminal) = hover_terminal {
+                    p.extend(egui::Shape::dashed_line(&[screen(end), screen(terminal)], Stroke::new(1.5, canvas_pal().accent), 8.0, 5.0));
+                    crate::canvas::tag(
+                        &p,
+                        screen(terminal) + vec2(14.0, -8.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        model.units.with_unit(terminal[2]),
+                    );
+                }
+            }
         }
-        let vertical_run = !free_run && matches!(self.tool, Tool::Run("wire" | "cablecarrier", _)) && work_axis != 2;
         let run_plane = vertical_run.then(|| model.units.parse(&self.work_coordinate)).flatten();
         if let Tool::Run("wire" | "cablecarrier", from) = self.tool {
             let start = if free_run {
@@ -2292,7 +2618,11 @@ impl BimApp {
         if let (Tool::Run(_, Some(from)), Some(coordinate), Some(at)) = (self.tool.clone(), run_plane, hover)
             && let Some(to) = move_point(at, Some(from), coordinate)
         {
-            p.line_segment([screen(world(from, coordinate)), screen(world(to, coordinate))], Stroke::new(1.5, canvas_pal().accent));
+            let (a, b) = (world(from, coordinate), world(to, coordinate));
+            p.line_segment([screen(a), screen(b)], Stroke::new(1.5, canvas_pal().accent));
+            if focus {
+                crate::engineer::routing3d::dimensions(&p, &model, screen(b), a, b, crate::engineer::routing3d::distance(a, b));
+            }
         }
         if !free_run
             && work_axis == 2
@@ -2302,12 +2632,23 @@ impl BimApp {
                 model.units.parse(if self.run_end_offset.trim().is_empty() { &self.beam_offset } else { &self.run_end_offset })
         {
             let elevation = model.elevation(model.guid(level));
-            let to = if self.run_vertical { Some(*from) } else { move_point(at, Some(*from), elevation + end) };
+            let target = hover_terminal.filter(|q| focus && from.dist(P2(q[0], q[1])) > bimcraft_core::model::TOL);
+            let to = if self.run_vertical {
+                Some(*from)
+            } else if let Some([x, y, _]) = target {
+                Some(P2(x, y))
+            } else {
+                guided(at, Some(*from), elevation + end)
+            };
             if let Some(to) = to {
-                p.line_segment(
-                    [screen(world(*from, elevation + start)), screen(world(to, elevation + end))],
-                    Stroke::new(1.5, canvas_pal().accent),
-                );
+                let (a, b) = (world(*from, elevation + start), world(to, elevation + end));
+                if let Some(tip) = target {
+                    p.extend(egui::Shape::dashed_line(&[screen(b), screen(tip)], Stroke::new(1.5, canvas_pal().accent), 8.0, 5.0));
+                }
+                if focus {
+                    crate::engineer::routing3d::dimensions(&p, &model, screen(b), a, b, crate::engineer::routing3d::distance(a, b));
+                }
+                p.line_segment([screen(a), screen(b)], Stroke::new(1.5, canvas_pal().accent));
             }
         }
         let move_mount = if matches!(self.tool, Tool::Move(_)) { selected_mount(&model, &selection) } else { None };
@@ -2347,14 +2688,20 @@ impl BimApp {
         }
         // The others in a Co-Work session: what they selected, and where they look from.
         crate::cowork::paint_3d(&p, &self.cowork, &mut self.cowork_seen, &model, scene, &|q: P3| on_screen(&cam, rect, ppp, q));
+        if spatial && o.handle.is_none() || focus && modify && selection.len() > 1 {
+            grips3d::elevation_overlay(&p, &self.session.model, &selection, screen);
+        }
         // The held handle's element as it would stand, and its height beside the arrow; then the handles, where they are now.
         if let (Some((id, h, ..)), Some((to, z))) = (o.handle, held_to) {
+            if let (Some(op), Some(at)) = (spatial_edit, latest) {
+                grips3d::preview(&p, &self.session.model, id, op, (at, z), screen, snap.map(|s| s.2));
+            }
             for ring in handles::preview(&model, id, h, to, z) {
                 let ring: Vec<Pos2> = ring.into_iter().map(&screen).filter(|q| q.is_finite()).collect();
                 p.add(egui::Shape::closed_line(ring, Stroke::new(1.5, pal().accent)));
             }
             let at = screen([to.0, to.1, z]);
-            if h.vertical() && at.is_finite() {
+            if h.vertical() && !spatial && at.is_finite() {
                 crate::canvas::tag(&p, at + vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, model.units.with_unit(z));
             }
         }
@@ -2364,7 +2711,11 @@ impl BimApp {
             p.extend(egui::Shape::dashed_line(&line, Stroke::new(1.5, pal().accent), 8.0, 5.0));
         }
         for (h, q) in &own_handles {
-            draw_handle(&p, &cam, *h, *q, o.handle.map(|(_, held, ..)| held), o.hot_handle, screen);
+            let delta = shift_handle(*h);
+            if delta != egui::Vec2::ZERO && screen(*q).is_finite() {
+                p.line_segment([screen(*q), screen(*q) + delta], Stroke::new(1., pal().accent));
+            }
+            draw_handle(&p, &cam, *h, *q, o.handle.map(|(_, held, ..)| held), o.hot_handle, |v| screen(v) + delta);
         }
         // The drawing tools take their points on the face under the cursor (`workplane`), snapped as its level's plan snaps:
         // a wall chain under way on the plane its first point found, a run's end on the face it is clicked on (where there is
@@ -2541,9 +2892,15 @@ impl BimApp {
         // A click on a grip picks nothing behind it.
         let click = response.clicked().then(|| response.interact_pointer_pos()).flatten().or(self.canvas.quick_press());
         let click = click.filter(|at| !boxed.is_some_and(|b| modify && crate::section_box::grip_at(b, *at, screen).is_some()));
+        if focus
+            && let (Some(id), Some(at)) = (single, click)
+            && let Some((h, q)) = handle_at(&cam, at)
+        {
+            crate::engineer::workflow::open(ui.ctx(), id, h, q, at, self.session.revision());
+        }
         let click = click.filter(|at| handle_at(&cam, *at).is_none());
         let patched = click.is_some_and(|at| on_patch(&o.picker, at));
-        let click = click.filter(|_| !patched);
+        let click = click.filter(|_| !patched && !precise);
         // Shape Editing's clicks are the floor's, not the picture's; one on a height label is the label's.
         let label_rects: Vec<Rect> =
             labels.iter().map(|(at, _, _, text)| crate::shape::label_rect(ui, *at, text).expand2(vec2(18.0, 2.0))).collect();
@@ -2604,7 +2961,7 @@ impl BimApp {
                     .find(|id| matches!(model.elements.get(*id), Some(Element::Wire(_) | Element::CableCarrier(_))))
                     .or_else(|| split_near(at))
             } else {
-                dim_at(at).filter(|_| modify).or_else(|| pick(&o.picker, at).map(|h| h.id))
+                dim_at(at).filter(|_| modify).or_else(|| device_at(&o.picker, at))
             }
         });
         let dim_click = click.filter(|_| dimming).map(|at| (px(at), dim_pick(at)));
@@ -2625,9 +2982,9 @@ impl BimApp {
             }
             let surface = scene.surface_at(hit.id, &cam, px(at))?;
             (surface.face == hit.face).then(|| {
-                let mut component = equipment_pose(&model, component, &surface, self.height_by_bottom);
+                let mut component: Component = component;
                 component.mount = Some(bimcraft_core::model::RunMount { host: model.guid(surface.host), face: surface.face.into() });
-                (component, surface)
+                (equipment_pose(&model, component, &surface, self.height_by_bottom), surface)
             })
         };
         let move_equipment = match (&self.tool, selection.as_slice()) {
@@ -2641,7 +2998,10 @@ impl BimApp {
             Some(Element::Component(component)) => Some(component.clone()),
             _ => move_equipment.map(|(_, component)| component.clone()),
         });
-        if let Some((component, hit)) = preview_equipment.and_then(|component| hover.and_then(|at| surface_component(component, at))) {
+        if let Some((mut component, hit)) = preview_equipment.and_then(|component| hover.and_then(|at| surface_component(component, at))) {
+            if let Some(normative) = shift_normative {
+                component.offset = normative;
+            }
             let tint = canvas_pal().accent;
             for triangle in scene.face_triangles(&hit) {
                 p.add(egui::Shape::convex_polygon(triangle.map(screen).to_vec(), tint.gamma_multiply(0.2), Stroke::NONE));
@@ -2667,16 +3027,63 @@ impl BimApp {
             under.and_then(|u| Some((u.id, model.face_role(u.id, u.at, u.normal)?, u.at)))
         });
         let target = click.filter(|_| drawing && !on_face).and_then(|at| aimed(&o.picker, at));
-        match clicked {
-            Some(found) if free_run => {
-                if let (Tool::Run(category, _), Some(level), Some((b, hit))) =
-                    (self.tool.clone(), placement_level, click.and_then(free_point))
-                {
+        let tee_start = match (self.tool.clone(), placement_level) {
+            (Tool::Run("wire", Some(start)), Some(level)) if snaps.nearest && !self.run_vertical => {
+                if free_run {
+                    free_start.as_ref().map(|(p, _)| *p)
+                } else if let Some(coordinate) = run_plane {
+                    Some(world(start, coordinate))
+                } else {
+                    model
+                        .units
+                        .parse(&self.beam_offset)
+                        .map(|offset| [start.0, start.1, model.elevation(level) + offset + last3.map_or(0.0, |(_, plane)| plane.offset)])
+                }
+            }
+            _ => None,
+        };
+        let tee_at = |at: Pos2| {
+            let start = tee_start?;
+            let level = placement_level?;
+            let id = match pick(&o.picker, at).map(|hit| hit.id) {
+                Some(id) if matches!(model.elements.get(id), Some(Element::Wire(_) | Element::Component(_))) => id,
+                _ => split_near(at)?,
+            };
+            let tee = crate::structure::tee_snap(&model, level, Some(id), at, screen)?;
+            Some((level, start, tee))
+        };
+        if let Some((level, start, (main, end))) = hover.and_then(tee_at) {
+            p.line_segment([screen(start), screen(end)], Stroke::new(1.5, canvas_pal().accent));
+            crate::structure::tee_marker(
+                &p,
+                screen(end),
+                crate::structure::cable_hint(
+                    &model,
+                    main,
+                    self.wire_start_connection.is_none().then_some((level, start)),
+                    tee_source.as_deref(),
+                ),
+            );
+        }
+        let moved_component = move_equipment.and_then(|(id, component)| {
+            let (c, _) = surface_component(component.clone(), click?)?;
+            Some((id, c))
+        });
+        let tee_click = click.and_then(tee_at);
+        let free_click = if free_run && clicked.is_some() { click.and_then(free_point) } else { None };
+        match (tee_click, clicked) {
+            (Some((level, start, tee)), _) => self.finish_wire_at_tee(level, start, tee),
+            (None, Some(found))
+                if focus
+                    && !vertical_run
+                    && placement_level.zip(click).is_some_and(|(level, at)| self.focus_wire_pick(level, found, at)) => {}
+            (None, Some(found)) if free_run => {
+                if let (Tool::Run(category, _), Some(level), Some((b, hit))) = (self.tool.clone(), placement_level, free_click) {
                     let base = model.elevation(level);
                     if let Some((a, start_hit)) = &free_start {
                         // A chain click continues the cable that ends at the start: one route, no gap.
-                        let route = (category == "wire")
-                            .then(|| bimcraft_core::low_voltage::route_ending_at(&model, model.guid(level), P2(a[0], a[1]), a[2]))
+                        let route = (category == "wire" && self.wire_start_connection.is_none())
+                            .then(|| bimcraft_core::low_voltage::wire_ending_at(&model, model.guid(level), P2(a[0], a[1]), a[2]))
                             .flatten();
                         if category == "wire"
                             && let Some(found_id) = found
@@ -2689,16 +3096,17 @@ impl BimApp {
                             let mut params = free_params(level, *a, b, start_hit.as_ref(), None);
                             if let Some(route) = route {
                                 params["route"] = json!(route);
+                                if let Some(fields) = params.as_object_mut() {
+                                    fields.remove("type");
+                                }
                             }
                             if let Some((device_guid, height)) = self.wire_start_connection {
-                                params["start_connection"] = json!({"device":device_guid,"point":[0.0,0.0,height]});
+                                params["start_connection"] = self.wire_port_connection(device_guid, height);
                             }
                             let mounting = crate::structure::mounting_height(&model, device).unwrap_or_default();
-                            params["end_connection"] = json!({"device":model.guid(found_id),"point":[0.0,0.0,mounting]});
+                            params["end_connection"] = self.wire_port_connection(model.guid(found_id), mounting);
                             if self.run(crate::structure::command(category), params).is_some() {
-                                self.wire_start_connection = None;
-                                self.free_run_start = None;
-                                self.tool = Tool::Run(category, None);
+                                self.continue_wire_from_device(level, found_id, true);
                             }
                         } else {
                             let corner = match (start_hit.as_ref(), hit.as_ref()) {
@@ -2711,9 +3119,12 @@ impl BimApp {
                                 let mut first = free_params(level, *a, corner, start_hit.as_ref(), start_hit.as_ref());
                                 if let Some(route) = route {
                                     first["route"] = json!(route);
+                                    if let Some(fields) = first.as_object_mut() {
+                                        fields.remove("type");
+                                    }
                                 }
                                 if let Some((device, height)) = self.wire_start_connection {
-                                    first["start_connection"] = json!({"device":device,"point":[0.0,0.0,height]});
+                                    first["start_connection"] = self.wire_port_connection(device, height);
                                 }
                                 let second = free_params(level, corner, b, hit.as_ref(), hit.as_ref());
                                 if *a != corner
@@ -2727,7 +3138,7 @@ impl BimApp {
                                     // The second leg joins the first at the corner, on the same route.
                                     let mut second = second;
                                     if category == "wire"
-                                        && let Some(head) = bimcraft_core::low_voltage::route_ending_at(
+                                        && let Some(head) = bimcraft_core::low_voltage::wire_ending_at(
                                             &self.session.model,
                                             model.guid(level),
                                             P2(corner[0], corner[1]),
@@ -2735,6 +3146,9 @@ impl BimApp {
                                         )
                                     {
                                         second["route"] = json!(head);
+                                        if let Some(fields) = second.as_object_mut() {
+                                            fields.remove("type");
+                                        }
                                     }
                                     if let Some(result) = self.run(crate::structure::command(category), second) {
                                         self.free_run_start = self.chain.then_some((b, hit.clone()));
@@ -2752,9 +3166,12 @@ impl BimApp {
                                 let mut params = free_params(level, *a, b, start_hit.as_ref(), hit.as_ref());
                                 if let Some(route) = route {
                                     params["route"] = json!(route);
+                                    if let Some(fields) = params.as_object_mut() {
+                                        fields.remove("type");
+                                    }
                                 }
                                 if let Some((device, height)) = self.wire_start_connection {
-                                    params["start_connection"] = json!({"device":device,"point":[0.0,0.0,height]});
+                                    params["start_connection"] = self.wire_port_connection(device, height);
                                 }
                                 if *a != b
                                     && let Some(result) = self.run(crate::structure::command(category), params)
@@ -2791,7 +3208,7 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if vertical_run => {
+            (None, Some(_)) if vertical_run => {
                 if let (Tool::Run(category, from), Some(coordinate), Some(at), Some(level)) =
                     (self.tool.clone(), run_plane, click, self.placement_level())
                     && let Some(to) = move_point(at, from, coordinate)
@@ -2803,13 +3220,15 @@ impl BimApp {
                         let mut params = self.typed(
                             category,
                             json!({"points":[[a[0],a[1]],[b[0],b[1]]],
-                            "level":level,"offset":a[2]-base,"end_offset":b[2]-base,"justify":self.run_justify}),
+                        "level":level,"offset":a[2]-base,"end_offset":b[2]-base,"justify":self.run_justify}),
                         );
                         if category == "wire"
-                            && let Some(route) =
-                                bimcraft_core::low_voltage::route_ending_at(&model, model.guid(level), P2(a[0], a[1]), a[2])
+                            && let Some(route) = bimcraft_core::low_voltage::wire_ending_at(&model, model.guid(level), P2(a[0], a[1]), a[2])
                         {
                             params["route"] = json!(route);
+                            if let Some(fields) = params.as_object_mut() {
+                                fields.remove("type");
+                            }
                         }
                         if let Some(result) = self.run(crate::structure::command(category), params) {
                             self.tool = Tool::Run(category, self.chain.then_some(to));
@@ -2824,15 +3243,14 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if move_equipment.is_some() => {
-                if let Some((id, component)) = move_equipment
-                    && let Some((c, _)) = click.and_then(|at| surface_component(component.clone(), at))
+            (None, Some(_)) if move_equipment.is_some() => {
+                if let Some((id, c)) = moved_component
                     && self.run("modify", json!({"id":id,"at":[c.at.0,c.at.1],"angle":c.angle,"offset":c.offset,"mount":c.mount})).is_some()
                 {
                     self.tool = Tool::Modify;
                 }
             }
-            Some(_) if matches!(self.tool, Tool::Move(_)) => {
+            (None, Some(_)) if matches!(self.tool, Tool::Move(_)) => {
                 if let (Tool::Move(from), Some(height), Some(at)) = (&self.tool, move_plane, click)
                     && let Some((to, target, start)) = move_target(at, *from, height)
                 {
@@ -2849,33 +3267,35 @@ impl BimApp {
                     }
                 }
             }
-            Some(found) if modify => self.pick_up(found.into_iter().collect(), click_modifiers(ui)),
-            Some(Some(id)) if demolish => self.demolish(id),
-            Some(Some(id)) if paint || unpaint => self.paint_face(id, face, unpaint),
+            (None, Some(found)) if modify => self.pick_up(found.into_iter().collect(), click_modifiers(ui)),
+            (None, Some(Some(id))) if demolish => self.demolish(id),
+            (None, Some(Some(id))) if paint || unpaint => self.paint_face(id, face, unpaint),
             // Nothing under the cursor: nothing to take down, or to paint.
-            Some(None) if demolish || paint || unpaint => {}
-            Some(_) if on_face => match face_target.flatten() {
+            (None, Some(None)) if demolish || paint || unpaint => {}
+            (None, Some(_)) if on_face => match face_target.flatten() {
                 Some((id, face, at)) => self.place_component_on_face(id, face, at),
                 None => {
                     self.status =
                         Status { text: t("Pick a face of a wall, a floor, a ceiling or a roof to place it on.").into(), error: true }
                 }
             },
-            Some(_) if equipment.is_some() => {
+            (None, Some(_)) if equipment.is_some() => {
                 if let Some(mut c) = equipment_on_face {
                     if click_modifiers(ui).shift
                         && let Some(normative) = self.normative_placement_offset(&model, c.level)
                     {
                         c.offset = normative;
                     }
-                    self.run(
-                        "component",
-                        json!({"family":c.family,"type":c.type_name,"level":c.level,
-                        "at":[c.at.0,c.at.1],"angle":c.angle,"offset":c.offset,"mount":c.mount}),
-                    );
+                    let params = json!({"family":c.family,"type":c.type_name,"level":c.level,
+                    "at":[c.at.0,c.at.1],"angle":c.angle,"offset":c.offset,"mount":c.mount});
+                    if focus && self.tool == Tool::Component {
+                        self.place_made(params);
+                    } else {
+                        self.run("component", params);
+                    }
                 }
             }
-            Some(Some(id)) if self.tool == Tool::Split => {
+            (None, Some(Some(id))) if self.tool == Tool::Split => {
                 if let Some(at) = click
                     && let Some(e @ (Element::Wire(_) | Element::CableCarrier(_))) = model.elements.get(id)
                     && let Some(g) = model.run_geom(e)
@@ -2889,7 +3309,7 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if matches!(self.tool, Tool::SplitRoute3D { .. }) => {
+            (None, Some(_)) if matches!(self.tool, Tool::SplitRoute3D { .. }) => {
                 if let Tool::SplitRoute3D { id, fraction, origin } = self.tool
                     && let Some(run) = model.elements.get(id).and_then(Element::run)
                     && let Some([x, y, z]) = click.and_then(|at| split_point(at, id, origin))
@@ -2907,19 +3327,19 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) if drawing => match target {
+            (None, Some(_)) if drawing => match target {
                 Some((q, plane, _)) => self.draw3d(q, plane),
                 None => self.status = Status { text: self.needs_face(), error: true },
             },
-            Some(_) if dimming || measuring || specifying => {}
-            Some(Some(id)) if attaching && attach_target(&model, id) => self.attach_to(id),
-            Some(Some(id)) if trimming && model.wall(id).is_some() => {
+            (None, Some(_)) if dimming || measuring || specifying => {}
+            (None, Some(Some(id))) if attaching && attach_target(&model, id) => self.attach_to(id),
+            (None, Some(Some(id))) if trimming && model.wall(id).is_some() => {
                 let on = trim_at.map_or_else(|| model.wall(id).map_or(P2(0.0, 0.0), |w| (w.start + w.end) * 0.5), |q| P2(q[0], q[1]));
                 self.trim_click(Some(id), on);
             }
-            Some(_) if trimming => {}
-            Some(_) if attaching => {}
-            Some(found) if matches!(self.tool, Tool::Run(..) | Tool::Component | Tool::Fixture(_)) => {
+            (None, Some(_)) if trimming => {}
+            (None, Some(_)) if attaching => {}
+            (None, Some(found)) if matches!(self.tool, Tool::Run(..) | Tool::Component | Tool::Fixture(_)) => {
                 if let (Some(level), Some(at)) = (self.placement_level(), click)
                     && !self.start_wire_at_device(level, found)
                 {
@@ -2931,7 +3351,7 @@ impl BimApp {
                     if let Some(offset) = self.session.model.units.parse(offset) {
                         let z = self.session.model.elevation(self.session.model.guid(level)) + offset;
                         let point = match self.tool {
-                            Tool::Run("wire" | "cablecarrier", from) if work_axis == 2 => move_point(at, from, z),
+                            Tool::Run("wire" | "cablecarrier", from) if work_axis == 2 => guided(at, from, z),
                             _ => cam.on_plane(px(at), z).map(|point| P2(point[0], point[1])),
                         };
                         if let Some(point) = point {
@@ -2951,11 +3371,11 @@ impl BimApp {
                     }
                 }
             }
-            Some(_) => {
+            (None, Some(_)) => {
                 self.status =
                     Status { text: crate::lang::t("this tool works in plan views: open one from the Project Browser").into(), error: true }
             }
-            None => {}
+            (None, None) => {}
         }
         if let Some(r) = specify_click {
             self.specify_at(r.at);
@@ -3173,6 +3593,7 @@ mod edits {
             height: 240,
             lens: None,
             card: false,
+            fit: false,
         });
         worker.start().unwrap();
         let done = loop {
@@ -3184,8 +3605,37 @@ mod edits {
         };
         let whole = Scene::new(&after);
         assert!(Arc::ptr_eq(&done.model, &after));
+        assert!(done.fitted.is_none(), "a scene update with a camera should skip fitting");
         let cam = whole.fit(AZIMUTH, ELEVATION, 320, 240);
         assert_eq!(done.scene.render(&cam, &[]).png().unwrap(), whole.render(&cam, &[]).png().unwrap());
+        let mut orbit = Orbit { camera: Some(cam), ..Orbit::default() };
+        orbit.install(done);
+        assert_eq!(orbit.camera, Some(cam));
+        orbit.camera = None;
+        assert!(orbit.prepare(&egui::Context::default(), &after, (320, 240), None, false));
+        assert_eq!(orbit.camera.map(|c| (c.width, c.height)), Some((320, 240)));
+    }
+}
+
+#[cfg(test)]
+mod wall_snaps {
+    use super::*;
+
+    /// A free run begun on a wall face stays on it while its end is within a wall's breadth of the face, keeping the height it
+    /// was pointed at; farther points, and other surfaces, keep the point as drawn.
+    #[test]
+    fn a_run_along_a_wall_face_keeps_to_it_and_keeps_its_height() {
+        let mut s = bimcraft_core::engine::Session::new();
+        s.script(r#"wall {"points": [[0,0],[8000,0]]}"#).unwrap();
+        let model = &s.model;
+        let wall = model.elements.iter().find(|(_, e)| e.category() == "wall").map(|(id, _)| *id).unwrap();
+        let half = model.thickness(model.wall(wall).unwrap()) / 2.0;
+        let start = SurfaceHit { host: wall, face: "exterior", point: [1000.0, -half, 2400.0], normal: [0.0, -1.0, 0.0], distance: 0.0 };
+        assert_eq!(wall_tangent(model, &start, [4000.0, -half - 150.0, 2400.0]), Some([4000.0, -half, 2400.0]), "pulled onto the face");
+        assert_eq!(wall_tangent(model, &start, [4000.0, -half, 1200.0]), Some([4000.0, -half, 1200.0]), "coplanar: where it was");
+        assert_eq!(wall_tangent(model, &start, [4000.0, half * 4.0, 2400.0]), None, "farther than a wall's breadth: as drawn");
+        let floor = SurfaceHit { face: "top", ..start.clone() };
+        assert_eq!(wall_tangent(model, &floor, [4000.0, -half - 150.0, 2400.0]), None, "a floor keeps the point as drawn");
     }
 }
 
@@ -3459,7 +3909,7 @@ mod worker_measurements {
             let _ = send.send(());
         });
         let started = Instant::now();
-        worker.request(SceneJob { model, scene: None, from: None, width: 1920, height: 1080, lens: None, card: true });
+        worker.request(SceneJob { model, scene: None, from: None, width: 1920, height: 1080, lens: None, card: true, fit: true });
         worker.start().unwrap();
         eprintln!("scene request and start: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
         let done = loop {
@@ -3497,7 +3947,7 @@ mod worker_measurements {
         eprintln!("{} groups of their own triangles, and {} copies each on its own", mesh.groups.len(), mesh.instances.len());
         // Frames as an orbit draws them, timed back to back once the card is awake: the whole tower, then nearer, then from inside.
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-        let fitted = done.fitted;
+        let fitted = done.fitted.expect("the job asked for a fitted camera");
         let corner = [fitted.target[0] - 15000.0, fitted.target[1] - 10000.0, fitted.target[2]];
         let inside = bimcraft_core::view3d::inside(&model_for_inside, Camera { lens: Some(bimcraft_core::view3d::LENS), ..fitted });
         for (name, base, cull) in [
@@ -3570,7 +4020,7 @@ mod worker_measurements {
         }
         let t = Instant::now();
         for i in 0..100 {
-            std::hint::black_box(mesh.pick(&done.fitted, &[], 400.0 + f64::from(i) * 10.0, 540.0));
+            std::hint::black_box(mesh.pick(&fitted, &[], 400.0 + f64::from(i) * 10.0, 540.0));
         }
         eprintln!("pick: {:.3} ms each", ms(t) / 100.0);
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {

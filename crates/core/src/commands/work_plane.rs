@@ -213,7 +213,12 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
+                rack: None,
+                rack_rating: None,
+                patch_cord_mm: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             }
         }
         Some(Given::Face(element, face)) => {
@@ -240,7 +245,12 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
+                rack: None,
+                rack_rating: None,
+                patch_cord_mm: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             }
         }
         given => {
@@ -266,7 +276,12 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
+                rack: None,
+                rack_rating: None,
+                patch_cord_mm: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             };
             comp.offset = match offset {
                 Some(o) => o,
@@ -279,7 +294,7 @@ pub(crate) fn component(s: &mut Session, p: &Value) -> R {
     comp.provision = provision;
     comp.mount = mount;
     comp.connection_sides = connection_sides;
-    let id = s.model_mut().insert(Element::Component(comp));
+    let id = crate::low_voltage::passport::place(s.model_mut(), comp);
     Ok(json!({"id": id}))
 }
 

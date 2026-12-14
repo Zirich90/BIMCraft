@@ -9,6 +9,7 @@
 //! assistant's provider, model and, only if the user asks, key (scrambled, or encrypted under a passphrase: never as typed).
 //! The pages for what is still to come (performance and graphics) show what they will hold, greyed out.
 
+use crate::engineer::layout::{Layout as FocusLayout, Navigator};
 use crate::popup::Modal;
 
 use bimcraft_i18n::msg;
@@ -91,6 +92,23 @@ pub fn window_in(path: &Path) -> Option<Window> {
     Some(Window::from_json(&read(path)?["window"], Window::default()))
 }
 
+/// Workspace arrangement; independent of the theme and project model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Interface {
+    #[default]
+    Full,
+    Minimal,
+    Engineer,
+}
+impl Interface {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Full => "revit",
+            Self::Minimal => "minimal",
+            Self::Engineer => "ios5",
+        }
+    }
+}
 /// What the settings file keeps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -99,7 +117,8 @@ pub struct Settings {
     pub light_canvas: bool,
     /// The Compact layout: the bars and palettes flush to the window's edges, not floating cards.
     pub compact: bool,
-    pub minimal: bool,
+    pub(crate) sheet_grouping: crate::browser::documents::Grouping,
+    pub interface: Interface,
     pub profile: Profile,
     /// A preset's colours when dark, and the user's accent.
     pub scheme: Scheme,
@@ -115,6 +134,9 @@ pub struct Settings {
     pub language: Lang,
     pub ribbon_minimized: bool,
     pub docking: Docking,
+    pub(crate) focus_layout: FocusLayout,
+    pub(crate) report_places: usize,
+    pub(crate) auto_ports: bool,
     pub autosave_minutes: u32,
     /// Draw the 3D view on the graphics card, when there is one.
     pub gpu_3d: bool,
@@ -136,6 +158,7 @@ pub struct Settings {
     /// The system's title bar rather than the window's own, where the window can draw its own.
     pub system_title_bar: bool,
     pub catalogue_bindings: BTreeMap<PathBuf, PathBuf>,
+    pub marking_templates: bimcraft_core::low_voltage::marking::Templates,
     /// Agents: the window opens the control port (on `agents_port`, 0 for any free one), and they may edit or only read.
     pub agents_listen: bool,
     pub agents_port: u16,
@@ -171,7 +194,8 @@ impl Settings {
             "theme": theme,
             "light_canvas": self.light_canvas,
             "layout": if self.compact { "compact" } else { "floating" },
-            "interface": if self.minimal { "minimal" } else { "revit" },
+            "sheet_grouping":self.sheet_grouping,
+            "interface": self.interface.code(),
             "profile": self.profile.code(),
             "scheme": self.scheme.code(),
             "accent": self.accent,
@@ -184,6 +208,9 @@ impl Settings {
             "language": self.language.code(),
             "ribbon_minimized": self.ribbon_minimized,
             "palettes": self.docking.to_json(),
+            "focus_layout": self.focus_layout,
+            "report_places": self.report_places,
+            "auto_ports": self.auto_ports,
             "autosave_minutes": self.autosave_minutes,
             "gpu_3d": self.gpu_3d,
             "cut_fills_3d": self.cut_fills_3d,
@@ -196,6 +223,7 @@ impl Settings {
             "shortcuts": self.shortcuts,
             "system_title_bar": self.system_title_bar,
             "catalogue_bindings": self.catalogue_bindings,
+            "marking_templates": self.marking_templates,
             "agents": {"listen": self.agents_listen, "port": self.agents_port, "edit": self.agents_edit},
             // The key, only when the user asked for it to be kept, and then only sealed.
             "assistant": self.assistant_json(),
@@ -216,10 +244,12 @@ impl Settings {
         let own = |key: &str, base: Option<[u8; 3]>| if v.get(key).is_some() { colour(&v[key]) } else { base };
         Settings {
             theme,
-            minimal: match v["interface"].as_str() {
-                Some("minimal") => true,
-                Some("revit") => false,
-                _ => base.minimal,
+            sheet_grouping: serde_json::from_value(v["sheet_grouping"].clone()).unwrap_or(base.sheet_grouping),
+            interface: match v["interface"].as_str() {
+                Some("minimal") => Interface::Minimal,
+                Some("ios5") => Interface::Engineer,
+                Some("revit") => Interface::Full,
+                _ => base.interface,
             },
             light_canvas: theme == ThemePreference::Dark && v["light_canvas"].as_bool().unwrap_or(base.light_canvas),
             compact: match v["layout"].as_str() {
@@ -239,6 +269,9 @@ impl Settings {
             language: v["language"].as_str().and_then(Lang::from_code).unwrap_or(base.language),
             ribbon_minimized: v["ribbon_minimized"].as_bool().unwrap_or(base.ribbon_minimized),
             docking: if v["palettes"].is_object() { Docking::from_json(&v["palettes"]) } else { base.docking },
+            focus_layout: FocusLayout::from_json(&v["focus_layout"], base.focus_layout),
+            report_places: v["report_places"].as_u64().filter(|n| *n <= 6).map_or(base.report_places, |n| n as usize),
+            auto_ports: v["auto_ports"].as_bool().unwrap_or(base.auto_ports),
             autosave_minutes: v["autosave_minutes"].as_u64().filter(|n| *n <= 120).map_or(base.autosave_minutes, |n| n as u32),
             gpu_3d: v["gpu_3d"].as_bool().unwrap_or(base.gpu_3d),
             cut_fills_3d: v["cut_fills_3d"].as_bool().unwrap_or(base.cut_fills_3d),
@@ -251,6 +284,10 @@ impl Settings {
             shortcuts: shortcuts_from(&v["shortcuts"], base.shortcuts),
             system_title_bar: v["system_title_bar"].as_bool().unwrap_or(base.system_title_bar),
             catalogue_bindings: serde_json::from_value(v["catalogue_bindings"].clone()).unwrap_or(base.catalogue_bindings),
+            marking_templates: serde_json::from_value::<bimcraft_core::low_voltage::marking::Templates>(v["marking_templates"].clone())
+                .ok()
+                .filter(|templates| templates.validate().is_ok())
+                .unwrap_or(base.marking_templates),
             agents_listen: v["agents"]["listen"].as_bool().unwrap_or(base.agents_listen),
             agents_port: v["agents"]["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(base.agents_port),
             agents_edit: v["agents"]["edit"].as_bool().unwrap_or(base.agents_edit),
@@ -365,12 +402,26 @@ impl BimApp {
         }
     }
 
+    /// Desktop defaults apply independently to each missing preference.
+    pub fn use_desktop_settings(&mut self, path: Option<PathBuf>) {
+        self.interface = Interface::Engineer;
+        self.theme_wanted = Some(ThemePreference::Dark);
+        self.light_canvas = false;
+        if let Some(path) = path {
+            self.use_settings(path);
+        }
+    }
+
     /// Keeps the settings in `path`: what it holds now, and from now on what changes.
     pub fn use_settings(&mut self, path: PathBuf) {
-        let now = self.settings_now(ThemePreference::System);
+        let now = self.settings_now(self.theme_wanted.unwrap_or(ThemePreference::System));
         let kept = read(&path).map_or(now.clone(), |v| Settings::from_json(&v, now));
         (self.lang, self.ribbon_min, self.docking) = (kept.language, kept.ribbon_minimized, kept.docking.clone());
-        self.minimal = kept.minimal;
+        self.sheet_grouping = kept.sheet_grouping;
+        self.apply_focus_layout(kept.focus_layout);
+        self.report_places = kept.report_places;
+        self.auto_ports = kept.auto_ports;
+        self.interface = kept.interface;
         (self.compact, self.profile, self.scale) = (kept.compact, kept.profile, kept.scale);
         (self.scheme, self.accent) = (kept.scheme, kept.accent);
         (self.panel_colour, self.canvas_colour, self.text_colour) = (kept.panel_colour, kept.canvas_colour, kept.text_colour);
@@ -392,6 +443,7 @@ impl BimApp {
         self.custom_shortcuts = kept.shortcuts.clone();
         self.system_title_bar = kept.system_title_bar;
         self.session.catalogue_bindings = kept.catalogue_bindings.clone();
+        self.marking_templates = kept.marking_templates.clone();
         (self.agents.listen, self.agents.port, self.agents.edit) = (kept.agents_listen, kept.agents_port, kept.agents_edit);
         self.cowork_prefs = kept.cowork.clone();
         let a = &mut self.assistant;
@@ -422,7 +474,8 @@ impl BimApp {
             theme,
             light_canvas: self.light_canvas,
             compact: self.compact,
-            minimal: self.minimal,
+            sheet_grouping: self.sheet_grouping,
+            interface: self.interface,
             profile: self.profile,
             scheme: self.scheme,
             accent: self.accent,
@@ -435,6 +488,9 @@ impl BimApp {
             language: self.lang,
             ribbon_minimized: self.ribbon_min,
             docking: self.docking.clone(),
+            focus_layout: self.focus_layout,
+            report_places: self.report_places,
+            auto_ports: self.auto_ports,
             autosave_minutes: self.autosave.interval_minutes,
             gpu_3d: self.card.wanted,
             cut_fills_3d: self.cut_fills_3d,
@@ -447,6 +503,7 @@ impl BimApp {
             shortcuts: self.custom_shortcuts.clone(),
             system_title_bar: self.system_title_bar,
             catalogue_bindings: self.session.catalogue_bindings.clone(),
+            marking_templates: self.marking_templates.clone(),
             agents_listen: self.agents.listen,
             agents_port: self.agents.port,
             agents_edit: self.agents.edit,
@@ -565,6 +622,43 @@ impl BimApp {
         }
     }
 
+    pub(crate) fn apply_focus_layout(&mut self, layout: FocusLayout) {
+        self.focus_layout = layout;
+        self.browser_tab = if layout.navigator == Some(Navigator::Sheets) { crate::browser::Tab::Sheets } else { layout.browser_tab };
+    }
+
+    fn reset_focus_layout(&mut self) {
+        self.apply_focus_layout(FocusLayout::default());
+        if let Some(window) = &mut self.specification {
+            window.work = false;
+        }
+    }
+
+    fn focus_layout_settings(&mut self, ui: &mut Ui) {
+        let layout = &mut self.focus_layout;
+        let screen = ui.ctx().content_rect().width();
+        let mut right = layout.column_width(screen) as u16;
+        let range = crate::engineer::layout::Layout::column_range(screen);
+        if ui.add(egui::Slider::new(&mut right, range).text(t(msg!("Right panel width")))).changed() {
+            layout.parameters_width = Some(right);
+        }
+        let mut width = layout.navigator_width(f32::INFINITY) as u16;
+        if ui.add(egui::Slider::new(&mut width, 250..=460).text(t(msg!("Navigator width")))).changed() {
+            layout.navigator_width = Some(width);
+        }
+        for (value, range, label) in [
+            (&mut layout.review_width, 65..=100, msg!("Review width")),
+            (&mut layout.review_height, 60..=100, msg!("Review height")),
+            (&mut layout.review_x, 0..=100, msg!("Review horizontal position")),
+            (&mut layout.review_y, 0..=100, msg!("Review vertical position")),
+        ] {
+            ui.add(egui::Slider::new(value, range).suffix(" %").text(t(label)));
+        }
+        if ui.button(t("Reset Palette Layout")).clicked() {
+            self.reset_focus_layout();
+        }
+    }
+
     fn interface_page(&mut self, ui: &mut Ui, ctx: &Context) {
         heading(ui, msg!("Profile"));
         let before = self.profile;
@@ -583,12 +677,13 @@ impl BimApp {
         heading(ui, msg!("Presets"));
         self.presets_section(ui);
         heading(ui, msg!("Interface"));
-        let was_minimal = self.minimal;
+        let before_interface = self.interface;
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.minimal, false, t(msg!("Revit interface")));
-            ui.radio_value(&mut self.minimal, true, t(msg!("Minimal interface")));
+            ui.radio_value(&mut self.interface, Interface::Full, t(msg!("Revit interface")));
+            ui.radio_value(&mut self.interface, Interface::Minimal, t(msg!("Minimal interface")));
+            ui.radio_value(&mut self.interface, Interface::Engineer, t(msg!("Focus")));
         });
-        if was_minimal && !self.minimal && self.profile == Profile::BimCraft {
+        if before_interface != self.interface && self.interface == Interface::Full && self.profile == Profile::BimCraft {
             self.docking.show(Palette::Tools, true);
         }
         heading(ui, msg!("Theme"));
@@ -673,7 +768,11 @@ impl BimApp {
             }
         }
         heading(ui, msg!("Palettes"));
-        self.palette_switches(ui);
+        if self.interface == Interface::Engineer {
+            self.focus_layout_settings(ui);
+        } else {
+            self.palette_switches(ui);
+        }
         heading(ui, msg!("Placement"));
         ui.checkbox(&mut self.height_by_bottom, t(msg!("Equipment height by its bottom edge"))).on_hover_text(t(msg!(
             "The height typed at placement puts the equipment's bottom edge there; Shift places it at its normative height instead"
@@ -861,4 +960,112 @@ fn later(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         add(ui);
     });
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn focus_desktop_starts_dark_and_respects_saved_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let launch = |file| {
+            let mut app = BimApp::new(Default::default());
+            app.use_desktop_settings(file);
+            (app.interface, app.theme_wanted, app.light_canvas)
+        };
+        let defaults = (Interface::Engineer, Some(ThemePreference::Dark), false);
+        assert_eq!(launch(None), defaults);
+        assert_eq!(launch(Some(path.clone())), defaults);
+        for (data, expected) in [
+            (json!({"interface":"minimal"}), (Interface::Minimal, Some(ThemePreference::Dark), false)),
+            (json!({"theme":"light"}), (Interface::Engineer, Some(ThemePreference::Light), false)),
+            (json!({"interface":"revit","theme":"system"}), (Interface::Full, Some(ThemePreference::System), false)),
+            (json!({"theme":"dark","light_canvas":true}), (Interface::Engineer, Some(ThemePreference::Dark), true)),
+        ] {
+            std::fs::write(&path, data.to_string()).unwrap();
+            assert_eq!(launch(Some(path.clone())), expected);
+        }
+    }
+
+    #[test]
+    fn focus_workspace_round_trips_without_changing_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut app = BimApp::new(Default::default());
+        app.use_settings(path.clone());
+        let ctx = Context::default();
+        ctx.set_theme(ThemePreference::Dark);
+        app.lang = Lang::Russian;
+        app.interface = Interface::Engineer;
+        app.focus_layout.navigator = Some(Navigator::Sheets);
+        app.focus_layout.navigator_width = Some(400);
+        app.focus_layout.parameters_width = Some(328);
+        app.focus_layout.review_width = 80;
+        app.focus_layout.review_height = 70;
+        app.focus_layout.review_x = 90;
+        app.focus_layout.review_y = 25;
+        app.focus_layout.pinned_parameters = true;
+        app.report_places = 5;
+        app.sheet_grouping = crate::browser::documents::Grouping::System;
+        app.selection = vec![123];
+        app.focus_saved_selection.push((123, app.session.revision()));
+        app.focus_show_properties = Some(123);
+        app.network_view.visibility =
+            Some(crate::engineer::directory::Visibility::Isolate(std::sync::Arc::new(std::collections::BTreeSet::from([123]))));
+        app.network_review = Some(Default::default());
+        app.network_search = String::from("#123");
+        app.tool = crate::Tool::Run("wire", None);
+        let model = app.session.model.clone();
+        app.keep_settings(&ctx);
+        assert!(std::sync::Arc::ptr_eq(&model, &app.session.model));
+        let mut new = BimApp::new(Default::default());
+        new.use_settings(path);
+        assert_eq!(new.focus_layout, app.focus_layout);
+        assert_eq!(new.report_places, 5);
+        assert_eq!(new.lang, Lang::Russian);
+        assert_eq!(new.interface, Interface::Engineer);
+        assert!(new.selection.is_empty());
+        assert_eq!(new.tool, crate::Tool::Modify);
+        app.reopened();
+        assert_eq!(app.focus_layout, new.focus_layout);
+        assert_eq!(app.sheet_grouping, crate::browser::documents::Grouping::System);
+        assert_eq!(app.report_places, 5);
+        assert!(app.selection.is_empty());
+        assert_eq!(app.tool, crate::Tool::Modify);
+        assert!(app.focus_saved_selection.is_empty());
+        assert!(app.focus_show_properties.is_none());
+        assert!(app.network_view.visibility.is_none());
+        assert!(app.network_review.is_none());
+        assert!(app.network_search.is_empty());
+        app.reset_focus_layout();
+        assert_eq!(app.focus_layout, Default::default());
+        assert_eq!(app.lang, Lang::Russian);
+        assert_eq!(app.report_places, 5);
+    }
+
+    #[test]
+    fn focus_workspace_ignores_bad_fields_and_fits_small_windows() {
+        let app = BimApp::new(Default::default());
+        let base = app.settings_now(ThemePreference::System);
+        let read = |value: Value| Settings::from_json(&value, base.clone());
+        assert_eq!(read(json!({"theme":"dark", "focus_layout": []})).focus_layout, Default::default());
+        let settings = read(json!({
+            "focus_layout": {"navigator":"systems", "navigator_width": 99999, "review_width": 222,
+                             "review_height": "large", "review_x": 100, "review_y": 100},
+            "report_places": 91
+        }));
+        assert_eq!(settings.focus_layout.navigator, Some(Navigator::Systems));
+        assert_eq!(settings.focus_layout.navigator_width, None);
+        assert_eq!(settings.focus_layout.review_width, 100);
+        assert_eq!(settings.focus_layout.review_height, 100);
+        assert_eq!(settings.report_places, 3);
+        for width in [640., 903., 1390.] {
+            let screen = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(width, 910.));
+            let (rect, paired) = settings.focus_layout.review_rect(screen, true);
+            assert!(screen.contains_rect(rect));
+            assert_eq!(paired, width >= 1200.);
+        }
+    }
 }

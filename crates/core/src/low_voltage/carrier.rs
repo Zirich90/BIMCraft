@@ -308,6 +308,7 @@ impl Model {
 }
 
 pub(crate) fn check_run(m: &Model, who: &str, category: &str, r: &Run, t: &RunType) -> Result<(), String> {
+    super::hardware::check(r, category)?;
     if r.compartments.len() > 32 || (!r.compartments.is_empty() && (category != "cablecarrier" || t.round)) {
         return Err(format!("{who}: at most 32 compartments belong to a rectangular cable carrier"));
     }

@@ -177,6 +177,7 @@ pub const MAX_SLOPE: f64 = 75.0;
 /// 2: the library has ids and GUIDs too
 /// (`library`), and what names a library entry holds its GUID. 1: elements have GUIDs, ids six digits, and what points at
 /// an element holds its GUID. None (0): a file from before.
+/// 29: annotation families. Files through 28 use the default options and need no data rewrite.
 /// 28: the union of this fork's low-voltage line (19 to 27, whose steps are all serde defaults) and 0.12's 20. The two
 /// lines stamped the same numbers with different schemas, so every step below reads both: what either line adds, the other
 /// defaults, and the project-information step runs for any file, as it changes nothing once done.
@@ -193,7 +194,7 @@ pub const MAX_SLOPE: f64 = 75.0;
 /// georeference and lose where the project stands; and it would read spot coordinates (a spot's `coordinate`, `type`, `origin`,
 /// `leader`, `shoulder` and `end`) and a level's `elevation_base` as spot elevations from the Project Base Point. A file of 19
 /// needs no step: its georeference is the active site, both points at the internal origin.
-pub const FORMAT: u32 = 28;
+pub const FORMAT: u32 = 29;
 /// How far past the model a level reaches without an extent of its own, mm.
 pub const LEVEL_PAST: f64 = 1000.0;
 
@@ -947,6 +948,9 @@ pub struct Room {
     /// A point inside the room. The boundary is found from the walls around it, so it follows
     /// them when they move.
     pub point: P2,
+    /// Explicit caption position in plan coordinates. Absent until the caption is moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_at: Option<P2>,
     pub name: String,
     pub number: String,
     /// What a file from before format 20 holds, a colour of the room's own on plans: `Model::migrate` moves it to a room
@@ -965,6 +969,9 @@ pub struct Room {
     /// Revit's Limit Offset: its top, this far above its upper limit (mm).
     #[serde(default = "room_limit_offset", skip_serializing_if = "is_room_limit_offset")]
     pub limit_offset: f64,
+    /// Rise per horizontal millimetre of an imported planar room top. The limit offset is at the room point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_gradient: Option<P2>,
     /// Frozen, it keeps the boundary it had when frozen (`kept`) and the walls are never searched for it again: it keeps its
     /// size whatever the walls do, and a project of many rooms is drawn and scheduled without finding each one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1039,6 +1046,7 @@ impl Room {
             type_name: ROOM_TYPE.into(),
             level,
             point,
+            caption_at: None,
             name: name.into(),
             number: number.into(),
             colour: None,
@@ -1046,6 +1054,7 @@ impl Room {
             base_offset: 0.0,
             top_level: None,
             limit_offset: ROOM_LIMIT_OFFSET,
+            top_gradient: None,
             frozen: false,
             kept: None,
             floor: Finish::None,
@@ -1444,6 +1453,23 @@ pub struct Note {
     pub override_format: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<crate::text::Run>,
+}
+
+/// An annotation family instance in one flat view. Its origin is in the view's coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Annotation {
+    pub view: Guid,
+    pub family: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub at: P2,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
 }
 
 /// A scan placed: the project's `cloud`, its middle at `at` in plan and `offset` mm over `level`, turned `angle` degrees
@@ -1942,9 +1968,13 @@ pub struct Run {
     pub route: Option<Guid>,
     #[serde(default)]
     pub local_offset: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_color: Option<[u8; 3]>,
     /// Manual carrier size boundary: never changed by automatic sizing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub size_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports: Option<crate::low_voltage::hardware::Supports>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub compartments: BTreeMap<String, CarrierCompartment>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1979,7 +2009,9 @@ impl Default for Run {
             carrier: None,
             route: None,
             local_offset: 0.0,
+            plan_color: None,
             size_locked: false,
+            supports: None,
             compartments: BTreeMap::new(),
             compartment: String::new(),
             params: BTreeMap::new(),
@@ -1998,6 +2030,8 @@ pub struct WireConnection {
     #[serde(default)]
     pub end: u8,
     pub point: [f64; 3],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic: bool,
     pub in_carrier: bool,
     /// This end's route; absent means the main wire's route, unless detached at `landing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2059,6 +2093,8 @@ pub struct Feeder {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Component {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_junction: bool,
     /// Frames in component-local coordinates; None uses the definition test placement. A component whose frame comes from
     /// its adaptive points (this set, or its family adaptive: `Model::placed_by_points`) takes no `host`: `Model::check`
     /// refuses one, and `Model::component_placement` and `Model::settle_hosts` leave it as its points place it.
@@ -2083,9 +2119,18 @@ pub struct Component {
     pub mount: Option<RunMount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector_space: Option<DetectorSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack: Option<crate::low_voltage::rack::Layout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack_rating: Option<crate::low_voltage::rack::power::loads::Rating>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_cord_mm: Option<u32>,
     /// Empty means any side; directions belong to the equipment, not the view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connection_sides: Vec<DeviceSide>,
+    /// First system owns the material position; remaining systems can show the component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub systems: Vec<crate::low_voltage::systems::System>,
     /// What a work plane-based component stands on, where that isn't its level: its place on a reference plane, which its
     /// `at` and `offset` are worked out from (`crate::hosting`). None, it is on `level`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2436,6 +2481,8 @@ impl Facing {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sheet {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rack_views: Vec<crate::low_voltage::rack::sheet::Elevation>,
     pub number: String,
     pub name: String,
     pub size: String,
@@ -2558,7 +2605,8 @@ macro_rules! visit_refs {
                 }
             }
             Element::PanelSchedule(ps) => f(& $($m)? ps.panel),
-            Element::Grid(_) | Element::RefPlane(_) | Element::Sheet(_) | Element::Schedule(_) | Element::ProjectInfo(_) => {}
+            Element::Sheet(sh) => { for view in & $($m)? sh.rack_views {f(& $($m)? view.cabinet);} }
+            Element::Grid(_) | Element::RefPlane(_) | Element::Schedule(_) | Element::ProjectInfo(_) => {}
             Element::Link(l) => {
                 for group in & $($m)? l.detector_groups {
                     f(& $($m)? group.room);
@@ -2618,6 +2666,11 @@ macro_rules! visit_refs {
                 f(& $($m)? v.sheet);
                 f(& $($m)? v.view);
             }
+            Element::ElectricalNode(node) => {
+                for member in & $($m)? node.devices { f(member); }
+                if let Some(p) = & $($m)? node.placement { f(& $($m)? p.view); }
+                if let Some(p) = & $($m)? node.detail { f(& $($m)? p.sheet); }
+            }
             Element::ElectricalTerminal(terminal) => f(& $($m)? terminal.device),
             Element::ElectricalLine(line) => crate::low_voltage::lines::visit_line!(line, f, $($m)?),
             run_arm!(r) => {
@@ -2646,6 +2699,7 @@ macro_rules! visit_refs {
             }
             Element::Component(c) => {
                 f(& $($m)? c.level);
+                if let Some(crate::low_voltage::rack::Layout::Member { cabinet, .. }) = & $($m)? c.rack { f(cabinet); }
                 if let Some(mount) = & $($m)? c.mount { f(& $($m)? mount.host); }
                 if let Some(p) = & $($m)? c.provision {
                     if let Some(g) = & $($m)? p.host { f(g); }
@@ -2666,6 +2720,7 @@ macro_rules! visit_refs {
                 if let Some(g) = & $($m)? r.join { f(g) }
             }
             Element::Text(n) => f(& $($m)? n.view),
+            Element::Annotation(a) => f(& $($m)? a.view),
             Element::DetailLine(l) => f(& $($m)? l.view),
             Element::FilledRegion(r) => f(& $($m)? r.view),
             Element::DetailGroup(g) => f(& $($m)? g.view),
@@ -2741,6 +2796,7 @@ pub enum Element {
     CableCarrier(Run),
     Wire(Run),
     ElectricalLine(ElectricalLine),
+    ElectricalNode(crate::low_voltage::nodes::ElectricalNode),
     ElectricalTerminal(ElectricalTerminal),
     DownConductor(Run),
     GroundConductor(Run),
@@ -2754,6 +2810,8 @@ pub enum Element {
     Railing(Railing),
     Roof(Roof),
     Text(Note),
+    /// An annotation family placed in a sheet or a flat view; of Revit's Annotation Symbols.
+    Annotation(Annotation),
     /// A detail line: drawn in one view, in a line style; of the Lines category, as Revit's.
     #[serde(rename = "line")]
     DetailLine(DetailLine),
@@ -2801,6 +2859,7 @@ impl Element {
             | Element::Footing(Column { params, .. })
             | run_arm!(Run { params, .. })
             | Element::Component(Component { params, .. })
+            | Element::Annotation(Annotation { params, .. })
             | Element::Stair(Stair { params, .. })
             | Element::Ramp(Ramp { params, .. })
             | Element::Railing(Railing { params, .. })
@@ -2825,6 +2884,7 @@ impl Element {
             | Element::Footing(Column { params, .. })
             | run_arm!(Run { params, .. })
             | Element::Component(Component { params, .. })
+            | Element::Annotation(Annotation { params, .. })
             | Element::Stair(Stair { params, .. })
             | Element::Ramp(Ramp { params, .. })
             | Element::Railing(Railing { params, .. })
@@ -2880,6 +2940,7 @@ impl Element {
     pub fn family(&self) -> Option<(&str, &str)> {
         match self {
             Element::Component(c) => Some((&c.family, &c.type_name)),
+            Element::Annotation(a) => Some((&a.family, &a.type_name)),
             Element::Door(o) | Element::Window(o) => o.family.as_deref().map(|f| (f, o.type_name.as_str())),
             _ => None,
         }
@@ -2948,6 +3009,7 @@ impl Element {
     pub fn family_mut(&mut self) -> Option<&mut String> {
         match self {
             Element::Component(c) => Some(&mut c.family),
+            Element::Annotation(a) => Some(&mut a.family),
             Element::Door(o) | Element::Window(o) => o.family.as_mut(),
             _ => None,
         }
@@ -2956,6 +3018,7 @@ impl Element {
     pub fn category(&self) -> &'static str {
         match self {
             Element::Text(_) => "text",
+            Element::Annotation(_) => "annotation",
             Element::DetailLine(_) => "line",
             Element::FilledRegion(_) => "region",
             Element::DetailGroup(_) => "detailgroup",
@@ -3005,6 +3068,7 @@ impl Element {
             Element::CableTray(_) => "cabletray",
             Element::Wire(_) => "wire",
             Element::ElectricalLine(_) => "electricalline",
+            Element::ElectricalNode(_) => "electricalnode",
             Element::ElectricalTerminal(_) => "electricalterminal",
             Element::DownConductor(_) => "downconductor",
             Element::GroundConductor(_) => "groundconductor",
@@ -3642,6 +3706,18 @@ pub struct Model {
     pub language: Language,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier_settings: Option<CarrierSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub support_products: Vec<crate::low_voltage::support_catalogue::Product>,
+    #[serde(default, skip_serializing_if = "crate::low_voltage::assemblies::Book::empty")]
+    pub assemblies: crate::low_voltage::assemblies::Book,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_groups: Vec<crate::low_voltage::quantity::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passage_products: Vec<crate::low_voltage::passages::Product>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passages: Vec<crate::low_voltage::passages::Passage>,
+    #[serde(default, skip_serializing_if = "crate::low_voltage::systems::Graphics::is_default")]
+    pub low_voltage_graphics: crate::low_voltage::systems::Graphics,
     #[serde(default)]
     pub fire_standard: crate::standards::FireStandard,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3846,6 +3922,12 @@ impl Model {
             units: Units::default(),
             language,
             carrier_settings: None,
+            support_products: Vec::new(),
+            assemblies: Default::default(),
+            spec_groups: Vec::new(),
+            passage_products: Vec::new(),
+            passages: Vec::new(),
+            low_voltage_graphics: Default::default(),
             fire_standard: crate::standards::FireStandard::default(),
             electrical_mark_templates: BTreeMap::new(),
             catalogue_retired: BTreeSet::new(),
@@ -3923,7 +4005,7 @@ impl Model {
             m.materials.insert(language.word(name).into(), Material { color, cut, surface, texture, transparency, ..Material::default() });
         }
         m.families = crate::family::library(language).into();
-        for (n, t) in [("Generic - 200mm", 200.0), ("Interior - 100mm", 100.0)] {
+        for (n, t) in [(ui_msg!("Generic - 200mm"), 200.0), (ui_msg!("Interior - 100mm"), 100.0)] {
             m.types.wall.insert(n.into(), WallType { thickness: t, layers: Vec::new() });
         }
         // An exterior wall's layers, outside in: brick, insulation, a block core, plaster.
@@ -3939,105 +4021,113 @@ impl Model {
             layer(Function::Structure, "Concrete block", 140.0),
             layer(Function::Finish, "Plaster", 10.0),
         ];
-        m.types.wall.insert("Exterior - 300mm".into(), WallType { thickness: 300.0, layers });
-        m.types.floor.insert("Generic - 200mm".into(), FloorType { thickness: 200.0, layers: Vec::new() });
-        for (n, w) in [("Single 900 x 2100", 900.0), ("Single 800 x 2100", 800.0)] {
+        m.types.wall.insert(ui_msg!("Exterior - 300mm").into(), WallType { thickness: 300.0, layers });
+        m.types.floor.insert(ui_msg!("Generic - 200mm").into(), FloorType { thickness: 200.0, layers: Vec::new() });
+        for (n, w) in [(ui_msg!("Single 900 x 2100"), 900.0), (ui_msg!("Single 800 x 2100"), 800.0)] {
             m.types.door.insert(n.into(), OpeningType { width: w, height: 2100.0, sill: 0.0, operation: None });
         }
-        for (n, w, h, s) in [("Fixed 1200 x 1500", 1200.0, 1500.0, 900.0), ("Fixed 600 x 900", 600.0, 900.0, 1100.0)] {
+        for (n, w, h, s) in [(ui_msg!("Fixed 1200 x 1500"), 1200.0, 1500.0, 900.0), (ui_msg!("Fixed 600 x 900"), 600.0, 900.0, 1100.0)] {
             m.types.window.insert(n.into(), OpeningType { width: w, height: h, sill: s, operation: None });
         }
-        m.types.column.insert("Rectangular 400 x 400".into(), ColumnType { width: 400.0, depth: 400.0, round: false, profile: None });
-        m.types.column.insert("Round 300".into(), ColumnType { width: 300.0, depth: 300.0, round: true, profile: None });
+        m.types
+            .column
+            .insert(ui_msg!("Rectangular 400 x 400").into(), ColumnType { width: 400.0, depth: 400.0, round: false, profile: None });
+        m.types.column.insert(ui_msg!("Round 300").into(), ColumnType { width: 300.0, depth: 300.0, round: true, profile: None });
         // The structure's: concrete columns, footings, beams and strip footings.
         for (n, w, d, round) in [
-            ("Concrete 300 x 300", 300.0, 300.0, false),
-            ("Concrete 200 x 500", 200.0, 500.0, false),
-            ("Concrete Round 400", 400.0, 400.0, true),
+            (ui_msg!("Concrete 300 x 300"), 300.0, 300.0, false),
+            (ui_msg!("Concrete 200 x 500"), 200.0, 500.0, false),
+            (ui_msg!("Concrete Round 400"), 400.0, 400.0, true),
         ] {
             m.types.structural_column.insert(n.into(), ColumnType { width: w, depth: d, round, profile: None });
         }
-        for (n, w) in [("Footing 1200 x 1200", 1200.0), ("Footing 1500 x 1500", 1500.0)] {
+        for (n, w) in [(ui_msg!("Footing 1200 x 1200"), 1200.0), (ui_msg!("Footing 1500 x 1500"), 1500.0)] {
             m.types.footing.insert(n.into(), ColumnType { width: w, depth: w, round: false, profile: None });
         }
         let run =
             |width, depth, round, material: &str| RunType { width, depth, round, material: language.word(material).into(), profile: None };
         let beams = [
-            ("Beam 200 x 500", run(200.0, 500.0, false, "Concrete")),
-            ("Beam 150 x 400", run(150.0, 400.0, false, "Concrete")),
-            ("Steel Tube 150", run(150.0, 150.0, true, "Metal")),
+            (ui_msg!("Beam 200 x 500"), run(200.0, 500.0, false, "Concrete")),
+            (ui_msg!("Beam 150 x 400"), run(150.0, 400.0, false, "Concrete")),
+            (ui_msg!("Steel Tube 150"), run(150.0, 150.0, true, "Metal")),
         ];
         m.types.runs.insert("beam".into(), beams.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
-        m.types.runs.insert("stripfooting".into(), BTreeMap::from([("Strip 600 x 300".to_string(), run(600.0, 300.0, false, "Concrete"))]));
+        m.types.runs.insert(
+            "stripfooting".into(),
+            BTreeMap::from([(ui_msg!("Strip 600 x 300").to_string(), run(600.0, 300.0, false, "Concrete"))]),
+        );
         // The plumbing's: PVC for cold water and drains (outside diameters, mm) and copper for hot water.
         let pipes = [
-            ("PVC 25", run(25.0, 25.0, true, "PVC")),
-            ("PVC 50", run(50.0, 50.0, true, "PVC")),
-            ("PVC 110", run(110.0, 110.0, true, "PVC")),
-            ("Copper 22", run(22.0, 22.0, true, "Copper")),
+            (ui_msg!("PVC 25"), run(25.0, 25.0, true, "PVC")),
+            (ui_msg!("PVC 50"), run(50.0, 50.0, true, "PVC")),
+            (ui_msg!("PVC 110"), run(110.0, 110.0, true, "PVC")),
+            (ui_msg!("Copper 22"), run(22.0, 22.0, true, "Copper")),
         ];
         m.types.runs.insert("pipe".into(), pipes.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         // The electrical's: PVC and steel conduits (eletrodutos), perforated trays (eletrocalhas) and wires, by their outside size.
         let cablecarriers = [
-            ("PVC 20", run(20.0, 20.0, true, "PVC")),
-            ("PVC 25", run(25.0, 25.0, true, "PVC")),
-            ("PVC 32", run(32.0, 32.0, true, "PVC")),
-            ("Steel 25", run(25.0, 25.0, true, "Metal")),
-            ("Channel 40 x 25", run(40.0, 25.0, false, "Metal")),
-            ("Tray 50 x 50", run(50.0, 50.0, false, "Metal")),
-            ("Tray 100 x 50", run(100.0, 50.0, false, "Metal")),
-            ("Tray 200 x 50", run(200.0, 50.0, false, "Metal")),
+            (ui_msg!("PVC 20"), run(20.0, 20.0, true, "PVC")),
+            (ui_msg!("PVC 25"), run(25.0, 25.0, true, "PVC")),
+            (ui_msg!("PVC 32"), run(32.0, 32.0, true, "PVC")),
+            (ui_msg!("Steel 25"), run(25.0, 25.0, true, "Metal")),
+            (ui_msg!("Channel 40 x 25"), run(40.0, 25.0, false, "Metal")),
+            (ui_msg!("Tray 50 x 50"), run(50.0, 50.0, false, "Metal")),
+            (ui_msg!("Tray 100 x 50"), run(100.0, 50.0, false, "Metal")),
+            (ui_msg!("Tray 200 x 50"), run(200.0, 50.0, false, "Metal")),
         ];
         m.types.runs.insert("cablecarrier".into(), cablecarriers.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         let ducts = [
-            ("Rectangular 400 x 300", run(400.0, 300.0, false, "Metal")),
-            ("Rectangular 600 x 400", run(600.0, 400.0, false, "Metal")),
-            ("Round 300", run(300.0, 300.0, true, "Metal")),
+            (ui_msg!("Rectangular 400 x 300"), run(400.0, 300.0, false, "Metal")),
+            (ui_msg!("Rectangular 600 x 400"), run(600.0, 400.0, false, "Metal")),
+            (ui_msg!("Round 300"), run(300.0, 300.0, true, "Metal")),
         ];
         m.types.runs.insert("duct".into(), ducts.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         let wires = [
-            ("Wire 2.5", run(4.0, 4.0, true, "Copper")),
-            ("Wire 4", run(5.0, 5.0, true, "Copper")),
-            ("Wire 6", run(6.5, 6.5, true, "Copper")),
+            (ui_msg!("Wire 2.5"), run(4.0, 4.0, true, "Copper")),
+            (ui_msg!("Wire 4"), run(5.0, 5.0, true, "Copper")),
+            (ui_msg!("Wire 6"), run(6.5, 6.5, true, "Copper")),
         ];
         // Lightning protection (NBR 5419): down conductors in steel, copper or flat steel strip, earthing conductors in bare copper.
         let down = [
-            ("Steel 8", run(8.0, 8.0, true, "Metal")),
-            ("Copper 8", run(8.0, 8.0, true, "Copper")),
-            ("Flat 25 x 3", run(25.0, 3.0, false, "Metal")),
+            (ui_msg!("Steel 8"), run(8.0, 8.0, true, "Metal")),
+            (ui_msg!("Copper 8"), run(8.0, 8.0, true, "Copper")),
+            (ui_msg!("Flat 25 x 3"), run(25.0, 3.0, false, "Metal")),
         ];
         m.types.runs.insert("downconductor".into(), down.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
-        let ground = [("Copper 9", run(9.0, 9.0, true, "Copper")), ("Steel 8", run(8.0, 8.0, true, "Metal"))];
+        let ground = [(ui_msg!("Copper 9"), run(9.0, 9.0, true, "Copper")), (ui_msg!("Steel 8"), run(8.0, 8.0, true, "Metal"))];
         m.types.runs.insert("groundconductor".into(), ground.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         // Data and voice cabling (NBR 14565): twisted pair by category, and an optical cable.
-        let cables =
-            [("Cat6", run(6.0, 6.0, true, "PVC")), ("Cat6A", run(7.5, 7.5, true, "PVC")), ("Optical 3", run(3.0, 3.0, true, "PVC"))];
+        let cables = [
+            ("Cat6", run(6.0, 6.0, true, "PVC")),
+            ("Cat6A", run(7.5, 7.5, true, "PVC")),
+            (ui_msg!("Optical 3"), run(3.0, 3.0, true, "PVC")),
+        ];
         m.types.runs.insert("cable".into(), cables.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         m.types.runs.insert("wire".into(), wires.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         // The electrical's: PVC and steel conduits (eletrodutos), perforated trays (eletrocalhas) and wires, by their outside size.
         let conduits = [
-            ("PVC 20", run(20.0, 20.0, true, "PVC")),
-            ("PVC 25", run(25.0, 25.0, true, "PVC")),
-            ("PVC 32", run(32.0, 32.0, true, "PVC")),
-            ("Steel 25", run(25.0, 25.0, true, "Metal")),
+            (ui_msg!("PVC 20"), run(20.0, 20.0, true, "PVC")),
+            (ui_msg!("PVC 25"), run(25.0, 25.0, true, "PVC")),
+            (ui_msg!("PVC 32"), run(32.0, 32.0, true, "PVC")),
+            (ui_msg!("Steel 25"), run(25.0, 25.0, true, "Metal")),
         ];
         m.types.runs.insert("conduit".into(), conduits.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         let trays = [
-            ("Perforated 100 x 50", run(100.0, 50.0, false, "Metal")),
-            ("Perforated 200 x 50", run(200.0, 50.0, false, "Metal")),
-            ("Perforated 300 x 100", run(300.0, 100.0, false, "Metal")),
+            (ui_msg!("Perforated 100 x 50"), run(100.0, 50.0, false, "Metal")),
+            (ui_msg!("Perforated 200 x 50"), run(200.0, 50.0, false, "Metal")),
+            (ui_msg!("Perforated 300 x 100"), run(300.0, 100.0, false, "Metal")),
         ];
         m.types.runs.insert("cabletray".into(), trays.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
         let wires = [
-            ("Wire 2.5", run(4.0, 4.0, true, "Copper")),
-            ("Wire 4", run(5.0, 5.0, true, "Copper")),
-            ("Wire 6", run(6.5, 6.5, true, "Copper")),
+            (ui_msg!("Wire 2.5"), run(4.0, 4.0, true, "Copper")),
+            (ui_msg!("Wire 4"), run(5.0, 5.0, true, "Copper")),
+            (ui_msg!("Wire 6"), run(6.5, 6.5, true, "Copper")),
         ];
         m.types.runs.insert("wire".into(), wires.into_iter().map(|(n, t)| (n.to_string(), t)).collect());
-        m.types.roof.insert("Generic - 300mm".into(), RoofType { thickness: 300.0, layers: Vec::new() });
-        m.types.ceiling.insert("Generic - 20mm".into(), CeilingType { thickness: 20.0, grid: 0.0, layers: Vec::new() });
-        m.types.ceiling.insert("Tile 600 x 600".into(), CeilingType { thickness: 20.0, grid: 600.0, layers: Vec::new() });
-        m.types.railing.insert("Railing - 1000mm".into(), RailingType { height: 1000.0, spacing: 120.0 });
+        m.types.roof.insert(ui_msg!("Generic - 300mm").into(), RoofType { thickness: 300.0, layers: Vec::new() });
+        m.types.ceiling.insert(ui_msg!("Generic - 20mm").into(), CeilingType { thickness: 20.0, grid: 0.0, layers: Vec::new() });
+        m.types.ceiling.insert(ui_msg!("Tile 600 x 600").into(), CeilingType { thickness: 20.0, grid: 600.0, layers: Vec::new() });
+        m.types.railing.insert(ui_msg!("Railing - 1000mm").into(), RailingType { height: 1000.0, spacing: 120.0 });
         m.types.room.insert(ROOM_TYPE.into(), RoomType::default());
         let level = language.word("Level");
         m.insert(Element::Level(Level::new(format!("{level} 1"), 0.0)));
@@ -4225,6 +4315,7 @@ impl Model {
         }
         let Some(f) = self.families.get(&c.family) else { return Vec::new() };
         let Ok(pieces) = f.values(&c.type_name, &c.params).and_then(|v| f.pieces_at(&v, c.adaptive.as_ref())) else { return Vec::new() };
+        let pieces = f.device_pieces(&c.type_name, pieces);
         if !c.mirrored {
             return pieces;
         }
@@ -4430,21 +4521,43 @@ impl Model {
 
     fn component_marks_at(&self, c: &Component, detail: Option<crate::graphics::Detail>) -> Vec<crate::family::Mark> {
         let Some(f) = self.families.get(&c.family) else { return Vec::new() };
-        if f.symbols.is_empty() {
+        if f.symbols.is_empty() && f.device_symbol(&c.type_name).is_none() {
             return Vec::new();
         }
         // Tilted with its plane, it has no plan of its own to draw its symbols in.
         if !self.component_placement(c).upright {
             return Vec::new();
         }
-        let marks = f.values(&c.type_name, &c.params).and_then(|v| match detail {
-            Some(d) => f.marks_in(&v, d).map(|m| m.into_iter().map(|(k, _)| k).collect()),
-            None => f.marks(&v),
+        let marks = f.device_marks(&c.type_name).map(Ok).unwrap_or_else(|| {
+            f.values(&c.type_name, &c.params).and_then(|v| match detail {
+                Some(d) => f.marks_in(&v, d).map(|m| m.into_iter().map(|(k, _)| k).collect()),
+                None => f.marks(&v),
+            })
         });
         let Ok(marks) = marks else { return Vec::new() };
         let (sin, cos) = c.angle.to_radians().sin_cos();
         let flip = if c.mirrored { -1.0 } else { 1.0 };
-        marks.iter().map(|k| k.map(|q| P2(c.at.0 + q.0 * cos - flip * q.1 * sin, c.at.1 + q.0 * sin + flip * q.1 * cos))).collect()
+        let turn = |q: P2| P2(q.0 * cos - flip * q.1 * sin, q.0 * sin + flip * q.1 * cos);
+        let mut at = c.at;
+        if let Some(mount) = &c.mount
+            && matches!(mount.face.as_str(), "exterior" | "interior")
+            && let Ok((_, _, normal)) = self.run_mount_frame(mount)
+        {
+            // A symbolic outline can be much larger than the physical body. Seat its own back edge on the same face.
+            let n = P2(normal[0], normal[1]);
+            let back = marks
+                .iter()
+                .filter_map(|mark| match mark {
+                    crate::family::Mark::Line(points) => points.iter().map(|q| turn(*q).dot(n)).min_by(f64::total_cmp),
+                    crate::family::Mark::Dot { centre, radius } => Some(turn(*centre).dot(n) - radius),
+                    crate::family::Mark::Label { .. } => None,
+                })
+                .min_by(f64::total_cmp);
+            if let Some(back) = back {
+                at = at - n * back;
+            }
+        }
+        marks.iter().map(|k| k.map(|q| at + turn(q))).collect()
     }
 
     /// Where component `c`'s room is found from: its family's room calculation point for its values, mirrored, turned and
@@ -5576,12 +5689,15 @@ impl Model {
         }
     }
 
-    /// The plan an annotation is in: a level's own, or a plan view; none for what isn't annotation of a plan.
+    /// The view an annotation is in: a level's own plan, a plan view, a sheet, a section, an elevation or a detail view;
+    /// none for what isn't annotation.
     pub fn annotation_plan(&self, e: &Element) -> Option<Guid> {
         match e {
             Element::Dimension(d) => Some(d.view.unwrap_or(d.level)),
+            Element::ElectricalNode(n) => n.placement.as_ref().map(|p| p.view),
             Element::Tag(t) => t.view.or_else(|| self.level_of(e)),
             Element::Text(Note { view, .. })
+            | Element::Annotation(Annotation { view, .. })
             | Element::Spot(Spot { view, .. })
             | Element::DetailLine(DetailLine { view, .. })
             | Element::FilledRegion(FilledRegion { view, .. })
@@ -5896,8 +6012,9 @@ impl Model {
             Element::Tag(t) => self.elements.get(t.host).filter(|h| !matches!(h, Element::Tag(_))).and_then(|h| self.level_of(h)),
             // On the board's level: its plan is where it is drawn.
             Element::Circuit(c) => self.elements.get(c.panel).filter(|h| matches!(h, Element::Component(_))).and_then(|h| self.level_of(h)),
-            // Notes and spot elevations in a level's plan.
+            // Notes, annotation symbols and spot elevations in a level's plan.
             Element::Text(Note { view, .. })
+            | Element::Annotation(Annotation { view, .. })
             | Element::Spot(Spot { view, .. })
             | Element::DetailLine(DetailLine { view, .. })
             | Element::FilledRegion(FilledRegion { view, .. })
@@ -5905,6 +6022,7 @@ impl Model {
             | Element::RepeatingDetail(RepeatingDetail { view, .. }) => self.plan_level(*view).map(|l| self.guid(l)),
             // A plan view stands on its level: it goes with it.
             Element::PlanView(v) => Some(v.level),
+            Element::ElectricalNode(n) => self.plan_level(n.placement.as_ref()?.view).map(|l| self.guid(l)),
             Element::Level(_)
             | Element::Grid(_)
             | Element::RefPlane(_)
@@ -6816,6 +6934,7 @@ impl Model {
             }
             Element::Column(c) | Element::StructuralColumn(c) | Element::Footing(c) => Some(c.at),
             Element::Component(c) => c.is_placed().then_some(c.at),
+            Element::ElectricalNode(n) => n.placement.as_ref().map(|p| p.at),
             Element::Room(r) => Some(r.point),
             Element::PropertyLine(pl) => Some(geom::centroid(&pl.points)),
             run_arm!(r) => middle(r.start, r.end),
@@ -7656,6 +7775,19 @@ impl Model {
         (self.elevation(r.level) + r.base_offset, self.elevation(r.top_level.unwrap_or(r.level)) + r.limit_offset)
     }
 
+    pub fn room_top_plane(&self, room: &Room) -> walls::Plane {
+        let g = room.top_gradient.unwrap_or_default();
+        walls::Plane { z: self.room_span(room).1 - g.dot(room.point), g }
+    }
+
+    /// Integral of the height over the room footprint, excluding its islands.
+    pub fn room_volume(&self, room: &Room, region: &Region) -> f64 {
+        let height = self.room_height(room);
+        let Some(g) = room.top_gradient else { return region.area() * height };
+        let volume = |ring: &[P2]| geom::area(ring).abs() * (height + g.dot(geom::centroid(ring) - room.point));
+        volume(&region.outer) - region.holes.iter().map(|ring| volume(ring)).sum::<f64>()
+    }
+
     /// A room's Unbounded Height: from its bottom up to its top (`room_span`).
     pub fn room_height(&self, r: &Room) -> f64 {
         let (bottom, top) = self.room_span(r);
@@ -7732,6 +7864,27 @@ impl Model {
                 if let Some(l) = n.leader {
                     point(&format!("{who} leader"), l)?;
                 }
+            }
+            Element::Annotation(a) => {
+                point(who, a.at)?;
+                coord(&format!("{who} angle"), a.angle)?;
+                let f = self.families.get(&a.family).ok_or_else(|| {
+                    let names: Vec<&str> = self.families.keys().map(String::as_str).collect();
+                    format!("{who}: family `{}` doesn't exist (there are: {})", a.family, names.join(", "))
+                })?;
+                if !f.is_annotation() {
+                    return Err(format!(
+                        "{who}: family `{}` is a component's, not an annotation family (its category is not `annotation`)",
+                        a.family
+                    ));
+                }
+                if let Some(k) = a.params.keys().find(|k| !f.parameters.iter().any(|p| p.name == **k)) {
+                    let names: Vec<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+                    return Err(format!("{who}: `{k}` isn't a parameter of `{}` (there are: {})", a.family, names.join(", ")));
+                }
+                self.family_values_ok(who, &a.family, f, &a.params)?;
+                let values = f.values(&a.type_name, &a.params).map_err(|e| format!("{who}: {e}"))?;
+                crate::family::annotation::marks(f, &values).map_err(|e| format!("{who}: {e}"))?;
             }
             Element::DetailLine(l) => {
                 l.check(who)?;
@@ -7907,9 +8060,7 @@ impl Model {
         if self.print_sets.len() > crate::printset::MAX_SETS {
             return Err(format!("the project has {} print sets; it holds up to {}", self.print_sets.len(), crate::printset::MAX_SETS));
         }
-        for (n, p) in &self.print_sets {
-            p.check(n)?;
-        }
+        self.check_print_sets()?;
         if self.publish_sets.len() > crate::publish::MAX_SETS {
             return Err(format!(
                 "the project has {} publishing sets; it holds up to {}",
@@ -8222,6 +8373,21 @@ impl Model {
         self.check_ids()
     }
 
+    fn check_print_sets(&self) -> Result<(), String> {
+        let mut numbered = BTreeSet::new();
+        for (n, p) in &self.print_sets {
+            p.check(n)?;
+            if let Some(first) = &p.first_sheet {
+                for (i, (g, sh)) in p.views.iter().filter_map(|&g| self.sheet(g).map(|s| (g, s))).enumerate() {
+                    if !numbered.insert(g) || crate::printset::PrintSet::number_at(first, i).as_ref() != Some(&sh.number) {
+                        return Err(format!("sheet {}: number determined by print set `{n}`", sh.number));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What [`Model::check`] asks of what the elements it went through hold in common.
     fn check_shared(&self, t: &Tally) -> Result<(), String> {
         if let Some(n) = t.view_names.intersection(&t.level_names).next() {
@@ -8252,7 +8418,21 @@ impl Model {
     /// name every element of a kind keeps apart, a setting or a type) or isn't known. A view, a sheet or a viewport is
     /// checked with the whole drawing set.
     pub fn check_changed(&self, before: &Model) -> Result<(), String> {
+        if !self.assemblies.empty() {
+            crate::low_voltage::assemblies::check(self)?;
+        }
         let Changed::Ids(changed) = self.changed_since(before) else { return self.check_all() };
+        if changed
+            .iter()
+            .any(|&id| matches!(self.elements.get(id), Some(Element::Sheet(_) | Element::Component(Component { rack: Some(_), .. }))))
+        {
+            crate::low_voltage::rack::check(self)?;
+        }
+        if changed.iter().any(|&id| {
+            matches!(self.elements.get(id), Some(Element::Wire(_)) | Some(Element::Component(Component { automatic_junction: true, .. })))
+        }) {
+            crate::low_voltage::lines::check_junction_systems(self)?;
+        }
         // Circuits are held to each other, their boards and their devices, so all of them are checked, as `check` does before
         // the elements.
         crate::electrical::check_circuits(self)?;
@@ -8366,6 +8546,9 @@ impl Model {
             }
             self.check_element(id, e, &mut t)?;
         }
+        if !t.sheet_numbers.is_empty() {
+            self.check_print_sets()?;
+        }
         self.check_shared(&t)?;
         self.check_ids_of(affected.iter().filter_map(|id| Some((*id, self.elements.get(*id)?))), self.library_in_step_since(before))
     }
@@ -8450,6 +8633,7 @@ impl Model {
         phasing::check_order(self, &who, e)?;
         match e {
             Element::ElectricalLine(_) => {}
+            Element::ElectricalNode(node) => crate::low_voltage::nodes::check(self, &who, node)?,
             Element::FireZone(_) | Element::ElectricalTerminal(_) => crate::low_voltage::check_element(self, &who, e)?,
             Element::RefPlane(p) => {
                 p.check(&who)?;
@@ -8702,6 +8886,9 @@ impl Model {
             Element::Room(r) => {
                 level_ok(r.level)?;
                 point(&who, r.point)?;
+                if let Some(at) = r.caption_at {
+                    point(&who, at)?;
+                }
                 text(&who, "name", &r.name)?;
                 text(&who, "number", &r.number)?;
                 kept(&who, r)?;
@@ -8728,6 +8915,18 @@ impl Model {
                 coord(&format!("{who} base offset"), r.base_offset)?;
                 coord(&format!("{who} limit offset"), r.limit_offset)?;
                 let (bottom, top) = self.room_span(r);
+                if let Some(g) = r.top_gradient {
+                    let plane = self.room_top_plane(r);
+                    if !g.0.is_finite()
+                        || !g.1.is_finite()
+                        || r.kept
+                            .as_ref()
+                            .and_then(|k| k.finish.as_ref())
+                            .is_some_and(|region| region.outer.iter().any(|q| !plane.at(*q).is_finite() || plane.at(*q) <= bottom + TOL))
+                    {
+                        return Err(format!("{who}: invalid inclined room top"));
+                    }
+                }
                 if top <= bottom + TOL {
                     return Err(format!(
                         "{who}: the room's top (its upper limit {} + limit offset {}) must be above its bottom (its level {} + \
@@ -8885,6 +9084,7 @@ impl Model {
                 }
             }
             Element::Text(Note { view, .. })
+            | Element::Annotation(Annotation { view, .. })
             | Element::DetailLine(DetailLine { view, .. })
             | Element::FilledRegion(FilledRegion { view, .. }) => {
                 view_ok(*view, true)?;
@@ -9169,6 +9369,10 @@ impl Model {
                 }
             }
             Element::Component(c) => {
+                let distinct = c.systems.iter().collect::<BTreeSet<_>>();
+                if distinct.len() != c.systems.len() {
+                    return Err(format!("{who}: equipment systems must be distinct"));
+                }
                 if c.connection_sides.len() > 4
                     || c.connection_sides.iter().enumerate().any(|(i, side)| c.connection_sides[..i].contains(side))
                 {
@@ -9180,7 +9384,19 @@ impl Model {
                     let names: Vec<&str> = self.families.keys().map(String::as_str).collect();
                     format!("{who}: family `{}` doesn't exist (there are: {})", c.family, names.join(", "))
                 })?;
+                if let Some(rating) = &c.rack_rating {
+                    rating.check(c)?;
+                    if let Some(poe) = &rating.poe {
+                        poe.check(self, id)?;
+                    }
+                }
+                if c.patch_cord_mm.is_some_and(|mm| !(1..=100000).contains(&mm) || f.category != crate::family::Category::PatchPanel) {
+                    return Err(format!("{who}: invalid patch cord length or panel"));
+                }
                 crate::electrical::check_panel(self, id, c)?;
+                if f.is_annotation() {
+                    return Err(format!("{who}: family `{}` is an annotation family and requires a flat view or sheet", c.family));
+                }
                 if f.category.hosted() {
                     return Err(format!(
                         "{who}: family `{}` is a door's or a window's: it stands in a wall, placed with `door` or `window`",
@@ -9203,10 +9419,11 @@ impl Model {
                     }
                     text(&who, "equipment system", &p.system)?;
                     if let Some(host) = p.host
-                        && (!self.elements.get(host).is_some_and(|e| matches!(e, Element::Component(_)) || e.run().is_some())
-                            || self.same(host, id))
+                        && (!self.elements.get(host).is_some_and(|e| {
+                            matches!(e, Element::Component(_) | Element::Door(_) | Element::Window(_)) || e.run().is_some()
+                        }) || self.same(host, id))
                     {
-                        return Err(format!("{who}: equipment host must name another component or run"));
+                        return Err(format!("{who}: equipment host must name another component, opening or run"));
                     }
                 }
                 // On a reference plane, only a work plane-based family's component, and never an adaptive one: it is placed
@@ -9498,7 +9715,7 @@ impl Model {
                 // smaller than that would squeeze it until the sheet's name runs over its number. A sheet with none has
                 // nothing there to squeeze.
                 let std = self.standard();
-                let m = std.sheet_margins(&sh.size);
+                let m = crate::sheet::sheet_margins(self, sh);
                 let (least_width, least_height) = m.least_paper();
                 if !sh.has_no_title_block() && (width < least_width - 1e-6 || height < least_height - 1e-6) {
                     let mm = |x: f64| (x * 100.0).round() / 100.0;
@@ -9595,6 +9812,11 @@ impl Model {
         self.derived.lookup(&self.elements)
     }
 
+    /// The wall, opening and run index for this model's elements and types.
+    pub(crate) fn wall_index(&self) -> Arc<walls::Index> {
+        self.derived.wall_index(&self.elements, &self.types, || walls::Index::new(self), |parent, ids| parent.updated(self, ids))
+    }
+
     /// What changed from `before` to this model: the elements a command added, changed or removed, when it changed nothing
     /// else (no type, material, family, setting or other entry of the project), and this model is the one it made of
     /// `before`; else everything.
@@ -9627,6 +9849,12 @@ impl Model {
             units,
             language,
             carrier_settings,
+            support_products,
+            assemblies,
+            spec_groups,
+            passage_products,
+            passages,
+            low_voltage_graphics,
             fire_standard,
             electrical_mark_templates,
             catalogue_retired,
@@ -9683,6 +9911,12 @@ impl Model {
             && *units == o.units
             && *language == o.language
             && *carrier_settings == o.carrier_settings
+            && *support_products == o.support_products
+            && *assemblies == o.assemblies
+            && *spec_groups == o.spec_groups
+            && *passage_products == o.passage_products
+            && *passages == o.passages
+            && *low_voltage_graphics == o.low_voltage_graphics
             && *fire_standard == o.fire_standard
             && *electrical_mark_templates == o.electrical_mark_templates
             && *catalogue_retired == o.catalogue_retired

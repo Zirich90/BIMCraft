@@ -117,6 +117,71 @@ pub const DARK: Palette = Palette {
     shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
 };
 
+/// Screen colours for Focus, from docs/DESIGN_ERGONOMICS.md. Keep panel dividers
+/// separate from the stronger outline that identifies an editable control.
+struct FocusColors {
+    palette: Palette,
+    canvas: Color32,
+    field_edge: Color32,
+    snap: Color32,
+    warning: Color32,
+    cut: Color32,
+}
+
+const FOCUS_DARK: FocusColors = FocusColors {
+    palette: Palette {
+        accent: rgb(0x80BFFF),
+        accent_ink: rgb(0x80BFFF),
+        hover: rgb(0xB2C2D2),
+        select_fill: rgb(0x203D58),
+        hover_fill: rgb(0x2B3A49),
+        text: rgb(0xECF3FB),
+        muted: rgb(0xB2C2D2),
+        icon: rgb(0xB2C2D2),
+        panel: rgb(0x1C2631),
+        bar: rgb(0x1C2631),
+        control: rgb(0x141E28),
+        border: rgb(0x415163),
+        surface: rgb(0x141E28),
+        error: rgb(0xFF929A),
+        ..DARK
+    },
+    canvas: rgb(0x111820),
+    field_edge: rgb(0x70869D),
+    snap: rgb(0x62E1C9),
+    warning: rgb(0xFFBE71),
+    cut: rgb(0x2B3A49),
+};
+
+const FOCUS_LIGHT: FocusColors = FocusColors {
+    palette: Palette {
+        accent: rgb(0x075CB0),
+        accent_ink: rgb(0x075CB0),
+        hover: rgb(0x506375),
+        select_fill: rgb(0xE2EFFC),
+        hover_fill: rgb(0xE7EDF2),
+        text: rgb(0x172937),
+        muted: rgb(0x506375),
+        icon: rgb(0x506375),
+        panel: rgb(0xFFFFFF),
+        bar: rgb(0xFFFFFF),
+        control: rgb(0xF4F7FA),
+        border: rgb(0xC9D3DB),
+        surface: rgb(0xF4F7FA),
+        error: rgb(0xAA233B),
+        ..LIGHT
+    },
+    canvas: rgb(0xEEF2F5),
+    field_edge: rgb(0x788996),
+    snap: rgb(0x006D61),
+    warning: rgb(0x904B00),
+    cut: rgb(0xD2DCE4),
+};
+
+fn focus_colors(dark: bool) -> &'static FocusColors {
+    if dark { &FOCUS_DARK } else { &FOCUS_LIGHT }
+}
+
 /// Dracula's colours (the open theme by Zeno Rocha, MIT): its purple for the accent, its ground and lines for the cards.
 pub const DRACULA: Palette = Palette {
     accent: rgb(0xBD93F9),
@@ -237,6 +302,7 @@ pub fn palette(dark: bool, look: Look) -> Palette {
         (true, Scheme::Dracula) => DRACULA,
         (true, Scheme::Midnight) => MIDNIGHT,
         (true, Scheme::Amoled) => AMOLED,
+        _ if look.focus => focus_colors(dark).palette,
         (false, _) => LIGHT,
         (true, _) => DARK,
     };
@@ -332,6 +398,8 @@ pub const WINDOW_RADIUS: u8 = 10;
 thread_local! {
     /// Whether this frame is drawn dark: each window draws on its own thread.
     static DARK_ON: Cell<bool> = const { Cell::new(false) };
+    /// Retained geometry must use the same cut colours as the live plan.
+    static FOCUS_CANVAS: Cell<bool> = const { Cell::new(false) };
     /// Canvas darkness is independent of the surrounding interface.
     static CANVAS_DARK: Cell<bool> = const { Cell::new(false) };
     /// The user's canvas colour, the paper the views are drawn on, when there is one.
@@ -383,14 +451,15 @@ pub fn canvas_dark() -> bool {
     CANVAS_DARK.with(Cell::get)
 }
 
-/// The paper the views are drawn on, when the user picked its colour: `canvas::color` draws the drawing's white in it.
+/// The screen paper for Focus or an explicit user override.
 pub fn canvas_ground() -> Option<Color32> {
     GROUND.with(Cell::get)
 }
 
 /// This thread's canvas, light or dark, and the colour the user picked for its paper (none for the drawing's white): a thread
 /// that paints for the interface's takes both, as `canvas::color` reads them.
-pub(crate) fn set_canvas(dark: bool, ground: Option<Color32>) {
+pub(crate) fn set_canvas(dark: bool, ground: Option<Color32>, focus: bool) {
+    FOCUS_CANVAS.with(|c| c.set(focus));
     CANVAS_DARK.with(|c| c.set(dark));
     GROUND.with(|g| g.set(ground));
 }
@@ -398,7 +467,31 @@ pub(crate) fn set_canvas(dark: bool, ground: Option<Color32>) {
 /// The colours the drawing paints with where they must read on its own ground (the fills of what is selected or hovered, a crop
 /// region's outline): the dark palette on a dark canvas, [`CANVAS_LIGHT`] on a light canvas, whatever the interface around it is.
 pub fn canvas_pal() -> &'static Palette {
+    if focus_canvas() {
+        return &focus_colors(canvas_dark()).palette;
+    }
     if canvas_dark() { &DARK } else { &CANVAS_LIGHT }
+}
+
+pub(crate) fn focus_canvas() -> bool {
+    FOCUS_CANVAS.with(Cell::get)
+}
+
+pub(crate) fn dark_focus() -> bool {
+    focus_canvas() && dark() && canvas_dark()
+}
+
+pub(crate) fn snap_ink() -> Option<Color32> {
+    focus_canvas().then(|| focus_colors(canvas_dark()).snap)
+}
+
+/// A label sits on a panel even when the drawing uses the opposite theme.
+pub(crate) fn snap_label_ink() -> Color32 {
+    if focus_canvas() && contrast(focus_colors(dark()).snap, pal().surface) >= 4.5 { focus_colors(dark()).snap } else { pal().accent_ink }
+}
+
+pub(crate) fn cut_fill() -> Color32 {
+    focus_colors(canvas_dark()).cut
 }
 
 /// Which interface the window wears: BIMCraft's own (the default), its tools a palette, or Rev, the ribbon tool its users know:
@@ -437,6 +530,7 @@ impl Profile {
 /// How the window is drawn beyond the theme: what the user kept on the View tab and in Settings.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Look {
+    pub focus: bool,
     /// The drawing stays light in a dark interface.
     pub light_canvas: bool,
     /// The cards sit flush and square (Compact) rather than floating.
@@ -456,8 +550,10 @@ pub fn follow(ctx: &Context, look: Look) {
     DARK_ON.with(|d| d.set(ctx.theme() == Theme::Dark));
     let ground = look.canvas_colour.map(|[r, g, b]| Color32::from_rgb(r, g, b));
     // A canvas in the user's colour takes the ink that reads on it, whatever the interface is: never black lines on black.
-    CANVAS_DARK.with(|d| d.set(ground.map_or(dark() && !look.light_canvas, |g| ink_on(g) == Color32::WHITE)));
-    GROUND.with(|g| g.set(ground));
+    let canvas_dark = ground.map_or(dark() && !look.light_canvas, |g| ink_on(g) == Color32::WHITE);
+    let focus = look.focus && (!dark() || look.scheme == Scheme::Own) && ground.is_none();
+    let ground = if focus { Some(focus_colors(canvas_dark).canvas) } else { ground };
+    set_canvas(canvas_dark, ground, focus);
     COMPACT.with(|c| c.set(look.compact));
     REV.with(|r| r.set(look.profile == Profile::Rev));
     CURRENT.with(|c| c.set(palette(dark(), look)));
@@ -625,6 +721,20 @@ fn visuals(ctx: &Context, look: Look) {
             v.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent);
             v.widgets.active.fg_stroke = Stroke::new(1.0, pal.text);
             v.widgets.open.weak_bg_fill = pal.select_fill;
+            let dark = theme == Theme::Dark;
+            if look.focus && (!dark || look.scheme == Scheme::Own) && look.panel_colour.is_none() {
+                let colors = focus_colors(dark);
+                v.weak_text_color = Some(pal.muted);
+                v.warn_fg_color = colors.warning;
+                v.error_fg_color = pal.error;
+                v.widgets.inactive.bg_stroke = Stroke::new(1., colors.field_edge);
+                v.widgets.inactive.bg_fill = pal.control;
+                v.widgets.hovered.bg_fill = pal.hover_fill;
+                v.widgets.active.bg_fill = pal.select_fill;
+                v.widgets.open.bg_fill = pal.select_fill;
+                v.widgets.open.fg_stroke = Stroke::new(1., pal.text);
+                v.widgets.open.bg_stroke = Stroke::new(1., pal.accent_ink);
+            }
         });
     }
 }
@@ -632,6 +742,20 @@ fn visuals(ctx: &Context, look: Look) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_colors_hold_on_panels_fields_and_canvas() {
+        for colors in [&FOCUS_LIGHT, &FOCUS_DARK] {
+            let p = colors.palette;
+            for bg in [p.panel, p.surface, colors.canvas] {
+                for fg in [p.text, p.muted, p.accent_ink, colors.snap, colors.warning, p.error] {
+                    assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+                }
+            }
+            assert!(contrast(colors.field_edge, p.surface) >= 3.);
+            assert!(contrast(p.accent_ink, p.select_fill) >= 4.5);
+        }
+    }
 
     #[test]
     fn contrast_is_wcags_ratio() {

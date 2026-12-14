@@ -430,6 +430,10 @@ fn area(ring: &[P2]) -> f64 {
     ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum::<f64>() / 2.0
 }
 
+pub(super) fn planar_face(frame: Frame, loops: &[Vec<P3>]) -> Result<Vec<Vec<P3>>, &'static str> {
+    tessellate(&Surface::Plane(frame), loops, 1.0)
+}
+
 /// A face on `surface` within `loops` (the largest its outline, the rest holes) as faces turned the way the surface's
 /// normal is, times `sense`: a flat face of one loop as that loop, any other as triangles.
 fn tessellate(surface: &Surface, loops: &[Vec<P3>], sense: f64) -> Result<Vec<Vec<P3>>, &'static str> {

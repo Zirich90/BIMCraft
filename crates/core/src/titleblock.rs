@@ -6,6 +6,8 @@
 //! revision). A title block is made by commands, or read from a DXF drawing of one ([`from_dxf`]). This module knows the
 //! title block and how it fills in; `sheet.rs` draws it.
 
+pub mod form3;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -189,6 +191,9 @@ pub struct TitleBlock {
     /// The family's linework supplies the outer frame. Standard fold marks remain independent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub template_border: bool,
+    /// СПДС form 3 frame, binding strip and sheet numbering conventions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spds_form3: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<Stroke>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -210,6 +215,7 @@ impl Default for TitleBlock {
             font: arial(),
             drawing_area: None,
             template_border: false,
+            spds_form3: false,
             lines: vec![
                 Stroke { points: vec![P2(0.0, 0.0), P2(w, 0.0), P2(w, h), P2(0.0, h)], closed: true, pen: Pen::BORDER, color: None },
                 Stroke { points: vec![P2(0.0, 26.0), P2(w, 26.0)], closed: false, pen: Pen::PROJECTION, color: None },
@@ -650,18 +656,24 @@ pub fn values(m: &Model, id: impl Key, scale: &str) -> BTreeMap<String, String> 
     }
     // An automatic field given a value, the project's or the sheet's (a date to issue on), says that.
     for (k, _) in AUTO {
+        if *k == "SHEET_NUMBER" && m.numbering_set(guid).is_some() {
+            continue;
+        }
         if let Some(v) = sheet.fields.get(*k).or_else(|| m.title_values.get(*k)).filter(|v| !v.is_empty()) {
             out.insert((*k).to_string(), v.clone());
         }
+    }
+    if tb.is_some_and(|t| t.spds_form3) {
+        form3::numbering(m, guid, &mut out);
     }
     out
 }
 
 /// Sheet numbers in the order people read them: `A2` before `A10`.
-fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     let split = |s: &str| {
         let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
-        let start = digits.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+        let start = digits.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         (s[..start].to_string(), digits[start..].parse::<u64>().unwrap_or(0), s.to_string())
     };
     split(a).cmp(&split(b))
@@ -705,7 +717,8 @@ pub fn draw(d: &mut Drawing, tb: &TitleBlock, at: P2, values: &BTreeMap<String, 
         if text.trim().is_empty() {
             continue;
         }
-        let layout = t.layout(&tb.font, &text);
+        let font = d.text_override.as_ref().map_or(tb.font.as_str(), |ty| &ty.font);
+        let layout = if tb.spds_form3 { form3::fitted(t, font, &text) } else { t.layout(font, &text) };
         // Its top left: back along the baseline by its justification, up its capitals' height, turned with it.
         let start = match t.align {
             Align::Left => 0.0,
@@ -738,6 +751,7 @@ pub fn preview(m: &Model, tb: &TitleBlock, values: &BTreeMap<String, String>) ->
     let view =
         crate::render::View { angle: 0.0, scale: density, cx: center.0, cy: center.1, width: side(extent.0), height: side(extent.1) };
     let mut d = Drawing::new(view);
+    d.text_override = m.spds_enabled().then(|| m.spds_lettering());
     d.weights = m.line_weights().at(m.units.default_scale());
     draw(&mut d, tb, P2(0.0, 0.0), values);
     d.weigh(|_| true);
@@ -755,6 +769,7 @@ pub fn from_dxf(dxf: &Dxf, mm: f64) -> (TitleBlock, BTreeMap<String, usize>) {
         height: 0.0,
         drawing_area: None,
         template_border: false,
+        spds_form3: false,
         lines: Vec::new(),
         fills: Vec::new(),
         texts: Vec::new(),
@@ -875,6 +890,12 @@ pub fn read_dxf(bytes: &[u8], units: Option<f64>) -> Result<Read, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_numbers_handle_cyrillic_prefixes_and_suffixes() {
+        assert!(natural("Лист2", "Лист10").is_lt());
+        assert_ne!(natural("ИОС5-ПР", "ИОС5-04"), std::cmp::Ordering::Equal);
+    }
 
     #[test]
     fn keys_are_found_and_filled_in() {

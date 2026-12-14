@@ -1,4 +1,5 @@
 [alias]
+smp = "run --quiet --locked --manifest-path smp/Cargo.toml --"
 i18n = "run --quiet -p bimcraft-i18n --features tooling --"
 
 [build]

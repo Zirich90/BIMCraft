@@ -5,11 +5,15 @@ use crate::view3d::{P3, add, mul, sub};
 
 mod connections;
 mod device_exit;
+mod dynamic;
 pub(crate) use connections::bend_fits;
 
 impl Model {
     pub(crate) fn fixed_wire_contact(&self, component: &Component, [x, y, z]: P3) -> P3 {
         let y = if component.mirrored { -y } else { y };
+        if let Some(wall_detector) = self.wall_detector_placement(component) {
+            return wall_detector.place([x, y, z]);
+        }
         let (sin, cos) = component.angle.to_radians().sin_cos();
         [component.at.0 + x * cos - y * sin, component.at.1 + x * sin + y * cos, self.elevation(component.level) + component.offset + z]
     }
@@ -72,6 +76,9 @@ impl Model {
                 let key = (connection.device, connection.end);
                 if !connection.point.iter().all(|x| x.is_finite() && x.abs() <= MAX_COORD) || connection.end > 1 || ends.contains(&key) {
                     return Err(format!("{id}: connection points must be finite and bounded; connect each device/end (0 or 1) once"));
+                }
+                if connection.dynamic && (connection.surface.is_some() || connection.carrier.is_some() || connection.landing.is_some()) {
+                    return Err("Dynamic device contact cannot override a wall or carrier contact".into());
                 }
                 ends.push(key);
                 if connection.landing.is_some_and(|point| !point.iter().all(|x| x.is_finite() && x.abs() <= MAX_COORD)) {
@@ -163,7 +170,8 @@ impl Model {
             })
             .collect();
         let mut keep = Vec::new();
-        for (id, parent) in parents {
+        for (id, mut parent) in parents {
+            self.resolve_dynamic(id, &mut parent)?;
             let parent_guid = self.guid(id);
             let element = Element::Wire(parent.clone());
             let main_geometry = self.run_geom(&element).ok_or_else(|| format!("{id}: wire has no physical axis"))?;
@@ -186,7 +194,7 @@ impl Model {
                     }
                     (solved.device, solved.target, solved.elbow, Some(solved.normal))
                 } else {
-                    let device = self.fixed_wire_contact(component, connection.point);
+                    let device = self.contact_world(component, connection);
                     let dx = geometry.b[0] - geometry.a[0];
                     let dy = geometry.b[1] - geometry.a[1];
                     let flat = dx * dx + dy * dy;
@@ -237,6 +245,7 @@ impl Model {
                         branch.cable.clear();
                         branch.compartments.clear();
                         branch.size_locked = false;
+                        branch.supports = None;
                         if let Some(normal) = free_normal {
                             let element = Element::CableCarrier(branch.clone());
                             let geom = self.run_geom(&element).ok_or("connection branch type has no geometry")?;
@@ -283,4 +292,65 @@ impl Model {
             self.insert(element)
         }
     }
+}
+
+/// Preserve the original 3D joints when a route segment moves. Plan joins alone
+/// cannot distinguish the two ends of a vertical run.
+pub(crate) fn move_route_joints(before: &Model, model: &mut Model, selected: &[crate::model::Id]) -> Result<(), String> {
+    use crate::model::Element;
+    use std::collections::{BTreeMap, BTreeSet};
+    let selected: BTreeSet<_> = selected.iter().copied().collect();
+    let mut joints = BTreeMap::<_, Vec<_>>::new();
+    for &id in &selected {
+        let Some(e @ Element::Wire(w)) = before.elements.get(id) else { continue };
+        let Some(route) = w.route.filter(|_| w.join && w.feeder.is_none()) else { continue };
+        let Some(old) = before.run_geom(e) else { continue };
+        let Some(new) = model.elements.get(id).and_then(|e| model.run_geom(e)) else { continue };
+        for (a, b) in [(old.a, new.a), (old.b, new.b)] {
+            if a != b {
+                joints.entry(route).or_default().push((a, b));
+            }
+        }
+    }
+    let coincident = |d| crate::view3d::dot(d, d) <= TOL * TOL;
+    for (route, moved) in joints {
+        for guid in super::route_members(before, route) {
+            let Some(id) = before.elements.id(guid) else { continue };
+            if selected.contains(&id) {
+                continue;
+            }
+            let Some(old) = before.elements.get(id).and_then(|e| before.run_geom(e)) else { continue };
+            let Some(e @ Element::Wire(wire)) = model.elements.get(id) else { continue };
+            if !wire.join {
+                continue;
+            }
+            let Some(current) = model.run_geom(e) else { continue };
+            let mut wire = wire.clone();
+            let mut changed = false;
+            for (start, original, actual) in [(true, old.a, current.a), (false, old.b, current.b)] {
+                let Some((_, target)) = moved.iter().find(|(a, _)| coincident(sub(*a, original))) else { continue };
+                let d = sub(*target, actual);
+                if coincident(d) {
+                    continue;
+                }
+                if model.is_pinned(id) || wire.carrier.is_some() || wire.mount.is_some() {
+                    return Err(format!("Move the support or release the connected cable segment {id} before moving its joint"));
+                }
+                let z_end = wire.end_offset.unwrap_or(wire.offset);
+                if start {
+                    wire.start = wire.start + P2(d[0], d[1]);
+                    wire.offset += d[2];
+                    wire.end_offset = Some(z_end);
+                } else {
+                    wire.end = wire.end + P2(d[0], d[1]);
+                    wire.end_offset = Some(z_end + d[2]);
+                }
+                changed = true;
+            }
+            if changed {
+                model.elements.insert(id, Element::Wire(wire));
+            }
+        }
+    }
+    Ok(())
 }

@@ -145,10 +145,10 @@ pub(crate) fn plain_envelopes<'a>(
     Some(plain)
 }
 
-fn local_envelope(m: &Model, c: &Component) -> Option<[[f64; 3]; 2]> {
+pub(crate) fn local_envelope(m: &Model, c: &Component) -> Option<[[f64; 3]; 2]> {
     let family = m.families.get(&c.family)?;
     let values = family.values(&c.type_name, &c.params).ok()?;
-    family.conservative_bounds(&values)
+    family.device_bounds(&c.type_name).or_else(|| family.conservative_bounds(&values))
 }
 
 pub(crate) struct Components<'a> {

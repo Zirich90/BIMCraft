@@ -133,7 +133,7 @@ impl BimApp {
     fn minimap_shot(&mut self, ctx: &Context, model: &Arc<Model>, key: Id, dark: bool) -> Shot {
         let (w, h) = SIZE;
         let (drawing, picture) = match self.sheet {
-            Sheet::Ceiling(_) => (render::ceiling_plan(model, key, w, h), None),
+            Sheet::Ceiling(_) => (render::draw_ceiling(model, key, render::plan_fit(model, key, w, h, true)), None),
             Sheet::Section(_) => {
                 let view = render::section_fit(model, key, w, h);
                 match render::section_picture(model, key, view, &[]) {
@@ -148,7 +148,7 @@ impl BimApp {
                     None => (render::section(model, key, view), None),
                 }
             }
-            _ => (render::plan(model, key, w, h), None),
+            _ => (render::draw(model, key, render::plan_fit(model, key, w, h, false)), None),
         };
         Shot { model: Arc::downgrade(model), sheet: self.sheet, dark, drawing, picture }
     }

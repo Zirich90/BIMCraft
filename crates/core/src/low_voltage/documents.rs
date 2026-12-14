@@ -4,14 +4,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn odt_template(_s: &mut Session, p: &Value) -> R {
+fn odt_template(s: &mut Session, p: &Value) -> R {
     let c = "odt_template";
     if !p.is_object() {
         return Err(bad(c, "parameters must be an object"));
     }
     only(c, p, &["template", "path", "fields"])?;
     let template = string(c, p, "template")?.ok_or_else(|| bad(c, "template is required"))?;
-    let path = string(c, p, "path")?.ok_or_else(|| bad(c, "path is required"))?;
+    let destination = string(c, p, "path")?;
     let values = p.get("fields").and_then(Value::as_object).ok_or_else(|| bad(c, "fields must be an object of text values"))?;
     let mut fields = BTreeMap::new();
     for (name, value) in values {
@@ -19,13 +19,34 @@ fn odt_template(_s: &mut Session, p: &Value) -> R {
         fields.insert(name.clone(), value.to_owned());
     }
     let template = crate::low_voltage::odt::template_path(Path::new(&template)).map_err(|e| bad(c, e))?;
-    let path = crate::low_voltage::odt::template_path(Path::new(&path)).map_err(|e| bad(c, e))?;
+    let path = match &destination {
+        Some(path) => Path::new(path).to_path_buf(),
+        None => s
+            .project_directory()
+            .zip(template.file_name())
+            .map(|(dir, name)| dir.join(name))
+            .ok_or_else(|| bad(c, "open or save a project, or specify an output path"))?,
+    };
+    let path = crate::low_voltage::odt::template_path(&path).map_err(|e| bad(c, e))?;
     if crate::low_voltage::odt::same_file(&template, &path) {
         return Err(bad(c, "path must differ from the template"));
     }
     let input = crate::low_voltage::odt::read_template(&template).map_err(|e| bad(c, e))?;
     let output = crate::low_voltage::odt::fill(&input, &fields).map_err(|e| bad(c, e))?;
-    crate::autosave::atomic_write_bytes(&path, &output).map_err(|e| bad(c, e))?;
+    if destination.is_some() {
+        crate::autosave::atomic_write_bytes(&path, &output).map_err(|e| bad(c, e))?;
+    } else {
+        use std::io::Write;
+        let create = || -> Result<(), Box<dyn std::error::Error>> {
+            let parent = path.parent().ok_or("ODT path needs a parent directory")?;
+            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+            staged.write_all(&output)?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&path)?;
+            Ok(())
+        };
+        create().map_err(|e| bad(c, format!("{}: {e}", path.display())))?;
+    }
     Ok(json!({"template":template,"path":path,"fields":fields.len()}))
 }
 
@@ -71,7 +92,7 @@ fn odt_set(_s: &mut Session, p: &Value) -> R {
 pub(crate) const ODT_TEMPLATE: Command = other_files(
     "odt_template",
     "Fill ODT Template",
-    "{template:ODT, path:ODT, fields:{name:string,…}} copy one ODT and replace only existing text:variable-set values. Every named variable must occur exactly once; computed text:formula fields are left untouched. Other XML, styles, images, links and manual text are preserved; the template and project are unchanged. Writes atomically; at most 256 fields, 256 ZIP entries, 32 MiB content.xml and 256 MiB input/output",
+    "{template:ODT, path?:ODT, fields:{name:string,…}} copy one ODT (without a path, create under the template name beside the source IFC or saved project, preserving existing files) and replace only existing text:variable-set values. Every named variable must occur exactly once; computed text:formula fields are left untouched. Other XML, styles, images, links and manual text are preserved; the template and project are unchanged. Writes atomically; at most 256 fields, 256 ZIP entries, 32 MiB content.xml and 256 MiB input/output",
     odt_template,
     Files::Write,
 );
@@ -90,7 +111,7 @@ use crate::render::{Drawing, Rgb};
 pub(crate) const ELECTRICAL_DESIGN_PDF: Command = other_files(
     "electrical_design_pdf",
     "Export Low-Voltage Design PDF",
-    "{path:PDF, code:string, title:string, sheets?:[sheet id|GUID,…], system?:string} export an A4 cover and contents, the selected project sheets in order, A3 floor/riser diagrams by low-voltage system, and the equipment and materials specification. Put manually edited text and general notes on the selected sheets. Writes atomically, at most 64 pages, without changing the project",
+    "{path:PDF, code:string, title:string, sheets?:[sheet id|GUID,…], system?:string, probe?:bool} export an A4 cover and contents, the selected project sheets in order, A3 floor/riser diagrams by low-voltage system, and the equipment and materials specification. Refuses invalid sheet layouts. Final output requires a ready specification; probe:true allows an unready specification and marks every page. Returns ready, probe and diagnostics. Writes atomically, at most 64 pages, without changing the project",
     electrical_design_pdf,
     Files::Write,
 );
@@ -98,7 +119,8 @@ pub(crate) const ELECTRICAL_DESIGN_PDF: Command = other_files(
 fn electrical_design_pdf(s: &mut Session, p: &Value) -> R {
     const C: &str = "electrical_design_pdf";
     const COVER: P2 = P2(210.0, 297.0);
-    only(C, p, &["path", "code", "title", "sheets", "system"])?;
+    only(C, p, &["path", "code", "title", "sheets", "system", "probe"])?;
+    let probe = flag(C, p, "probe")?;
     let path = string(C, p, "path")?
         .filter(|value| value.to_ascii_lowercase().ends_with(".pdf"))
         .ok_or("electrical_design_pdf: path must end in .pdf")?;
@@ -122,7 +144,7 @@ fn electrical_design_pdf(s: &mut Session, p: &Value) -> R {
         .elements
         .values()
         .filter_map(|element| match element {
-            Element::ElectricalLine(line) if system.as_ref().is_none_or(|system| *system == line.system) => Some(line.section()),
+            Element::ElectricalLine(line) if system.as_ref().is_none_or(|system| line.matches_system(system)) => Some(line.section()),
             _ => None,
         })
         .collect();
@@ -131,6 +153,28 @@ fn electrical_design_pdf(s: &mut Session, p: &Value) -> R {
     }
     if sheets.len() + sections.len() > 61 {
         return Err(bad(C, "design PDF exceeds its 64-page limit"));
+    }
+    for &guid in &sheets {
+        if m.sheet(guid).is_none() {
+            return Err(bad(C, format!("{guid} is not a project sheet")));
+        }
+        crate::sheet::check_layout(m, guid).map_err(|why| bad(C, why))?;
+    }
+    let spec = super::ods::specification(m, system.as_deref(), None)?;
+    let ready = spec.ready();
+    let ru = m.language == crate::language::Language::Russian;
+    if !ready && !probe {
+        let instruction = if ru {
+            "Чистовой PDF не записан (ready=false). Исправьте спецификацию или явно укажите probe:true для пробы."
+        } else {
+            "Final PDF was not written (ready=false). Fix the specification or explicitly set probe:true for a proof."
+        };
+        let reason = if spec.diagnostics.is_empty() {
+            if ru { "В спецификации нет позиций." } else { "The specification has no items." }.into()
+        } else {
+            spec.diagnostics.iter().take(10).cloned().collect::<Vec<_>>().join("\n")
+        };
+        return Err(bad(C, format!("{instruction} ({})\n{reason}", spec.diagnostics.len())));
     }
     let mut contents = Vec::new();
     let mut pages = Vec::new();
@@ -145,17 +189,16 @@ fn electrical_design_pdf(s: &mut Session, p: &Value) -> R {
     }
     for section in sections {
         let (drawings, _) =
-            super::diagrams::section_pages(m, None, system.as_deref(), Some(section), "full").map_err(|error| bad(C, error))?;
+            super::diagrams::section_pages(m, None, system.as_deref(), Some(section), "overview").map_err(|error| bad(C, error))?;
         if pages.len() + drawings.len() > 61 {
             return Err(bad(C, "design PDF exceeds its 64-page limit"));
         }
         let name = m.language.word(bimcraft_i18n::msg!("Electrical Line Diagram"));
         contents.push((3 + pages.len(), format!("{name} / {section}")));
-        pages.extend(drawings.into_iter().map(|drawing| (drawing, super::diagram_layout::PAPER)));
+        pages.extend(drawings.into_iter().map(|drawing| (drawing, m.low_voltage_graphics.paper.size())));
     }
-    let spec = super::ods::specification(m, system.as_deref(), true)?;
-    if !spec.table.rows.is_empty() {
-        let drawings = super::ods::specification_pages(m, &spec.table).map_err(|error| bad(C, error))?;
+    if !spec.table.rows.is_empty() || !spec.references.is_empty() {
+        let drawings = super::ods::specification_pages(m, &spec.presentation()).map_err(|error| bad(C, error))?;
         if pages.len() + drawings.len() > 62 {
             return Err(bad(C, "design PDF exceeds its 64-page limit"));
         }
@@ -182,12 +225,19 @@ fn electrical_design_pdf(s: &mut Session, p: &Value) -> R {
         index.text(&page.to_string(), (130.0, y), 12.5, ink);
         index.text(name, (160.0 + crate::font::width(name, 12.5) / 2.0, y), 12.5, ink);
     }
-    let mut refs = vec![(&cover, COVER), (&index, COVER)];
-    refs.extend(pages.iter().map(|(drawing, paper)| (drawing, *paper)));
+    let mut all = vec![(cover, COVER), (index, COVER)];
+    all.extend(pages);
+    if probe {
+        let mark = if ru { "ПРОБНЫЙ ВЫПУСК" } else { "PROOF - NOT FOR ISSUE" };
+        for (page, paper) in &mut all {
+            page.text(mark, page.view.px(P2(paper.0 / 2.0, paper.1 - 2.5)), 10.0, Rgb(140, 0, 0));
+        }
+    }
+    let refs: Vec<_> = all.iter().map(|(drawing, paper)| (drawing, *paper)).collect();
     let bytes = crate::pdf::pdf(&refs);
     if bytes.len() as u64 > MAX_FILE {
         return Err(bad(C, "PDF exceeds the file size limit"));
     }
     crate::autosave::atomic_write_bytes(Path::new(&path), &bytes).map_err(|error| bad(C, error))?;
-    Ok(json!({"pages":refs.len(),"contents":contents}))
+    Ok(json!({"pages":refs.len(),"contents":contents,"ready":ready,"probe":probe,"diagnostics":spec.diagnostics}))
 }

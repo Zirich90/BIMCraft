@@ -149,7 +149,7 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
     for (&id, element) in m.elements.iter() {
         let Element::ElectricalLine(line) = element else { continue };
         if selected.is_some_and(|selected| selected != id)
-            || system.is_some_and(|system| system != line.system)
+            || system.is_some_and(|system| !line.matches_system(system))
             || section.is_some_and(|section| section != line.section())
         {
             continue;
@@ -173,9 +173,6 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
         }
         lines.push((id, line));
     }
-    if lines.is_empty() {
-        return Ok(Diagram { heads: Vec::new(), bands: Vec::new(), diagnostics: Vec::new() });
-    }
     lines.sort_by(|(a_id, a), (b_id, b)| {
         natural_label(&a.system, &b.system).then_with(|| natural_label(&a.mark_prefix, &b.mark_prefix)).then(a_id.cmp(b_id))
     });
@@ -184,7 +181,7 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
     for (id, line) in lines {
         let (source_id, source) = placed(m, line.source)?;
         let order = line.order(m);
-        let marks = line.marks(m);
+        let marks = line.document_marks(m, &order);
         if order.len() != line.members().count() || marks.len() != order.len() {
             return Err(format!("Electrical diagram line {id} has unreachable or inconsistent members"));
         }
@@ -207,10 +204,11 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
         floors.entry(source.level).or_default();
         let members = order.into_iter().zip(marks).filter(|(guid, _)| *guid != line.source).map(|(g, mark)| (g, Some(mark), "device"));
         for (guid, mark, role) in members.chain(line.isolators.iter().map(|&g| (g, None, "isolator"))) {
+            let (member_id, c) = placed(m, guid)?;
+            let mark = mark.or_else(|| super::marking::document_mark(m, c));
             if let Some(mark) = &mark {
                 checked_text(mark)?;
             }
-            let (member_id, c) = placed(m, guid)?;
             let placeholder = m.library.placeholder(&Kind::FamilyType, &format!("{}: {}", c.family, c.type_name));
             let key = (c.family.clone(), c.type_name.clone(), role.to_owned(), placeholder);
             let group = floors.entry(c.level).or_default().entry(key).or_insert_with(|| Group {
@@ -253,6 +251,49 @@ pub(crate) fn build(m: &Model, selected: Option<Id>, system: Option<&str>, secti
                     label: if line.mark_prefix.is_empty() { id.to_string() } else { line.mark_prefix.clone() },
                     groups,
                 });
+        }
+    }
+    if selected.is_none() {
+        let listed: BTreeSet<_> =
+            bands.values().flat_map(|band| &band.rows).flat_map(|row| &row.groups).flat_map(|group| group.guids.iter().copied()).collect();
+        for (id, guid, element) in m.elements.with_guids() {
+            let Element::Component(c) = element else { continue };
+            if !c.is_placed()
+                || heads.contains_key(&guid)
+                || listed.contains(&guid)
+                || !c.systems.iter().any(|profile| {
+                    section.is_none_or(|section| profile.section() == section)
+                        && system.is_none_or(|system| super::systems::matches_name(*profile, system))
+                })
+            {
+                continue;
+            }
+            occurrences += 1;
+            if occurrences > MAX_MEMBERS {
+                return Err("Electrical diagram exceeds 10000 aggregate member occurrences".into());
+            }
+            let (_, c) = placed(m, guid)?;
+            let Some(Element::Level(level)) = m.elements.get(c.level) else { continue };
+            bands.entry(c.level).or_insert_with(|| Band {
+                level: c.level,
+                name: level.name.clone(),
+                elevation: level.elevation,
+                rows: Vec::new(),
+            });
+            let mark = super::marking::document_mark(m, c).unwrap_or_else(|| id.to_string());
+            heads.insert(
+                guid,
+                Head {
+                    id,
+                    guid,
+                    level: c.level,
+                    mark,
+                    line_marks: BTreeMap::new(),
+                    family: c.family.clone(),
+                    type_name: c.type_name.clone(),
+                    lines: Vec::new(),
+                },
+            );
         }
     }
     let mut heads: Vec<_> = heads.into_values().collect();
@@ -374,8 +415,11 @@ fn pages(diagram: &Diagram) -> Result<Vec<Page<'_>>, String> {
             }
         }
     }
-    if lines.is_empty() || lines.len() > MAX_MEMBERS || diagram.bands.len() > MAX_PAGES {
-        return Err("Electrical diagram needs explicit lines and at most 64 floor bands".into());
+    if lines.len() > MAX_MEMBERS || diagram.bands.len() > MAX_PAGES {
+        return Err("Electrical diagram exceeds 64 floor bands or its line limit".into());
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
     }
     let mut lines: Vec<_> = lines.into_values().collect();
     lines.sort_by(|a, b| natural_label(&a.system, &b.system).then_with(|| natural_label(&a.label, &b.label)).then(a.line.cmp(&b.line)));
@@ -433,11 +477,11 @@ fn pages(diagram: &Diagram) -> Result<Vec<Page<'_>>, String> {
     Ok(out)
 }
 
-fn px(x: f32, y: f32) -> (f32, f32) {
+pub(super) fn px(x: f32, y: f32) -> (f32, f32) {
     (x * 5.0, y * 5.0)
 }
 
-fn stroke(d: &mut Drawing, points: &[(f32, f32)], dashed: bool) {
+pub(super) fn stroke(d: &mut Drawing, points: &[(f32, f32)], dashed: bool) {
     d.stroke(points.iter().map(|&(x, y)| px(x, y)).collect(), Pen::PROJECTION, INK, dashed.then(|| vec![10.0, 7.0]), false);
 }
 
@@ -448,13 +492,36 @@ struct Connection {
     dashed: bool,
 }
 
-fn connections(d: &mut Drawing, routes: &[Connection]) {
+pub(super) fn color_for_line(model: &Model, id: Id) -> Rgb {
+    if let Some(Element::ElectricalLine(line)) = model.elements.get(id) {
+        let colors = line.segments.iter().filter_map(|guid| {
+            model.elements.get(*guid).and_then(Element::run).map(|run| {
+                run.plan_color
+                    .or_else(|| run.route.and_then(|head| model.elements.get(head)).and_then(Element::run).and_then(|run| run.plan_color))
+            })
+        });
+        let mut colors = colors.peekable();
+        let uniform_override = colors.peek().copied().flatten().filter(|color| colors.all(|other| other == Some(*color)));
+        if let Some([r, g, b]) = line.diagram_color.or(uniform_override).or_else(|| line.structural_color(model)) {
+            return Rgb(r, g, b);
+        }
+    }
+    const PALETTE: [Rgb; 5] = [Rgb(114, 66, 151), Rgb(28, 93, 164), Rgb(35, 116, 84), Rgb(177, 66, 37), Rgb(23, 107, 122)];
+    PALETTE[id as usize % PALETTE.len()]
+}
+
+pub(super) fn colored_stroke(d: &mut Drawing, points: &[(f32, f32)], dashed: bool, color: Rgb) {
+    d.stroke(points.iter().map(|&(x, y)| px(x, y)).collect(), Pen::PROJECTION, color, dashed.then(|| vec![10.0, 7.0]), false);
+}
+
+fn connections(d: &mut Drawing, model: &Model, routes: &[Connection]) {
     for (route_index, route) in routes.iter().enumerate() {
         d.own(Some(route.line));
+        let color = color_for_line(model, route.line);
         for pair in route.points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if a.1 != b.1 {
-                stroke(d, &[a, b], route.dashed);
+                colored_stroke(d, &[a, b], route.dashed, color);
                 continue;
             }
             let (left, right) = (a.0.min(b.0), a.0.max(b.0));
@@ -475,52 +542,81 @@ fn connections(d: &mut Drawing, routes: &[Connection]) {
             let mut start = left;
             for (lo, hi) in gaps {
                 if lo > start {
-                    stroke(d, &[(start, a.1), (lo, a.1)], route.dashed);
+                    colored_stroke(d, &[(start, a.1), (lo, a.1)], route.dashed, color);
                 }
                 start = start.max(hi);
             }
             if start < right {
-                stroke(d, &[(start, a.1), (right, a.1)], route.dashed);
+                colored_stroke(d, &[(start, a.1), (right, a.1)], route.dashed, color);
             }
         }
     }
 }
 
-fn rectangle(d: &mut Drawing, x: f32, y: f32, w: f32, h: f32) {
+pub(super) fn rectangle(d: &mut Drawing, x: f32, y: f32, w: f32, h: f32) {
     d.stroke(vec![px(x, y), px(x + w, y), px(x + w, y + h), px(x, y + h)], Pen::PROJECTION, INK, None, true);
 }
 
-fn text(d: &mut Drawing, s: &str, x: f32, y: f32, height: f32, color: Rgb) {
-    let width = crate::font::width(s, height * 5.0);
+pub(super) fn text(d: &mut Drawing, s: &str, x: f32, y: f32, height: f32, color: Rgb) {
+    let width = d.text_width(s, height * 5.0);
     d.text(s, (x * 5.0 + width / 2.0, y * 5.0), height * 5.0, color);
 }
 
-fn generic(d: &mut Drawing, id: Id, x: f32, y: f32, reason: &str) {
-    rectangle(d, x - 5.0, y - 5.0, 10.0, 10.0);
-    d.text("GEN", px(x, y), 10.0, MUTED);
+fn generic(d: &mut Drawing, id: Id, at: (f32, f32), span: f64, color: Rgb, reason: &str) {
+    let (x, y) = at;
+    let half = span as f32 / 2.0;
+    d.push(Prim::Fill {
+        rings: vec![vec![px(x - half, y - half), px(x + half, y - half), px(x + half, y + half), px(x - half, y + half)]],
+        color: crate::render::PAPER,
+    });
+    colored_stroke(
+        d,
+        &[(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half), (x - half, y - half)],
+        false,
+        color,
+    );
+    d.text("GEN", px(x, y), 8.0, color);
     d.notes.push(format!("Component {id}: generic rectangle, not standard UGO: {reason}"));
 }
 
-fn symbol(d: &mut Drawing, m: &Model, id: Id, x: f32, y: f32, work: &mut usize) -> Result<(), String> {
+fn symbol(d: &mut Drawing, m: &Model, id: Id, at: (f32, f32), color: Rgb, work: &mut usize) -> Result<(), String> {
+    symbol_at_size(d, m, id, at, color, 10.0, work)
+}
+
+pub(super) fn symbol_at_size(
+    d: &mut Drawing,
+    m: &Model,
+    id: Id,
+    at: (f32, f32),
+    color: Rgb,
+    span: f64,
+    work: &mut usize,
+) -> Result<(), String> {
+    let (x, y) = at;
     let Some(Element::Component(c)) = m.elements.get(id) else {
         return Err(format!("Electrical diagram symbol component {id} is missing"));
     };
     let Some(family) = m.families.get(&c.family) else {
-        generic(d, id, x, y, "family missing");
+        generic(d, id, at, span, color, "family missing");
         return Ok(());
     };
-    *work += family.symbols.len();
+    let count = family.device_symbol(&c.type_name).map_or(family.symbols.len(), |s| s.len());
+    *work += count;
     if *work > MAX_SYMBOL_WORK {
         return Err("Electrical diagram exceeds its symbol evaluation budget".into());
     }
-    if family.symbols.is_empty() || family.symbols.len() > crate::family::MAX_SYMBOLS {
-        generic(d, id, x, y, "missing or oversized family symbol");
+    if count == 0 || count > crate::family::MAX_SYMBOLS {
+        generic(d, id, at, span, color, "missing or oversized family symbol");
         return Ok(());
     }
-    let marks = match family.values(&c.type_name, &c.params).and_then(|values| family.marks(&values)) {
+    let marks = match family
+        .device_marks(&c.type_name)
+        .map(Ok)
+        .unwrap_or_else(|| family.values(&c.type_name, &c.params).and_then(|values| family.marks(&values)))
+    {
         Ok(marks) => marks,
         Err(_) => {
-            generic(d, id, x, y, "family symbol cannot be evaluated");
+            generic(d, id, at, span, color, "family symbol cannot be evaluated");
             return Ok(());
         }
     };
@@ -537,7 +633,7 @@ fn symbol(d: &mut Drawing, m: &Model, id: Id, x: f32, y: f32, work: &mut usize) 
         return Err("Electrical diagram exceeds its symbol geometry budget".into());
     }
     if marks.is_empty() || points > MAX_SYMBOL_POINTS {
-        generic(d, id, x, y, "empty or oversized evaluated symbol");
+        generic(d, id, at, span, color, "empty or oversized evaluated symbol");
         return Ok(());
     }
     let (mut lo, mut hi) = (P2(f64::INFINITY, f64::INFINITY), P2(f64::NEG_INFINITY, f64::NEG_INFINITY));
@@ -592,34 +688,43 @@ fn symbol(d: &mut Drawing, m: &Model, id: Id, x: f32, y: f32, work: &mut usize) 
         Ok(())
     })();
     if let Err(reason) = bounds {
-        generic(d, id, x, y, &reason);
+        generic(d, id, at, span, color, &reason);
         return Ok(());
     }
-    let span = (hi.0 - lo.0).max(hi.1 - lo.1);
-    if !span.is_finite() || span <= 1e-9 {
-        generic(d, id, x, y, "degenerate symbol bounds");
+    let extent = (hi.0 - lo.0).max(hi.1 - lo.1);
+    if !extent.is_finite() || extent <= 1e-9 {
+        generic(d, id, at, span, color, "degenerate symbol bounds");
         return Ok(());
     }
-    let scale = 10.0 / span;
-    if marks.iter().any(|mark| matches!(mark, Mark::Label { height, .. } if height * scale < 2.0)) {
-        generic(d, id, x, y, "symbol lettering would be unreadable in 10 mm");
+    let scale = span / extent;
+    if marks.iter().any(|mark| matches!(mark, Mark::Label { height, .. } if height * scale < span / 5.0)) {
+        generic(d, id, at, span, color, "symbol lettering would be unreadable at the plotted size");
         return Ok(());
     }
     let centre = P2((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0);
     let map = |p: P2| (x + ((p.0 - centre.0) * scale) as f32, y - ((p.1 - centre.1) * scale) as f32);
+    let mut outline = Vec::new();
+    for mark in &marks {
+        match mark {
+            Mark::Line(points) => outline.extend(points.iter().copied()),
+            Mark::Dot { centre, radius } => outline.extend(dot_outline(*centre, *radius)),
+            Mark::Label { .. } => {
+                outline.extend([lo, P2(lo.0, hi.1), hi, P2(hi.0, lo.1)]);
+                break;
+            }
+        }
+    }
+    let outline = crate::geom::hull(outline);
+    if outline.len() >= 3 {
+        let ring = outline.into_iter().map(map).map(|(x, y)| px(x, y)).collect();
+        d.push(Prim::Fill { rings: vec![ring], color: crate::render::PAPER });
+    }
     for mark in marks {
         match mark {
-            Mark::Line(points) => stroke(d, &points.into_iter().map(map).collect::<Vec<_>>(), false),
+            Mark::Line(points) => colored_stroke(d, &points.into_iter().map(map).collect::<Vec<_>>(), false, color),
             Mark::Dot { centre, radius } => {
-                let (cx, cy) = map(centre);
-                let radius = (radius * scale) as f32;
-                let ring = (0..24)
-                    .map(|i| {
-                        let (s, c) = (std::f32::consts::TAU * i as f32 / 24.0).sin_cos();
-                        px(cx + radius * c, cy + radius * s)
-                    })
-                    .collect();
-                d.push(Prim::Fill { rings: vec![ring], color: INK });
+                let ring = dot_outline(centre, radius).map(map).map(|(x, y)| px(x, y)).collect();
+                d.push(Prim::Fill { rings: vec![ring], color });
             }
             Mark::Label { at, height, text, align } => {
                 let (mut tx, ty) = map(at);
@@ -630,18 +735,29 @@ fn symbol(d: &mut Drawing, m: &Model, id: Id, x: f32, y: f32, work: &mut usize) 
                     Align::Center => 0.0,
                     Align::Right => -width / 2.0,
                 };
-                d.text(&text, px(tx, ty), height * 5.0, INK);
+                d.text(&text, px(tx, ty), height * 5.0, color);
             }
         }
     }
     Ok(())
 }
 
+fn dot_outline(centre: P2, radius: f64) -> impl Iterator<Item = P2> {
+    (0..24).map(move |i| {
+        let (s, c) = (std::f64::consts::TAU * f64::from(i) / 24.0).sin_cos();
+        P2(centre.0 + radius * c, centre.1 + radius * s)
+    })
+}
+
+pub(super) fn foreground_symbols(d: &mut Drawing, m: &Model) {
+    d.owners_under(|owner| !owner.is_some_and(|id| matches!(m.elements.get(id), Some(Element::Component(_) | Element::ElectricalNode(_)))));
+}
+
 fn lane_x(i: usize) -> f32 {
     118.0 + i as f32 * 12.0
 }
 
-fn check_effort(d: &Drawing, primitives: &mut usize, vertices: &mut usize) -> Result<(), String> {
+pub(super) fn check_effort(d: &Drawing, primitives: &mut usize, vertices: &mut usize) -> Result<(), String> {
     *primitives += d.prims.len();
     *vertices += d
         .prims
@@ -712,6 +828,8 @@ pub(crate) fn draw_devices(
                     }
                     if start > 0 {
                         label.push_str(" / продолжение");
+                    } else if segment.branch {
+                        label.push_str(" / ответвление");
                     }
                     let labels = wrap(&label, 60.0)?;
                     let marks: Vec<_> = segment.items[start..end]
@@ -813,11 +931,18 @@ pub(crate) fn draw_devices(
                     labels.extend(wrap(&format!("ID {id}: {mark}"), 86.0)?);
                 }
             }
+            for (_, id) in &connected {
+                if let Some((from, to)) = super::diagrams::ring(m, **id)
+                    && to == head.id
+                {
+                    labels.push(format!("К{id} — вход от ID {from}"));
+                }
+            }
             if head_y + 12.0 + labels.len() as f32 * 4.0 > BOTTOM {
                 return Err("Electrical diagram source column exceeds A3".into());
             }
             d.own(Some(head.id));
-            symbol(&mut d, m, head.id, 23.0, head_y, &mut work)?;
+            symbol(&mut d, m, head.id, (23.0, head_y), Rgb(28, 93, 164), &mut work)?;
             for (i, label) in labels.iter().enumerate() {
                 text(&mut d, label, 14.0, head_y + 9.0 + i as f32 * 4.0, TEXT, INK);
             }
@@ -834,6 +959,7 @@ pub(crate) fn draw_devices(
         }
         for (slot_index, slot) in page.slots.iter().enumerate() {
             let segment = slot.segment;
+            let color = color_for_line(m, segment.line);
             let y = slot.top + slot.height - 10.0;
             d.own(Some(segment.line));
             for (i, label) in slot.labels.iter().enumerate() {
@@ -861,43 +987,44 @@ pub(crate) fn draw_devices(
                         });
                     } else {
                         text(&mut d, &format!("от ID {id}, лист {}", page_index + 1), 194.0, y + 6.0, TEXT, MUTED);
-                        stroke(&mut d, &[(266.0, y), (271.0, y)], true);
+                        colored_stroke(&mut d, &[(266.0, y), (271.0, y)], true, color);
                     }
                 } else {
                     text(&mut d, &format!("от ID {id}, другой этаж"), 194.0, y + 6.0, TEXT, MUTED);
-                    stroke(&mut d, &[(266.0, y), (271.0, y)], true);
+                    colored_stroke(&mut d, &[(266.0, y), (271.0, y)], true, color);
                 }
             }
             for (i, item) in segment.items[slot.range.clone()].iter().enumerate() {
                 let x = 276.0 + i as f32 * 19.0;
                 if i > 0 {
-                    stroke(&mut d, &[(x - 14.0, y), (x - 5.0, y)], false);
+                    colored_stroke(&mut d, &[(x - 14.0, y), (x - 5.0, y)], false, color);
                 }
                 for (j, mark) in slot.marks[i].iter().enumerate() {
                     text(&mut d, mark, x - 8.0, slot.top + 4.0 + j as f32 * 4.0, TEXT, INK);
                 }
                 if item.kind == "gap" {
-                    stroke(&mut d, &[(x - 5.0, y), (x + 5.0, y)], true);
+                    colored_stroke(&mut d, &[(x - 5.0, y), (x + 5.0, y)], true, color);
                 } else {
                     let id = *item.ids.first().ok_or("Electrical diagram device has no ID")?;
                     d.own(Some(id));
-                    symbol(&mut d, m, id, x, y, &mut work)?;
+                    symbol(&mut d, m, id, (x, y), color, &mut work)?;
                     d.own(Some(segment.line));
+                    if let Some((from, to)) = super::diagrams::ring(m, segment.line) {
+                        if id == from {
+                            d.text(&format!("К{} →", segment.line), px(x, y + 6.0), 8.0, color);
+                        } else if id == to {
+                            d.text(&format!("→ К{}", segment.line), px(x, y + 6.0), 8.0, color);
+                        }
+                    }
                 }
             }
         }
-        connections(&mut d, &routes);
+        connections(&mut d, m, &routes);
         d.own(None);
-        text(
-            &mut d,
-            "Линии показаны по явной логической связности. Возврат кольца и питание не выводятся из марок.",
-            14.0,
-            266.0,
-            TEXT,
-            MUTED,
-        );
+        text(&mut d, "К — парные отметки замыкания кольца по связям модели.", 14.0, 266.0, TEXT, MUTED);
         text(&mut d, "Изоляторы вне адресного порядка показаны отдельно, без выдуманных логических подключений.", 14.0, 273.0, TEXT, MUTED);
         text(&mut d, "GEN — условный прямоугольник: у семейства нет пригодного символа. Это не нормативное УГО.", 14.0, 280.0, TEXT, MUTED);
+        foreground_symbols(&mut d, m);
         check_effort(&d, &mut primitives, &mut vertices)?;
         drawings.push(d);
     }
@@ -989,7 +1116,7 @@ pub(crate) fn draw(m: &Model, diagram: &Diagram) -> Result<Vec<Drawing>, String>
                 return Err("Electrical diagram source labels exceed the A3 source column; select fewer lines or shorten names".into());
             }
             d.own(Some(head.id));
-            symbol(&mut d, m, head.id, 23.0, head_y, &mut work)?;
+            symbol(&mut d, m, head.id, (23.0, head_y), Rgb(28, 93, 164), &mut work)?;
             for (i, label) in labels.iter().enumerate() {
                 text(&mut d, label, 14.0, head_y + 9.0 + i as f32 * 4.0, TEXT, INK);
             }
@@ -1042,7 +1169,7 @@ pub(crate) fn draw(m: &Model, diagram: &Diagram) -> Result<Vec<Drawing>, String>
                 }
                 d.own(Some(id));
                 let x = BLOCK_X + BLOCK_W * (i as f32 + 0.5) / slot.texts.len() as f32;
-                symbol(&mut d, m, id, x, strip_y, &mut work)?;
+                symbol(&mut d, m, id, (x, strip_y), color_for_line(m, slot.row.line), &mut work)?;
                 d.text(&format!("G{}", number + 1), px(x, strip_y + 7.0), 10.0, INK);
                 d.own(Some(slot.row.line));
                 for line in lines {
@@ -1052,7 +1179,7 @@ pub(crate) fn draw(m: &Model, diagram: &Diagram) -> Result<Vec<Drawing>, String>
                 y += 2.0;
             }
         }
-        connections(&mut d, &routes);
+        connections(&mut d, m, &routes);
         d.own(None);
         text(&mut d, INVENTORY, 14.0, 264.0, TEXT, MUTED);
         text(
@@ -1079,6 +1206,7 @@ pub(crate) fn draw(m: &Model, diagram: &Diagram) -> Result<Vec<Drawing>, String>
             TEXT,
             MUTED,
         );
+        foreground_symbols(&mut d, m);
         check_effort(&d, &mut primitives, &mut vertices)?;
         drawings.push(d);
     }

@@ -468,7 +468,9 @@ impl BimApp {
         // The side holds the stacks' cards; between them and round them, the view's ground.
         let frame = Frame::NONE;
         for side in Side::ALL {
-            if !self.docking.side(side).iter().any(|stack| stack.tabs.iter().any(|&tab| !self.minimal || tab != Palette::Properties)) {
+            if !self.docking.side(side).iter().any(|stack| {
+                stack.tabs.iter().any(|&tab| self.interface != crate::settings::Interface::Minimal || tab != Palette::Properties)
+            }) {
                 continue;
             }
             // A side of the Tools palette alone is a rail and a column of names wide.
@@ -487,7 +489,7 @@ impl BimApp {
     /// The stacks docked on a side: one over the other, or side by side along the bottom, each but the last resizable.
     fn dock_side(&mut self, ui: &mut Ui, side: Side) {
         let mut stacks = self.docking.side(side).to_vec();
-        if self.minimal {
+        if self.interface == crate::settings::Interface::Minimal {
             for stack in &mut stacks {
                 stack.without_properties();
             }
@@ -537,7 +539,7 @@ impl BimApp {
     /// The palettes floating in windows of their own.
     pub(crate) fn palette_windows(&mut self, ctx: &Context) {
         for mut f in self.docking.floats.clone() {
-            if self.minimal {
+            if self.interface == crate::settings::Interface::Minimal {
                 f.stack.without_properties();
             }
             let Some(first) = f.stack.tabs.first().copied() else { continue };

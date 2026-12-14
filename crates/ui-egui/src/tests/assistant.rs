@@ -152,8 +152,9 @@ fn the_first_send_is_agreed_to_and_a_message_makes_a_wall_in_one_undo_step() {
         let sent = net.seen();
         assert_eq!(sent.len(), 2, "{profile}");
         assert!(sent[0].headers.iter().any(|(k, v)| k == "x-api-key" && v == KEY), "{profile}");
-        h.state_mut().session.execute("undo", &json!({})).unwrap();
-        h.run();
+        click_in_palette(&mut h, "Show on plan");
+        assert_eq!(h.state().selection, ids(&h, "wall"));
+        click_in_palette(&mut h, "Undo assistant edit");
         assert!(ids(&h, "wall").is_empty(), "{profile}: Undo takes it back");
     }
 }
@@ -954,4 +955,26 @@ fn a_chat_follows_its_project_when_it_is_saved_and_the_saved_chats_can_be_delete
     assert!(!h.state().assistant.log().is_empty(), "what is on screen stays");
     h.run();
     assert!(!chats.exists(), "and is not written again until it changes");
+}
+
+#[test]
+fn focus_opens_codex_and_offers_both_models_without_a_key() {
+    let mut h = app("");
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    h.state_mut().assistant.attach(Arc::new(Fake::default()));
+    h.state_mut().assistant.env = |_| None;
+    h.run();
+    press(&mut h, "Assistant");
+    press(&mut h, "Assistant settings");
+    h.get_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some("Anthropic Claude")).unwrap().click();
+    h.run();
+    press(&mut h, "Codex (ChatGPT)");
+    assert_eq!(h.state().assistant.model, "gpt-6.2-sol");
+    assert!(h.query_by_label("API key:").is_none());
+    h.get_by_role_and_label(Role::ComboBox, "Model").click();
+    h.run();
+    press(&mut h, "gpt-6.2-astra");
+    close_settings(&mut h);
+    h.get_by_label_contains("Codex (ChatGPT) · gpt-6.2-astra");
+    assert!(h.query_by_label_contains("No API key yet").is_none());
 }

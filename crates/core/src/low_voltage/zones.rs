@@ -14,6 +14,9 @@ fn fire_standard(s: &mut Session, p: &Value) -> R {
     only(c, p, &["set"])?;
     if let Some(value) = p.get("set") {
         let package = serde_json::from_value(value.clone()).map_err(|e| bad(c, format!("unsupported fire standard: {e}")))?;
+        if s.model.low_voltage_graphics.spds != Some(true) {
+            s.model_mut().low_voltage_graphics.spds = Some(true);
+        }
         if s.model.fire_standard != package {
             s.model_mut().fire_standard = package;
         }
@@ -163,7 +166,7 @@ fn detectors(s: &mut Session, p: &Value) -> R {
         None => f.types.keys().next().cloned().ok_or_else(|| bad(c, format!("family `{family}` has no type")))?,
     };
     let space = hidden_detector_space(c, p, geometry)?;
-    let points = detector_grid(c, p, geometry, r, &region, limits, space.as_ref())?;
+    let points = detector_grid(s, c, p, geometry, r, &region, limits, space.as_ref())?;
     let device = Component {
         adaptive: None,
         family,
@@ -177,7 +180,12 @@ fn detectors(s: &mut Session, p: &Value) -> R {
         provision: None,
         mount: None,
         detector_space: space.as_ref().map(|space| space.kind),
+        automatic_junction: false,
+        rack: None,
+        rack_rating: None,
+        patch_cord_mm: None,
         connection_sides: Vec::new(),
+        systems: Vec::new(),
         host: None,
         panel: None,
     };
@@ -190,7 +198,7 @@ fn detectors(s: &mut Session, p: &Value) -> R {
         .into_iter()
         .map(|(at, ceiling)| {
             let offset = ceiling.map_or(device.offset, |height| height - contact);
-            model.insert(Element::Component(Component { at, offset, ..device.clone() }))
+            super::passport::place(model, Component { at, offset, ..device.clone() })
         })
         .collect();
     Ok(json!({"ids": ids, "package": model.fire_standard}))
@@ -389,11 +397,11 @@ fn hidden_detector_space<'a>(c: &str, p: &Value, m: &'a Model) -> Result<Option<
     Ok(Some(HiddenDetectorSpace { kind, lower, upper, bottom, top }))
 }
 
-struct DetectorLimits {
-    radius: f64,
-    height: f64,
+pub(crate) struct DetectorLimits {
+    pub(crate) radius: f64,
+    pub(crate) height: f64,
     clause: &'static str,
-    heat: bool,
+    pub(crate) heat: bool,
 }
 
 impl HeatEvidence {
@@ -423,7 +431,7 @@ impl HeatEvidence {
 }
 
 /// SP 484.1311500.2020 Amendment 1, approved by MChS order 252 of 2025-03-27.
-fn detector_limits(category: crate::family::Category) -> Option<DetectorLimits> {
+pub(crate) fn detector_limits(category: crate::family::Category) -> Option<DetectorLimits> {
     use crate::family::Category::{HeatDetector, SmokeDetector};
 
     match category {
@@ -433,7 +441,9 @@ fn detector_limits(category: crate::family::Category) -> Option<DetectorLimits> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detector_grid(
+    session: &Session,
     c: &str,
     p: &Value,
     m: &Model,
@@ -483,7 +493,7 @@ fn detector_grid(
     };
     let Some((lo, hi)) = geom::bounds(&region.outer) else { return Err(bad(c, "the room has no boundary")) };
     let grid = |region: &geom::Region, elevations, remaining| {
-        detector_ceiling_grid(c, m, (region, room.level), elevations, reach, margin, limits.heat, remaining)
+        super::placement::plan(session, m, region, room.level, elevations, reach, margin, limits.heat, remaining).map_err(|e| bad(c, e))
     };
     if let Some(space) = space {
         height_ok(space.top - space.bottom)?;
@@ -567,90 +577,6 @@ fn detector_grid(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn detector_ceiling_grid(
-    c: &str,
-    m: &Model,
-    (region, level): (&geom::Region, Guid),
-    elevations: (f64, f64),
-    reach: f64,
-    margin: f64,
-    heat: bool,
-    remaining: usize,
-) -> Result<Vec<(P2, Option<f64>)>, String> {
-    let walls = std::cell::OnceCell::new();
-    let wall_face = |a, b| {
-        walls
-            .get_or_init(|| m.face_lines(level))
-            .iter()
-            .any(|&(start, end)| geom::dist_to_segment(a, start, end) < 0.001 && geom::dist_to_segment(b, start, end) < 0.001)
-    };
-    let Some(layout) = crate::detector_beams::layout(m, region, elevations, reach, heat).map_err(|e| bad(c, e))? else {
-        let centered = crate::detector_beams::wall_bay(region, reach, margin, remaining, wall_face).map_err(|e| bad(c, e))?;
-        let points = match centered {
-            Some(points) => points,
-            None => detector_compartment_grid(c, region, reach, Some(margin), remaining, |at| region.edge_distance(at) >= margin, |at| at)?,
-        };
-        return Ok(points.into_iter().map(|at| (at, None)).collect());
-    };
-    let mut out: Vec<(P2, Option<f64>)> = Vec::new();
-    for bay in &layout.bays {
-        let remaining = remaining - out.len();
-        if let Some((points, depth)) = layout.on_beam(bay, margin.max(500.0), remaining).map_err(|e| bad(c, e))? {
-            for at in points {
-                if !out.iter().any(|(point, other)| *other == Some(depth) && point.dist(at) < 1e-6) {
-                    out.push((at, Some(depth)));
-                }
-            }
-            continue;
-        }
-        if let Some(points) = layout.centered(bay, reach, margin, remaining, wall_face).map_err(|e| bad(c, e))? {
-            out.extend(points.into_iter().map(|at| (at, None)));
-            continue;
-        }
-        let clear = |at| {
-            let at = layout.to_world(at);
-            layout.clear(at) && region.edge_distance(at) >= margin
-        };
-        let points = detector_compartment_grid(c, bay, layout.reach, None, remaining, clear, |at| layout.to_world(at))?;
-        out.extend(points.into_iter().map(|at| (layout.to_world(at), None)));
-    }
-    Ok(out)
-}
-
-fn detector_compartment_grid(
-    c: &str,
-    region: &geom::Region,
-    reach: f64,
-    rectangle_margin: Option<f64>,
-    remaining: usize,
-    clear: impl Fn(P2) -> bool,
-    world: impl Fn(P2) -> P2,
-) -> Result<Vec<P2>, String> {
-    let Some((lo, hi)) = geom::bounds(&region.outer) else { return Err(bad(c, "the ceiling compartment has no boundary")) };
-    let step = reach * std::f64::consts::SQRT_2;
-    let cells = |span: f64| (span / step).ceil().max(1.0);
-    let cell_count = cells(hi.0 - lo.0) * cells(hi.1 - lo.1);
-    if cell_count > remaining as f64 {
-        return Err(bad(c, format!("this `radius` would need over {MAX_DETECTORS} positions over the room: ask for a bigger one")));
-    }
-    let edge_count = region.holes.iter().fold(region.outer.len(), |n, hole| n.saturating_add(hole.len()));
-    if (cell_count as usize).saturating_mul(edge_count) > 100_000 {
-        return Err(bad(c, "the room exceeds the coverage grid limit; divide the area into smaller rooms"));
-    }
-    let mut points = region.cover_where(reach, &clear);
-    if points.is_empty() {
-        let message = if rectangle_margin.is_some() {
-            "the grid found no detector position meeting the wall clearance"
-        } else {
-            "the grid found no detector position meeting wall and beam clearances"
-        };
-        return Err(bad(c, message));
-    }
-    region.complete_visible_cover(&mut points, reach, rectangle_margin, remaining, clear, world).map_err(|e| bad(c, e))?;
-    Ok(points)
-}
-
 fn resat(s: &mut Session, p: &Value) -> R {
     resat_impl(s, p, false)
 }
@@ -732,7 +658,7 @@ pub(crate) fn resat_impl(s: &mut Session, p: &Value, adapting_link: bool) -> R {
         return Err(bad(c, "apply the heat evidence to detectors of a single family and type"));
     }
     let limits = kind.and_then(detector_limits).ok_or_else(|| bad(c, "select smoke or heat detectors"))?;
-    let mut points = detector_grid(c, p, geometry, r, &region, limits, space.as_ref())?;
+    let mut points = detector_grid(s, c, p, geometry, r, &region, limits, space.as_ref())?;
     let proposal = if preview || adapting_link {
         let status = if points.len() == ids.len() { "ready" } else { "count_mismatch" };
         let targets: Vec<_> = points.iter().map(|(at, contact_offset)| json!({"at": at, "contact_offset": contact_offset})).collect();

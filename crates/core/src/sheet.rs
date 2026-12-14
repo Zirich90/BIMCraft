@@ -13,9 +13,11 @@ use crate::language::Language;
 use crate::model::{Element, Guid, Id, Key, Model, Schedule, Sheet, Viewport, paper};
 use crate::pen::Pen;
 use crate::render::{self, Drawing, PAPER, Part, Prim, Rgb, View};
-use crate::{font, schedule, view3d};
+use crate::{schedule, view3d};
 
+mod details;
 mod panel;
+pub use details::{NotePreview, PaperConflict, PaperNeighbors, PaperObstacle, node_obstacle, paper_conflicts, rack_placements};
 
 /// Paper px per mm in a sheet's drawing: plan lettering 10 px tall comes out 2 mm on paper.
 pub const DENSITY: f64 = 5.0;
@@ -63,7 +65,7 @@ fn framing_in(m: &Model, work: &Work, view: impl Key, scale: f64) -> Option<View
             render::section_extent(m, work.get_or_init(|| render::SectionWork::new(m)), view, k, 1.0)?.to_vec()
         }
         Element::Schedule(sc) => {
-            let (width, height) = table_size(&sc.name, &table_of(m, sc));
+            let (width, height) = table_size(m, &sc.name, &table_of(m, sc));
             return Some(View { angle: 0.0, scale: 1.0, cx: 0.0, cy: 0.0, width, height });
         }
         Element::PanelSchedule(ps) => {
@@ -159,14 +161,14 @@ const UNDER: f64 = 15.0;
 /// The complete view and title on paper: left, bottom, right and top relative to the view's centre.
 fn footprint(m: &Model, view: impl Key, scale: f64) -> Option<[f64; 4]> {
     let P2(w, h) = size(m, view, scale)?;
-    if matches!(m.elements.get(view), Some(Element::Schedule(_))) {
+    if matches!(m.elements.get(view), Some(Element::Schedule(_) | Element::PanelSchedule(_))) {
         return Some([-w / 2.0, -h / 2.0, w / 2.0, h / 2.0]);
     }
     let name = m.view_name(view).unwrap_or_default();
     // Lettering uppercases the name while drawing it (a character may expand to more than one).
-    let name_width = f64::from(font::width(&name.to_uppercase(), (3.0 * DENSITY) as f32)) / DENSITY;
-    let rule = f64::from(font::width(name, (3.0 * DENSITY) as f32)) / DENSITY + 10.0;
-    let scale_width = f64::from(font::width(&m.units.scale(scale), (2.0 * DENSITY) as f32)) / DENSITY;
+    let name_width = f64::from(m.annotation_width(&name.to_uppercase(), (3.0 * DENSITY) as f32)) / DENSITY;
+    let rule = f64::from(m.annotation_width(name, (3.0 * DENSITY) as f32)) / DENSITY + 10.0;
+    let scale_width = f64::from(m.annotation_width(&m.units.scale(scale), (2.0 * DENSITY) as f32)) / DENSITY;
     Some([-w / 2.0, -h / 2.0 - UNDER, (w / 2.0).max(-w / 2.0 + ROOM + name_width.max(rule).max(scale_width)), h / 2.0])
 }
 
@@ -180,12 +182,30 @@ struct Room {
     paper: P2,
 }
 
+pub(crate) fn form3_margins(t: &crate::titleblock::TitleBlock) -> crate::standards::SheetMargins {
+    crate::standards::SheetMargins {
+        left: 20.,
+        right: 5.,
+        top: 5.,
+        bottom: 5.,
+        title_width: t.width,
+        title_height: t.height,
+        folding_marks: false,
+    }
+}
+
+pub(crate) fn sheet_margins(m: &Model, sh: &Sheet) -> crate::standards::SheetMargins {
+    m.title_blocks.get(&sh.title_block).filter(|t| t.spds_form3).map_or_else(|| m.standard().sheet_margins(&sh.size), form3_margins)
+}
+
 /// The [`Room`] of sheet `sheet`, an A3 of the built-in title block for anything else.
 fn room(m: &Model, sheet: impl Key) -> Room {
-    let sh = m.sheet(sheet);
-    let size_name = sh.map(|s| s.size.as_str()).unwrap_or("A3");
+    sheet_room(m, m.sheet(sheet))
+}
+
+fn sheet_room(m: &Model, sh: Option<&Sheet>) -> Room {
     let paper = sh.and_then(|s| paper(&s.size)).unwrap_or(P2(420.0, 297.0));
-    let margins = m.standard().sheet_margins(size_name);
+    let margins = sh.map_or_else(|| m.standard().sheet_margins("A3"), |s| sheet_margins(m, s));
     let own = sh.and_then(|s| m.title_blocks.get(&s.title_block));
     if let Some([lo, hi]) = own.and_then(|t| t.drawing_area) {
         return Room { inside: [lo.0, lo.1, hi.0, hi.1], title: None, middle: (lo + hi) * 0.5, paper };
@@ -202,6 +222,11 @@ fn room(m: &Model, sheet: impl Key) -> Room {
             margins.bottom + margins.title_height,
         ]),
     };
+    room_inside(paper, margins, title)
+}
+
+fn room_inside(paper: P2, margins: crate::standards::SheetMargins, title: Option<[f64; 4]>) -> Room {
+    let right = paper.0 - margins.right;
     // The first view stands in the middle of the border, above the title block.
     let above = title.map_or(margins.bottom, |t| t[3]);
     Room {
@@ -242,20 +267,159 @@ fn placed(m: &Model, sheet: Guid) -> Vec<[f64; 4]> {
         .collect()
 }
 
+/// The finest offered scale at or below the view's magnification that fits a new default A3 sheet.
+pub fn fit_new_plan(m: &Model, view: Id) -> Option<(f64, P2)> {
+    plan_scales(m, graphics::scale_of(m, view)).find_map(|scale| free_spot(m, Guid::default(), view, scale).map(|at| (scale, at)))
+}
+
+fn plan_scales(m: &Model, own: f64) -> impl Iterator<Item = f64> + use<> {
+    let mut scales = vec![own];
+    scales.extend(m.units.scales().iter().copied().filter(|&scale| scale > own));
+    scales.sort_by(f64::total_cmp);
+    scales.into_iter()
+}
+
+/// Centre the entire printed plan (including its caption) above form 3 or, for a
+/// tall plan, to its left. Try both at the same scale before reducing the view.
+pub fn fit_new_form3_plan(m: &Model, view: Id, format: &str) -> Option<(f64, P2)> {
+    let paper = paper(format)?;
+    let margins = form3_margins(&crate::titleblock::form3::template());
+    fit_form3_plan(m, view, paper, margins, graphics::scale_of(m, view))
+}
+
+fn fit_form3_plan(m: &Model, view: Id, paper: P2, margins: crate::standards::SheetMargins, scale: f64) -> Option<(f64, P2)> {
+    let right = paper.0 - margins.right;
+    let left = right - margins.title_width;
+    let top = margins.bottom + margins.title_height;
+    let [west, south, east, north] = room_inside(paper, margins, None).inside;
+    plan_scales(m, scale).find_map(|scale| {
+        let b = footprint(m, view, scale)?;
+        for area @ [x0, y0, x1, y1] in [[west, top + GAP, east, north], [west, south, left - GAP, north]] {
+            let at = P2((x0 + x1 - b[0] - b[2]) / 2., (y0 + y1 - b[1] - b[3]) / 2.);
+            if inside(moved(b, at), area) {
+                return Some((scale, at));
+            }
+        }
+        None
+    })
+}
+
+/// Preview only. Existing placements are checked at their saved coordinates.
+/// A single plan without paper annotations can also be centred independently.
+#[derive(Clone)]
+pub struct FormatPreview {
+    pub conflict: Option<(Id, &'static str)>,
+    pub centred: Option<(Id, f64, P2)>,
+    pub paper_details: bool,
+    pub details: Vec<PaperConflict>,
+}
+
+pub fn preview_form3_format(m: &Model, id: Id, format: &str, language: Language) -> Option<FormatPreview> {
+    let mut candidate = m.sheet(id)?.clone();
+    let tb = m.title_blocks.get(&candidate.title_block)?;
+    if !tb.spds_form3 || tb.template_border || tb.drawing_area.is_some() {
+        return None;
+    }
+    let page = paper(format)?;
+    let margins = form3_margins(tb);
+    let (w, h) = margins.least_paper();
+    if page.0 < w || page.1 < h {
+        return None;
+    }
+    candidate.size = format.to_string();
+    let conflict = check_sheet_layout(m, id, &candidate, language).err();
+    let items = m.on_sheet(id);
+    let paper_details = !candidate.rack_views.is_empty() || items.iter().any(|&i| !matches!(m.elements.get(i), Some(Element::Viewport(_))));
+    let centred = match items.as_slice() {
+        &[vp] if !paper_details => {
+            let Element::Viewport(v) = m.elements.get(vp)? else { return None };
+            m.elements
+                .id(v.view)
+                .filter(|&view| m.plan_level(view).is_some())
+                .and_then(|view| fit_form3_plan(m, view, page, margins, v.scale))
+                .filter(|&(scale, at)| conflict.is_some() || (scale == v.scale && at != v.at))
+                .map(|(scale, at)| (vp, scale, at))
+        }
+        _ => None,
+    };
+    let details = if paper_details { paper_conflicts(m, id, format) } else { Vec::new() };
+    Some(FormatPreview { conflict, centred, paper_details, details })
+}
+
+fn inside(b: [f64; 4], [west, south, east, north]: [f64; 4]) -> bool {
+    let eps = 1e-9;
+    b[0] + eps >= west && b[1] + eps >= south && b[2] <= east + eps && b[3] <= north + eps
+}
+
+fn apart(a: [f64; 4], b: [f64; 4], gap: f64) -> bool {
+    let eps = 1e-9;
+    a[2] + gap <= b[0] + eps || b[2] + gap <= a[0] + eps || a[3] + gap <= b[1] + eps || b[3] + gap <= a[1] + eps
+}
+
+/// Check saved viewport positions before PDF output. Manual positions need not keep the
+/// automatic placement gap, but neither the viewport nor its caption may cover printed borders.
+pub fn check_layout(m: &Model, id: impl Key) -> Result<(), String> {
+    check_layout_in(m, id, m.language).map_err(|(_, message)| message)
+}
+
+/// Same print check, with the interface language and a navigation target for the editor.
+pub fn check_layout_in(m: &Model, id: impl Key, language: Language) -> Result<(), (Option<Id>, String)> {
+    let sh = m.sheet(id).ok_or_else(|| (None, format!("{id} is not a project sheet")))?;
+    check_sheet_layout(m, id, sh, language).map_err(|(vid, reason)| {
+        let message = if language == Language::Russian {
+            format!("Лист {}, вид №{vid}: {reason}. Переместите вид, уменьшите масштаб или выберите больший лист.", sh.number)
+        } else {
+            format!("Sheet {}, viewport #{vid}: {reason}. Move the view, reduce its scale or use a larger sheet.", sh.number)
+        };
+        (Some(vid), message)
+    })
+}
+
+fn check_sheet_layout(m: &Model, id: impl Key, sh: &Sheet, language: Language) -> Result<(), (Id, &'static str)> {
+    let room = sheet_room(m, Some(sh));
+    let [w, h] = [room.paper.0, room.paper.1];
+    let template = m.title_blocks.get(&sh.title_block);
+    let margin = sheet_margins(m, sh);
+    let frame = if sh.has_no_title_block() || template.is_some_and(|t| t.template_border) {
+        [0.0, 0.0, w, h]
+    } else {
+        [margin.left + 0.5, margin.bottom + 0.5, w - margin.right - 0.5, h - margin.top - 0.5]
+    };
+    let error = |vid, en, rus| (vid, if language == Language::Russian { rus } else { en });
+    let mut placed = Vec::new();
+    for vid in m.on_sheet(id) {
+        let Some(Element::Viewport(vp)) = m.elements.get(vid) else { continue };
+        let b = moved(
+            footprint(m, vp.view, vp.scale).ok_or_else(|| error(vid, "cannot measure the viewport", "не удалось измерить вид"))?,
+            vp.at,
+        );
+        if !inside(b, frame) || template.and_then(|t| t.drawing_area).is_some() && !inside(b, room.inside) {
+            return Err(error(
+                vid,
+                "view or caption crosses the frame or drawing area",
+                "вид или подпись выходят за рамку или поле чертежа",
+            ));
+        }
+        if room.title.is_some_and(|title| !apart(b, title, 0.5)) {
+            return Err(error(vid, "view or caption covers the stamp", "вид или подпись перекрывают штамп"));
+        }
+        if placed.iter().any(|&other| !apart(b, other, 0.5)) {
+            return Err(error(vid, "view or caption overlaps another viewport", "вид или подпись перекрывают другой вид"));
+        }
+        placed.push(b);
+    }
+    Ok(())
+}
+
 /// [`spot`] when it finds view `view` at 1 : `scale` a place in the sheet's room; none when the view must go off the paper.
 fn free_spot(m: &Model, sheet: Guid, view: impl Key, scale: f64) -> Option<P2> {
-    let Room { inside: [west, south, east, north], title, middle, .. } = room(m, sheet);
-    let taken = footprint(m, view, scale).unwrap_or([0.0; 4]);
+    let Room { inside: area @ [west, south, east, north], title, middle, .. } = room(m, sheet);
+    let taken = footprint(m, view, scale)?;
     let placed = placed(m, sheet);
     let reserved: Vec<[f64; 4]> = placed.iter().copied().chain(title).collect();
-    // Candidate coordinates subtract and add half sizes; tolerate only their floating-point roundoff.
-    let eps = 1e-9;
-    let apart = |a: [f64; 4], b: &[f64; 4]| {
-        a[2] + GAP <= b[0] + eps || b[2] + GAP <= a[0] + eps || a[3] + GAP <= b[1] + eps || b[3] + GAP <= a[1] + eps
-    };
     let free = |p: &P2| {
         let b = moved(taken, *p);
-        b[0] + eps >= west && b[1] + eps >= south && b[2] <= east + eps && b[3] <= north + eps && reserved.iter().all(|o| apart(b, o))
+        inside(b, area) && reserved.iter().all(|&o| apart(b, o, GAP))
     };
     if placed.is_empty() && free(&middle) {
         return Some(middle);
@@ -320,12 +484,12 @@ pub fn off_paper(m: &Model, sheet: impl Key, view: impl Key, scale: f64, at: P2)
 fn left(d: &mut Drawing, text: &str, at: P2, height: f64) {
     let h = (height * DENSITY) as f32;
     let (x, y) = d.view.px(at);
-    d.text(text, (x + font::width(text, h) / 2.0, y), h, INK);
+    d.text(text, (x + d.text_width(text, h) / 2.0, y), h, INK);
 }
 
 /// Keep lettering at its usual height, or shrink it to its title-block cell's width, mm.
-fn fitted_height(text: &str, height: f64, width: f64) -> f64 {
-    let taken = f64::from(font::width(text, (height * DENSITY) as f32)) / DENSITY;
+fn fitted_height(d: &Drawing, text: &str, height: f64, width: f64) -> f64 {
+    let taken = f64::from(d.text_width(text, (height * DENSITY) as f32)) / DENSITY;
     if taken > width { height * width / taken } else { height }
 }
 
@@ -333,7 +497,7 @@ fn fitted_height(text: &str, height: f64, width: f64) -> f64 {
 fn right(d: &mut Drawing, text: &str, at: P2, height: f64) {
     let h = (height * DENSITY) as f32;
     let (x, y) = d.view.px(at);
-    d.text(text, (x - font::width(text, h) / 2.0, y), h, INK);
+    d.text(text, (x - d.text_width(text, h) / 2.0, y), h, INK);
 }
 
 /// Draw standard folding marks (marcas de dobramento) as specified in NBR 17067.
@@ -372,8 +536,8 @@ fn draw_folding_marks(d: &mut Drawing, paper: P2, size: &str, margins: crate::st
 /// ([`crate::titleblock::NONE`]) has nothing of it, border and folding marks included, for one drawn on the sheet itself.
 fn title_block(d: &mut Drawing, m: &Model, id: impl Key, paper: P2, views: &[&Viewport]) {
     let Some(sheet) = m.sheet(id).filter(|sh| !sh.has_no_title_block()) else { return };
-    let (project, std) = (&m.name, m.standard());
-    let margins = std.sheet_margins(&sheet.size);
+    let project = &m.name;
+    let margins = sheet_margins(m, sheet);
     let rect = |a: P2, b: P2| vec![a, P2(b.0, a.1), b, P2(a.0, b.1)];
     let template = m.title_blocks.get(&sheet.title_block);
     if !template.is_some_and(|t| t.template_border) {
@@ -382,7 +546,11 @@ fn title_block(d: &mut Drawing, m: &Model, id: impl Key, paper: P2, views: &[&Vi
     if let Some(tb) = template {
         let at = P2(paper.0 - margins.right - tb.width, margins.bottom);
         let scale = scale_value(views, m.language, m.units);
-        crate::titleblock::draw(d, tb, at, &crate::titleblock::values(m, id, &scale));
+        let values = crate::titleblock::values(m, id, &scale);
+        crate::titleblock::draw(d, tb, at, &values);
+        if tb.spds_form3 && !tb.template_border {
+            crate::titleblock::form3::additional(d, &sheet.size, paper, !values["SHEET_COUNT"].is_empty());
+        }
         if margins.folding_marks {
             draw_folding_marks(d, paper, &sheet.size, margins);
         }
@@ -401,19 +569,19 @@ fn title_block(d: &mut Drawing, m: &Model, id: impl Key, paper: P2, views: &[&Vi
         scale_note(views, m.language, m.units).to_uppercase(),
         sheet.number.to_uppercase(),
     );
-    left(d, &project, P2(x0 + 4.0, y0 + 33.0), fitted_height(&project, 5.0, width - 8.0));
+    left(d, &project, P2(x0 + 4.0, y0 + 33.0), fitted_height(d, &project, 5.0, width - 8.0));
     // Right of the project, what its information says of the client, and its number, status and issue date.
     if let Some((_, info)) = m.project_info() {
         let client = info.client.to_uppercase();
-        right(d, &client, P2(x1 - 4.0, y0 + 36.0), fitted_height(&client, 2.5, width / 2.0));
+        right(d, &client, P2(x1 - 4.0, y0 + 36.0), fitted_height(d, &client, 2.5, width / 2.0));
         let said: Vec<&str> =
             [&info.number, &info.status, &info.issue_date].into_iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
         let said = said.join("   ").to_uppercase();
-        right(d, &said, P2(x1 - 4.0, y0 + 30.0), fitted_height(&said, 2.0, width / 2.0));
+        right(d, &said, P2(x1 - 4.0, y0 + 30.0), fitted_height(d, &said, 2.0, width / 2.0));
     }
-    left(d, &name, P2(x0 + 4.0, y0 + 17.0), fitted_height(&name, 3.5, width - 58.0));
-    left(d, &scale, P2(x0 + 4.0, y0 + 7.0), fitted_height(&scale, 2.0, width - 58.0));
-    let number_height = (fitted_height(&number, 7.0, 42.0) * DENSITY) as f32;
+    left(d, &name, P2(x0 + 4.0, y0 + 17.0), fitted_height(d, &name, 3.5, width - 58.0));
+    left(d, &scale, P2(x0 + 4.0, y0 + 7.0), fitted_height(d, &scale, 2.0, width - 58.0));
+    let number_height = (fitted_height(d, &number, 7.0, 42.0) * DENSITY) as f32;
     let at = d.view.px(P2(x1 - 25.0, y0 + 13.0));
     d.text(&number, at, number_height, INK);
 
@@ -452,15 +620,15 @@ fn table_of(m: &Model, sc: &Schedule) -> Table {
         .collect();
     let widths = (0..headings.len())
         .map(|i| {
-            let widest = headings.get(i).map_or(0.0, |c| font::width(c, CELL_TEXT));
-            rows.iter().filter_map(|r| r.get(i)).map(|c| font::width(c, CELL_TEXT)).fold(widest, f32::max) + 2.0 * PAD
+            let widest = headings.get(i).map_or(0.0, |c| m.annotation_width(c, CELL_TEXT));
+            rows.iter().filter_map(|r| r.get(i)).map(|c| m.annotation_width(c, CELL_TEXT)).fold(widest, f32::max) + 2.0 * PAD
         })
         .collect();
     Table { headings, rows, widths, totals: t.totals.is_some() }
 }
 
-fn table_size(name: &str, t: &Table) -> (u32, u32) {
-    let width = t.widths.iter().sum::<f32>().max(2.0 * PAD + font::width(name, TITLE_TEXT));
+fn table_size(m: &Model, name: &str, t: &Table) -> (u32, u32) {
+    let width = t.widths.iter().sum::<f32>().max(2.0 * PAD + m.annotation_width(name, TITLE_TEXT));
     (width.ceil() as u32, (TITLE_ROW + ROW * (t.rows.len() + 1) as f32).ceil() as u32)
 }
 
@@ -468,7 +636,7 @@ fn table_size(name: &str, t: &Table) -> (u32, u32) {
 /// headings and its rows, a column each, its totals under a heavier rule.
 fn table(d: &mut Drawing, m: &Model, sc: &Schedule, (x, y): (f32, f32)) {
     let t = table_of(m, sc);
-    let (w, h) = table_size(&sc.name, &t);
+    let (w, h) = table_size(m, &sc.name, &t);
     // On whole pixels, so its rules come out crisp.
     let (x, y, w, h) = (x.round(), y.round(), w as f32, h as f32);
     let rule = |d: &mut Drawing, a: (f32, f32), b: (f32, f32), pen: Pen| {
@@ -486,7 +654,7 @@ fn table(d: &mut Drawing, m: &Model, sc: &Schedule, (x, y): (f32, f32)) {
         }
         let mut left = x;
         for (text, width) in cells.iter().zip(&t.widths) {
-            d.text(text, (left + PAD + font::width(text, CELL_TEXT) / 2.0, row + ROW / 2.0), CELL_TEXT, INK);
+            d.text(text, (left + PAD + d.text_width(text, CELL_TEXT) / 2.0, row + ROW / 2.0), CELL_TEXT, INK);
             left += width;
         }
     }
@@ -582,6 +750,7 @@ fn view_into(
             d.push(Prim::Image { at: (ox, oy), width: img.width, height: img.height, rgba: img.rgba, ink: false });
             // Its dimensions, over the picture: lines of the sheet's, at paper size.
             let mut inner = Drawing::new(view);
+            inner.projected_captions(m, &cam, &look, m.low_voltage_graphics.room_labels.sheet);
             for mk in crate::dims3d::marks(m, id, &cam, &look, DENSITY) {
                 inner.own(Some(mk.owner));
                 inner.push(Prim::Line { pts: mk.pts, width: mk.width, color: mk.color, dash: None, closed: false });
@@ -621,6 +790,7 @@ pub fn draw_view(m: &Model, id: impl Key, scale: f64) -> Option<Drawing> {
         width: view.width,
         height: view.height,
     });
+    d.text_override = m.spds_enabled().then(|| m.spds_lettering());
     d.weights = m.line_weights().at(m.units.default_scale());
     let mut scene = None;
     let mut drawn = Vec::new();
@@ -656,9 +826,7 @@ pub(crate) fn draw_traced(m: &Model, id: impl Key) -> Option<(Drawing, Vec<(usiz
             _ => None,
         })
         .collect();
-    let mut d = Drawing::new(page(paper));
-    // The paper's own lines (the title block, the views' titles, schedules' rules) are annotation; its views come sized.
-    d.weights = m.line_weights().at(m.units.default_scale());
+    let mut d = paper_drawing(m, sheet, paper);
     d.own(m.elements.id(id));
     // Schedules keep their own size: no scale of theirs.
     let scaled: Vec<&Viewport> = views
@@ -686,47 +854,76 @@ pub(crate) fn draw_traced(m: &Model, id: impl Key) -> Option<(Drawing, Vec<(usiz
         let corner = d.view.mm((ox, oy + view.height as f32));
         let x = corner.0 + ROOM;
         left(&mut d, name, P2(x, corner.1 - 5.0), 3.0);
-        let line = f64::from(font::width(name, (3.0 * DENSITY) as f32)) / DENSITY + 10.0;
+        let line = f64::from(d.text_width(name, (3.0 * DENSITY) as f32)) / DENSITY + 10.0;
         d.line(&[P2(x, corner.1 - 8.0), P2(x + line, corner.1 - 8.0)], Pen::MEDIUM, INK, false);
         left(&mut d, &m.units.scale(vp.scale), P2(x, corner.1 - 11.0), 2.0);
     }
-    for &(nid, e) in &on {
+    draw_details(&mut d, m, guid, &on);
+    crate::low_voltage::rack::sheet::draw(&mut d, m, guid);
+    d.own(None);
+    d.weigh(|_| true);
+    Some((d, drawn))
+}
+
+fn paper_drawing(m: &Model, sheet: &Sheet, paper: P2) -> Drawing {
+    let mut d = Drawing::new(page(paper));
+    // The paper's own lines (the title block, the views' titles, schedules' rules) are annotation; its views come sized.
+    d.text_override = if sheet.rack_views.is_empty() {
+        m.spds_enabled().then(|| m.spds_lettering())
+    } else {
+        Some(crate::low_voltage::rack::sheet::lettering(m))
+    };
+    d.weights = m.line_weights().at(m.units.default_scale());
+    d
+}
+
+fn draw_details(d: &mut Drawing, m: &Model, guid: Guid, on: &[(Id, &Element)]) {
+    for &(nid, e) in on {
         if let Element::FilledRegion(r) = e
             && r.view == guid
         {
             d.own(Some(nid));
-            render::filled_region(&mut d, m, r);
+            render::filled_region(d, m, r);
         }
     }
-    for &(nid, e) in &on {
+    for &(nid, e) in on {
         if let Element::DetailGroup(g) = e
             && g.view == guid
         {
             d.own(Some(nid));
-            render::detail_group(&mut d, m, g);
+            render::detail_group(d, m, g);
         }
         if let Element::RepeatingDetail(r) = e
             && r.view == guid
         {
             d.own(Some(nid));
-            r.groups().iter().for_each(|g| render::detail_group(&mut d, m, g));
+            r.groups().iter().for_each(|g| render::detail_group(d, m, g));
         }
         if let Element::Text(n) = e
             && n.view == guid
         {
             d.own(Some(nid));
-            render::note(&mut d, m, n);
+            render::note(d, m, n);
+        }
+        if let Element::Annotation(a) = e
+            && a.view == guid
+        {
+            d.own(Some(nid));
+            render::annotation_symbol(d, m, a, true);
         }
         if let Element::DetailLine(l) = e
             && l.view == guid
         {
             d.own(Some(nid));
-            render::detail_line(&mut d, m, l);
+            render::detail_line(d, m, l);
+        }
+        if let Element::ElectricalNode(node) = e
+            && let Some(detail) = node.detail.as_ref().filter(|detail| detail.sheet == guid)
+        {
+            d.own(Some(nid));
+            crate::low_voltage::nodes::draw_sheet(d, m, node, detail);
         }
     }
-    d.own(None);
-    d.weigh(|_| true);
-    Some((d, drawn))
 }
 
 #[cfg(test)]
@@ -752,6 +949,91 @@ mod tests {
             ),
             "0.001"
         );
+    }
+
+    #[test]
+    fn form3_resize_previews_local_scale_and_does_not_rearrange_multiple_views() {
+        let mut s = Session::new();
+        let mut template = serde_json::json!(crate::titleblock::form3::template());
+        template["name"] = serde_json::json!("Форма 3");
+        s.execute("title_block", &template).unwrap();
+        s.script(
+            r#"wall {"points":[[0,0],[30000,0],[30000,19000],[0,19000]],"closed":true}
+sheet {"name":"План","size":"A2","title_block":"Форма 3"}
+place {"sheet":"A101","view":"Level 1","at":[300,210],"scale":100}"#,
+        )
+        .unwrap();
+        let id = s.model.sheets()[0];
+        let vp = s.model.on_sheet(id)[0];
+        let preview = |s: &Session, size: &str| preview_form3_format(&s.model, id, size, Language::Russian).unwrap();
+        let old = s.model.clone();
+        let small = preview(&s, "A3");
+        assert_eq!(small.conflict.unwrap().0, vp);
+        assert_eq!(small.centred.unwrap().1, 200.);
+        assert_eq!(s.model, old);
+        s.execute("modify", &serde_json::json!({"id":vp,"scale":250})).unwrap();
+        let larger = preview(&s, "A1");
+        assert!(larger.conflict.is_none());
+        assert_eq!(larger.centred.unwrap().1, 250.);
+        s.execute("place", &serde_json::json!({"sheet":"A101","view":"Level 2","at":[500,215],"scale":250})).unwrap();
+        let multi = preview(&s, "A3");
+        assert!(multi.conflict.is_some());
+        assert!(multi.centred.is_none());
+        assert!(preview(&s, "A1").conflict.is_none());
+    }
+
+    #[test]
+    fn new_form3_plan_uses_the_caption_and_the_available_paper() {
+        for (width, height, format, expected, beside) in [
+            (30000, 19000, "A3", 200., false),
+            (30000, 19000, "A2", 100., false),
+            (13000, 21000, "A3", 100., true),
+            (300000, 300000, "A3", 0., false),
+        ] {
+            let mut s = Session::new();
+            s.execute("wall", &serde_json::json!({"points":[[0,0],[width,0],[width,height],[0,height]],"closed":true})).unwrap();
+            let view = s.model.levels()[0].0;
+            let result = fit_new_form3_plan(&s.model, view, format);
+            if expected == 0. {
+                assert!(result.is_none());
+                continue;
+            }
+            let (scale, at) = result.unwrap();
+            assert_eq!(scale, expected);
+            let b = moved(footprint(&s.model, view, scale).unwrap(), at);
+            let P2(w, h) = paper(format).unwrap();
+            if beside {
+                assert!(b[2] <= w - 200.);
+                assert!((b[0] - 25. - (w - 200. - b[2])).abs() < 1e-6);
+            } else {
+                assert!(b[1] >= 70.);
+                assert!((b[1] - 70. - (h - 10. - b[3])).abs() < 1e-6);
+            }
+            let mut params = serde_json::json!(crate::titleblock::form3::template());
+            params["name"] = serde_json::json!("СПДС");
+            s.execute("title_block", &params).unwrap();
+            s.execute("sheet", &serde_json::json!({"title_block":"СПДС","size":format})).unwrap();
+            s.execute("place", &serde_json::json!({"sheet":"A101","view":view,"at":at,"scale":scale})).unwrap();
+            check_layout(&s.model, s.model.sheets()[0]).unwrap();
+        }
+    }
+
+    #[test]
+    fn pdf_layout_checks_the_caption_and_manual_stamp_collision() {
+        let mut s = Session::new();
+        s.script(
+            r#"wall {"points":[[0,0],[8000,0],[8000,6000],[0,6000]],"closed":true}
+                    sheet {"name":"Plans"}
+                    place {"sheet":"A101","view":100000,"at":[110,150]}"#,
+        )
+        .unwrap();
+        let sheet = s.model.sheet_numbered("A101").unwrap();
+        let viewport = s.model.on_sheet(sheet)[0];
+        assert!(check_layout(&s.model, sheet).is_ok());
+        s.execute("modify", &serde_json::json!({"id":viewport,"at":[330,75]})).unwrap();
+        assert!(check_layout(&s.model, sheet).unwrap_err().contains("stamp"));
+        s.execute("modify", &serde_json::json!({"id":viewport,"at":[110,59]})).unwrap();
+        assert!(check_layout(&s.model, sheet).unwrap_err().contains("frame"));
     }
 
     #[test]

@@ -266,7 +266,7 @@ fn rows(category: &str) -> &'static [Row] {
             ("Dimensions", "insulation", msg!("Insulation Width"), LengthIf),
             ("Dimensions", "cloud", msg!("Arc Length"), LengthIf),
             ("Identity Data", "revision", msg!("Revision"), Text),
-            ("Other", "shape", "Shape", Shown),
+            ("Other", "shape", msg!("Shape"), Shown),
         ],
         "region" => &[
             ("Graphics", "line_style", "Line Style", RegionLines),
@@ -320,6 +320,7 @@ fn rows(category: &str) -> &'static [Row] {
             ("Other", "at", "Location", Point),
             ("Other", "angle", "Rotation (°)", Number),
         ],
+        "annotation" => &[("Other", "at", "Location", Point), ("Other", "angle", "Rotation (°)", Number)],
         "column" | "structuralcolumn" => &[
             ("Constraints", "level", msg!("Base Level"), Level),
             ("Constraints", "base_offset", "Base Offset", Length),
@@ -443,6 +444,7 @@ const PLAN: &[Row] = &[
     ("View Range", "view_range.bottom", msg!("Bottom"), Length),
     ("View Range", "view_range.depth", msg!("View Depth"), Length),
     ("Graphics", "graphics.engineering", msg!("Engineering Level Mode"), Flag),
+    ("Graphics", "graphics.detector_coverage", msg!("Equipment Coverage"), Flag),
 ];
 
 /// A plan view's parameters, read from and written to the plan view itself.
@@ -456,6 +458,7 @@ const PLAN_VIEW: &[Row] = &[
     ("View Range", "view_range.bottom", "Bottom", Length),
     ("View Range", "view_range.depth", "View Depth", Length),
     ("Graphics", "graphics.engineering", "Engineering Level Mode", Flag),
+    ("Graphics", "graphics.detector_coverage", "Equipment Coverage", Flag),
 ];
 
 /// A dependent view's: its view range and graphics are its parent's, so it shows the parent, and a crop of its own.
@@ -584,7 +587,7 @@ fn icon(category: &str) -> Icon {
         "downconductor" => Icon::DownConductor,
         "groundconductor" => Icon::GroundConductor,
         "cable" => Icon::Cabling,
-        "component" => Icon::Component,
+        "component" | "annotation" => Icon::Component,
         "stair" => Icon::Stair,
         "roof" => Icon::Roof,
         "floor" => Icon::Floor,
@@ -705,13 +708,22 @@ fn parse(kind: Kind, s: &str, units: Units) -> Result<Value, String> {
 /// A drop-down of `options`, named by `label`; the one picked, if it changed.
 pub(crate) fn combo(ui: &mut Ui, salt: (Id, &str), label: UiId, current: &str, options: &[String]) -> Option<String> {
     let mut picked = None;
-    let c = ComboBox::from_id_salt(salt).selected_text(current).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-        for o in options {
-            if ui.selectable_label(o == current, o).clicked() && o != current {
-                picked = Some(o.clone());
-            }
+    fn display<'a>(key: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+        match key {
+            "level" | "top_level" | "upper_limit" | "base_level" => lang::level_label(name),
+            _ => name.into(),
         }
-    });
+    }
+    let c = ComboBox::from_id_salt(salt).selected_text(display(salt.1, current).as_ref()).width(ui.available_width()).truncate().show_ui(
+        ui,
+        |ui| {
+            for o in options {
+                if ui.selectable_label(o == current, display(salt.1, o).as_ref()).clicked() && o != current {
+                    picked = Some(o.clone());
+                }
+            }
+        },
+    );
     c.response.labelled_by(label);
     picked
 }
@@ -749,6 +761,10 @@ pub(crate) fn link(ui: &mut Ui, model: &Model, id: Id) -> bool {
 /// A parameter group's header: a bar across the palette that folds the group, as Revit's do.
 /// Whether it was clicked.
 pub(crate) fn group_header(ui: &mut Ui, group: &str, open: bool) -> bool {
+    group_bar(ui, group, open).clicked()
+}
+
+fn group_bar(ui: &mut Ui, group: &str, open: bool) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::CollapsingHeader, true, open, group));
     let p = ui.painter();
@@ -762,7 +778,7 @@ pub(crate) fn group_header(ui: &mut Ui, group: &str, open: bool) -> bool {
     if response.has_focus() {
         p.rect_stroke(r, 0.0, crate::style::focus_ring(), StrokeKind::Inside);
     }
-    response.clicked()
+    response
 }
 
 /// A group's rows under its header: names on the left and values on the right, half the palette each, as Revit's columns, so a
@@ -1184,6 +1200,14 @@ impl TypeDialog {
     }
 }
 
+pub(crate) fn locate_property() -> UiId {
+    UiId::new("network-issue-property")
+}
+
+fn issue_property(ui: &Ui, id: Id) -> Option<&'static str> {
+    ui.data(|d| d.get_temp::<(Id, &'static str)>(locate_property())).filter(|(target, _)| *target == id).map(|(_, name)| name)
+}
+
 impl BimApp {
     /// What the palette shows and edits: the selection, or, while its filter is on one of the selection's categories, the part of the
     /// selection of that category. The selection itself stays as it is.
@@ -1288,14 +1312,17 @@ impl BimApp {
     pub(crate) fn component_type(&self) -> Option<(String, String)> {
         let m = &self.session.model;
         if self.selection.is_empty() {
-            return self.placing();
+            return self.placing_annotation().map(|(f, t)| (f.into(), t.into())).or_else(|| self.placing());
         }
         let types: BTreeSet<(String, String)> = self
             .palette_ids()
             .iter()
-            .map(|id| match m.elements.get(id) {
-                Some(Element::Component(c)) => Some((c.family.clone(), c.type_name.clone())),
-                _ => None,
+            .map(|id| {
+                m.elements
+                    .get(id)
+                    .filter(|e| matches!(e, Element::Component(_) | Element::Annotation(_)))?
+                    .family()
+                    .map(|(f, t)| (f.into(), t.into()))
             })
             .collect::<Option<_>>()?;
         if types.len() == 1 { types.into_iter().next() } else { None }
@@ -1321,7 +1348,7 @@ impl BimApp {
             Subject::Mixed(_) | Subject::Plan(_) | Subject::CeilingPlan | Subject::View3D | Subject::Schedule => return None,
         };
         let ids = self.palette_ids();
-        if category == "component" {
+        if matches!(category, "component" | "annotation") {
             return self.component_type().map(|(_, ty)| (category, ty, ids));
         }
         // A door or window of a family: that family's type.
@@ -1390,7 +1417,7 @@ impl BimApp {
                 self.spot_type_dialog = Some(crate::spots::SpotTypeDialog::new(&self.session.model, name, elements));
                 return;
             }
-            let pair = if category == "component" {
+            let pair = if matches!(category, "component" | "annotation") {
                 self.component_type()
             } else {
                 self.opening_pair(&self.session.model, self.subject(), category)
@@ -1402,7 +1429,27 @@ impl BimApp {
         }
     }
 
+    fn focus_viewport(&self, id: Id) -> bool {
+        crate::style::dark_focus()
+            && lang::get() == lang::Lang::Russian
+            && matches!(self.sheet, Sheet::Paper(_))
+            && self.selection == [id]
+            && matches!(self.session.model.elements.get(id), Some(Element::Viewport(_)))
+    }
+
+    pub(crate) fn focus_sheet_note(&self, id: Id) -> bool {
+        crate::style::dark_focus()
+            && lang::get() == lang::Lang::Russian
+            && self.selection == [id]
+            && matches!(self.sheet, Sheet::Paper(_))
+            && matches!(self.session.model.elements.get(id), Some(Element::Text(_)))
+    }
+
     pub(crate) fn properties(&mut self, ui: &mut Ui) {
+        self.properties_with_placement(ui, false);
+    }
+
+    pub(crate) fn properties_with_placement(&mut self, ui: &mut Ui, placement_shown: bool) {
         // A new selection starts the filter over.
         if self.palette_filter.as_ref().is_some_and(|(_, picked_for)| *picked_for != self.selection) {
             self.palette_filter = None;
@@ -1422,7 +1469,11 @@ impl BimApp {
         if let Subject::Element(id) = subject
             && let Some(Element::FireZone(zone)) = model.elements.get(id)
         {
-            self.fire_zone_properties(ui, &model, id, zone);
+            if self.interface == crate::settings::Interface::Engineer {
+                self.selected_focus_zone(ui, id, zone);
+            } else {
+                self.fire_zone_properties(ui, &model, id, zone);
+            }
             return;
         }
         // A camera view picked on a plan: its Properties are its camera's, the same panel the 3D tab shows for it.
@@ -1431,12 +1482,29 @@ impl BimApp {
             _ => false,
         };
         let active_3d = self.active_3d();
-        self.type_selector(ui, &model, subject);
+        let placed_view = match subject {
+            Subject::Element(id) if self.focus_viewport(id) && self.type_subject().is_none() => {
+                self.elements_json(&model, &[id]).first().and_then(|v| v["title"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
+            }
+            _ => None,
+        };
+        if placed_view.is_none()
+            && !(placement_shown && matches!(subject, Subject::Element(id) if matches!(model.elements.get(id),Some(Element::Component(_)))))
+        {
+            self.type_selector(ui, &model, subject);
+        }
         self.held_by_others(ui);
         let (filter, ids, rows) = match subject {
             Subject::Element(id) => match model.elements.get(id) {
                 Some(e) => (
-                    format!("{} (1)", lang::category(e.category(), true)),
+                    if self.focus_sheet_note(id)
+                        && let Sheet::Paper(sheet) = self.sheet
+                        && let Some(sh) = model.sheet(sheet)
+                    {
+                        format!("Лист {}", sh.number)
+                    } else {
+                        format!("{} (1)", lang::category(e.category(), true))
+                    },
                     vec![id],
                     if camera_view { &[][..] } else { rows(e.category()) },
                 ),
@@ -1458,9 +1526,57 @@ impl BimApp {
             }
             Subject::CeilingPlan | Subject::View3D | Subject::Schedule => (self.view_title(self.sheet), Vec::new(), &[][..]),
         };
+        // Keep the wall base beside its type, using the same field and commit path as the grid.
+        let mut base_edit = None;
+        let wall_rows;
+        let rows = if crate::style::dark_focus()
+            && lang::get() == lang::Lang::Russian
+            && egui::TextStyle::Body.resolve(ui.style()).size > 14.
+            && let Subject::Element(id) = subject
+            && let Some(Element::Wall(wall)) = model.elements.get(id)
+        {
+            let label = ui.label(lang::parameter_label(msg!("Base Offset")));
+            base_edit = self.field(ui, id, "base_offset", shown(Length, &json!(wall.base_offset), model.units), label.id, "");
+            wall_rows = rows.iter().copied().filter(|row| row.1 != "base_offset").collect::<Vec<_>>();
+            &wall_rows[..]
+        } else {
+            rows
+        };
+        // Keep the whole facing control beside the window type, even on a short floating palette.
+        let window_rows;
+        let rows = if self.interface == crate::settings::Interface::Engineer
+            && let Subject::Element(id) = subject
+            && let Some(Element::Window(window)) = model.elements.get(id)
+        {
+            let mut flipped = window.flip_facing;
+            if ui.checkbox(&mut flipped, t("Flip Facing")).changed() {
+                self.run("modify", json!({"id": id, "flip_facing": flipped}));
+            }
+            window_rows = rows.iter().copied().filter(|row| row.1 != "flip_facing").collect::<Vec<_>>();
+            &window_rows[..]
+        } else {
+            rows
+        };
         let categories = self.selection_categories();
         ui.horizontal(|ui| {
+            if let Some(title) = &placed_view {
+                ui.add(egui::Label::new(egui::RichText::new(lang::level_label(title)).strong()).truncate()).on_hover_text(title);
+                return;
+            }
             if categories.len() < 2 {
+                if crate::style::dark_focus() && lang::get() == lang::Lang::Russian && egui::TextStyle::Body.resolve(ui.style()).size > 14.
+                {
+                    ui.vertical(|ui| {
+                        ui.label(&filter);
+                        if self.selected_grids() && self.type_subject().is_none() {
+                            return;
+                        }
+                        if ui.add_enabled(self.type_subject().is_some(), Button::new(t("Edit Type"))).clicked() {
+                            self.edit_type();
+                        }
+                    });
+                    return;
+                }
                 ui.label(&filter);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1493,7 +1609,7 @@ impl BimApp {
         if let Subject::Element(id) = subject {
             self.connected_finishes(ui, &model, id);
         }
-        self.layer_picture(ui, &model);
+        self.layer_picture(ui, &model, false);
         self.opening_picker(ui, &model);
         self.floor_slope(ui, &model);
         self.sketch_slope(ui);
@@ -1502,6 +1618,14 @@ impl BimApp {
                 && let Some(Element::Component(component)) = model.elements.get(*id)
             {
                 use bimcraft_core::model::DeviceSide;
+                if let Some(family) = model.families.get(&component.family) {
+                    let has_symbol = family.device_symbol(&component.type_name).is_some()
+                        || family.symbols.iter().any(|symbol| symbol.visibility.is_none_or(|v| v.plan));
+                    ui.label(t(if has_symbol { msg!("Family plan symbol defined") } else { msg!("Family has no plan symbol") }));
+                }
+                if self.interface != crate::settings::Interface::Engineer || self.family_doc() {
+                    self.electrical_terminals(ui, *id);
+                }
                 let mut sides = component.connection_sides.clone();
                 ui.label(t("Cable entry sides (none selected allows any)"));
                 for (side, label) in [
@@ -1523,7 +1647,17 @@ impl BimApp {
                     self.run("modify", json!({"id": id, "connection_sides": sides}));
                 }
             }
-            self.parameters(ui, &model, &ids, rows);
+            let remaining;
+            let rows = if placed_view.is_some() {
+                remaining = rows.iter().copied().filter(|r| r.1 != "title").collect::<Vec<_>>();
+                &remaining[..]
+            } else if placement_shown {
+                remaining = rows.iter().copied().filter(|r| r.1 != "offset" && (ids.len() > 1 || r.1 != "angle")).collect::<Vec<_>>();
+                &remaining[..]
+            } else {
+                rows
+            };
+            self.parameters(ui, &model, &ids, rows, base_edit);
             if let Subject::Element(id) = subject {
                 self.ties(ui, &model, id);
             }
@@ -1547,7 +1681,7 @@ impl BimApp {
             && let Some(bimcraft_core::model::Element::View3D(v)) = model.elements.get(vp.view)
         {
             let view_rows = if v.camera.is_some() { VIEW3D_CAMERA } else { self::rows("view3d") };
-            self.parameters(ui, &model, &[model.elements.id(vp.view).unwrap_or_default()], view_rows);
+            self.parameters(ui, &model, &[model.elements.id(vp.view).unwrap_or_default()], view_rows, None);
         }
         // A view's graphics: the template it follows, and its overrides.
         let view_shown = matches!(subject, Subject::Plan(_) | Subject::CeilingPlan | Subject::View3D)
@@ -1560,8 +1694,10 @@ impl BimApp {
             self.graphics_properties(ui);
             self.phasing_properties(ui);
         }
-        ui.add_space(8.0);
-        ui.with_layout(Layout::right_to_left(Align::Min), apply);
+        if !placement_shown {
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), apply);
+        }
     }
 
     /// Several views picked in the Project Browser: of one kind, its parameters, those they share filled in and a change
@@ -1613,20 +1749,55 @@ impl BimApp {
         let first = all_rows.first().copied().unwrap_or_default();
         let shared: Vec<Row> = first.iter().copied().filter(|r| all_rows.iter().all(|rs| rs.iter().any(|o| o.1 == r.1))).collect();
         if !shared.is_empty() {
-            self.parameters(ui, &model, &ids, &shared);
+            self.parameters(ui, &model, &ids, &shared, None);
         }
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Min), apply);
     }
 
+    /// The drawing tool consumes these settings on the next segment, without a separate Apply.
+    pub(crate) fn focus_wall_card(&mut self, ui: &mut Ui) {
+        let model = Arc::clone(&self.session.model);
+        self.type_selector(ui, &model, Subject::New("wall"));
+        self.layer_picture(ui, &model, true);
+        ui.separator();
+    }
+
     /// The layers of the type the palette shows, drawn to their thicknesses in their materials' colours: a wall's from its exterior
     /// face to its interior one with its location line, where a click sets the line nearest it; a floor's, a roof's or a ceiling's
     /// from the top down. Without layers, a type is one layer of its thickness.
-    fn layer_picture(&mut self, ui: &mut Ui, model: &Model) {
+    fn layer_picture(&mut self, ui: &mut Ui, model: &Model, placing: bool) {
         let Some((category, name, ids)) = self.type_subject() else { return };
         let Some((.., thickness, layers)) = model.layered_types().find(|(c, n, ..)| *c == category && *n == name) else { return };
         if !LAYERED.contains(&category) || thickness.is_nan() || thickness <= 0.0 {
             return;
+        }
+        if placing {
+            if crate::style::dark_focus() && lang::get() == lang::Lang::Russian && egui::TextStyle::Body.resolve(ui.style()).size > 14. {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("Thickness"));
+                    ui.strong(crate::engineer::display_length(model, thickness));
+                    if ui.button(t("Edit Type")).clicked() {
+                        self.edit_type();
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(t("Thickness"));
+                    ui.strong(crate::engineer::display_length(model, thickness));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(t("Edit Type")).clicked() {
+                            self.edit_type();
+                        }
+                    });
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.weak(t("Exterior"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.weak(t("Interior"));
+                });
+            });
         }
         let colour = |l: &Layer| model.materials.get(&l.material).map(|m| egui::Color32::from_rgb(m.color[0], m.color[1], m.color[2]));
         let bands: Vec<(egui::Color32, f64)> = match layers {
@@ -1634,8 +1805,20 @@ impl BimApp {
             layers => layers.iter().map(|l| (colour(l).unwrap_or(pal().control), l.thickness)).collect(),
         };
         let wall = category == "wall";
-        let sense = if wall && !ids.is_empty() { Sense::click() } else { Sense::hover() };
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if wall { 40.0 } else { 64.0 }), sense);
+        let sense = if wall && (placing || !ids.is_empty()) { Sense::click() } else { Sense::hover() };
+        let (rect, r) = ui.allocate_exact_size(
+            vec2(
+                ui.available_width(),
+                if placing {
+                    30.0
+                } else if wall {
+                    40.0
+                } else {
+                    64.0
+                },
+            ),
+            sense,
+        );
         let label = t(if wall { msg!("Wall layers") } else { msg!("Layers, top down") });
         r.widget_info(|| WidgetInfo::labeled(if wall { WidgetType::Button } else { WidgetType::Label }, true, label));
         let p = ui.painter();
@@ -1656,22 +1839,46 @@ impl BimApp {
         // The line the selected walls share, dashed where it runs; a click puts it at the line nearest.
         let depth = |loc: Location| bimcraft_core::walls::depth(thickness, layers, loc);
         let x = |d: f64| rect.left() + (d / thickness) as f32 * rect.width();
-        let json = self.elements_json(model, &ids);
-        let shared: Vec<Location> = json.iter().map(|j| j["location"].as_str().and_then(Location::from_name).unwrap_or_default()).collect();
-        if let Some(&loc) = shared.first().filter(|l| shared.iter().all(|m| m == *l)) {
+        let shared = if placing {
+            Some(self.wall_location)
+        } else {
+            let json = self.elements_json(model, &ids);
+            let mut lines = json.iter().map(|j| j["location"].as_str().and_then(Location::from_name).unwrap_or_default());
+            lines.next().filter(|loc| lines.all(|other| other == *loc))
+        };
+        if let Some(loc) = shared {
             let line = [pos2(x(depth(loc)), rect.top() - 3.0), pos2(x(depth(loc)), rect.bottom() + 3.0)];
             p.extend(Shape::dashed_line(&line, Stroke::new(2.0, pal().accent_ink), 4.0, 3.0));
-            ui.label(RichText::new(tf("Location line: {}", &[t(loc.label())])).color(pal().muted));
+            if placing && rect.width() >= 8. {
+                let marker = x(depth(loc)).clamp(rect.left() + 4., rect.right() - 4.);
+                p.add(Shape::convex_polygon(
+                    vec![pos2(marker - 4., rect.top()), pos2(marker + 4., rect.top()), pos2(marker, rect.top() + 6.)],
+                    pal().accent_ink,
+                    Stroke::NONE,
+                ));
+            } else if !placing {
+                ui.label(RichText::new(tf("Location line: {}", &[t(loc.label())])).color(pal().muted));
+            }
         }
-        let r = r.on_hover_text(t("Click where the location line should run"));
-        if r.clicked()
-            && let Some(at) = r.interact_pointer_pos()
-        {
+        let nearest = |at: egui::Pos2| {
             let d = f64::from((at.x - rect.left()) / rect.width()) * thickness;
-            let near = Location::ALL.into_iter().min_by(|a, b| (depth(*a) - d).abs().total_cmp(&(depth(*b) - d).abs()));
-            if let Some(loc) = near {
+            Location::ALL.into_iter().min_by(|a, b| (depth(*a) - d).abs().total_cmp(&(depth(*b) - d).abs()))
+        };
+        if r.clicked()
+            && let Some(loc) = r.interact_pointer_pos().and_then(nearest)
+        {
+            if placing {
+                self.wall_location = loc;
+            } else {
                 self.run("modify", json!({"ids": ids, "location": loc.name()}));
             }
+        }
+        if placing {
+            if let Some(loc) = r.hover_pos().and_then(nearest) {
+                r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t(loc.label()));
+            }
+        } else if !ids.is_empty() {
+            r.on_hover_text(t("Click where the location line should run"));
         }
     }
 
@@ -1739,10 +1946,16 @@ impl BimApp {
         let Some(floors) = ids.iter().map(floor).collect::<Option<Vec<_>>>().filter(|f| !f.is_empty()) else { return };
         ui.label(RichText::new(t("Slope")).strong());
         if !floors.iter().all(|(_, arrow)| *arrow) {
-            ui.label(
-                RichText::new(t("Flat: it has no slope arrow. Draw one from where its top stays toward where it rises."))
-                    .color(pal().muted),
-            );
+            let hint = if crate::style::dark_focus() && lang::get() == lang::Lang::Russian {
+                if floors.len() == 1 {
+                    "Плита без уклона. Проведите стрелку в сторону подъёма."
+                } else {
+                    "Есть плиты без стрелки уклона."
+                }
+            } else {
+                t("Flat: it has no slope arrow. Draw one from where its top stays toward where it rises.")
+            };
+            ui.label(RichText::new(hint).color(pal().muted));
             if self.selected_floor().is_some() && ui.button(t("Draw a slope arrow")).clicked() {
                 self.set_tool(Tool::SlopeArrow(None));
             }
@@ -1820,6 +2033,11 @@ impl BimApp {
         }
     }
 
+    pub(crate) fn focus_device_type(&mut self, ui: &mut Ui, id: Id) {
+        let model = Arc::clone(&self.session.model);
+        self.type_selector(ui, &model, Subject::Element(id));
+    }
+
     /// The Type Selector: the category and the type of what the palette shows, a drop-down of
     /// the category's types.
     fn type_selector(&mut self, ui: &mut Ui, model: &Model, subject: Subject) {
@@ -1856,20 +2074,22 @@ impl BimApp {
             .iter()
             .filter(|(_, x)| match (category, &self.tool) {
                 ("component", Tool::Fixture(key)) => crate::mep::kinds(key).contains(&x.category),
-                ("component", _) => !x.category.hosted(),
+                ("component", _) => !x.category.hosted() && (matches!(subject, Subject::New(_)) || !x.is_annotation()),
+                ("annotation", _) => x.is_annotation(),
                 _ => hosted == Some(x.category),
             })
             .flat_map(|(f, x)| x.types.keys().map(move |t| (f.clone(), t.clone())))
             .collect();
         let label = |(f, t): &(String, String)| format!("{f}: {t}");
+        let family_type = matches!(category, "component" | "annotation");
         let picked_pair =
-            if category == "component" { self.component_type() } else { hosted.and_then(|_| self.opening_pair(model, subject, category)) };
+            if family_type { self.component_type() } else { hosted.and_then(|_| self.opening_pair(model, subject, category)) };
         let current = match &picked_pair {
             Some(pair) => Some(label(pair)),
-            None if category == "component" => None,
+            None if family_type => None,
             None => current,
         };
-        let names: Vec<String> = if category == "component" {
+        let names: Vec<String> = if family_type {
             pairs.iter().map(label).collect()
         } else {
             model.type_names(category).into_iter().map(String::from).chain(pairs.iter().map(label)).collect()
@@ -1877,20 +2097,45 @@ impl BimApp {
         // A floor or a ceiling that follows a room is of the type the room's type names.
         let followed = matches!(subject, Subject::Element(_) | Subject::Elements(_)) && self.follows_a_room(&self.palette_ids());
         let enabled = !names.is_empty() && !followed;
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), if enabled { Sense::click() } else { Sense::hover() });
-        r.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, enabled, t("Type Selector")));
+        let wire = category == "wire" && crate::style::dark_focus() && lang::get() == lang::Lang::Russian;
+        let kind = LibKind::Type("wire".into());
+        let product = |name: &str| {
+            model
+                .library
+                .id(&kind, name)
+                .and_then(|id| model.library.get(id))
+                .and_then(|entry| entry.product.as_ref())
+                .filter(|p| !p.article.trim().is_empty())
+        };
+        let placeholder = |name: &str| matches!(name, "Wire 2.5" | "Wire 4" | "Wire 6") && product(name).is_none();
+        let selected_product = current.as_deref().filter(|_| wire).and_then(|name| product(name).map(|p| (name, p)));
+        let size = vec2(ui.available_width(), if selected_product.is_some() { 64. } else { 50. });
+        let (rect, r) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, enabled, if wire { "Тип кабеля" } else { t("Type Selector") }));
         let p = ui.painter();
         p.rect(
             rect,
             3.0,
             pal().surface,
-            Stroke::new(1.0, if r.hovered() && enabled { pal().hover } else { pal().border }),
+            if enabled && r.has_focus() {
+                crate::style::focus_ring()
+            } else if enabled && r.hovered() {
+                Stroke::new(1., pal().hover)
+            } else if enabled {
+                ui.visuals().widgets.inactive.bg_stroke
+            } else {
+                Stroke::new(1., pal().border)
+            },
             StrokeKind::Inside,
         );
-        let swatch = Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0));
-        p.rect_filled(swatch, 2.0, pal().bar);
-        icons::paint(p, icon(category), swatch.shrink(8.0), pal().icon);
-        let x = swatch.right() + 10.0;
+        let x = if selected_product.is_some() {
+            rect.left() + 8.
+        } else {
+            let swatch = Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0));
+            p.rect_filled(swatch, 2.0, pal().bar);
+            icons::paint(p, icon(category), swatch.shrink(8.0), pal().icon);
+            swatch.right() + 10.0
+        };
         let family = match subject {
             Subject::Plan(_) => t("Floor Plan").to_string(),
             Subject::CeilingPlan => t("Ceiling Plan").to_string(),
@@ -1898,14 +2143,41 @@ impl BimApp {
             Subject::Mixed(_) => t("Multiple Categories").to_string(),
             _ => lang::category(category, false),
         };
-        let (family, below) = match &picked_pair {
-            Some((f, t)) => (f.clone(), Some(t.clone())),
-            None => (family, current.clone()),
+        let (family, below) = match (&picked_pair, selected_product) {
+            (Some((f, t)), _) => (lang::parameter_label(f).to_owned(), Some(t.clone())),
+            (_, Some((name, p))) => (
+                if p.manufacturer.is_empty() { p.article.clone() } else { format!("{} · {}", p.manufacturer, p.article) },
+                Some(if p.description.is_empty() { name.into() } else { p.description.clone() }),
+            ),
+            _ if wire && current.as_deref().is_some_and(placeholder) => ("Заглушка".into(), current.clone()),
+            _ => (family, current.clone()),
         };
         let first = if below.is_some() { rect.top() + 16.0 } else { rect.center().y };
-        p.text(egui::pos2(x, first), Align2::LEFT_CENTER, family, FontId::proportional(13.0), pal().text);
+        let line = |text: &str, y: f32, size: f32, colour| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), colour);
+            if self.interface == crate::settings::Interface::Engineer {
+                job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - x - 26.).max(1.));
+            }
+            let galley = p.layout_job(job);
+            let elided = galley.elided;
+            p.galley(egui::pos2(x, y - galley.size().y / 2.), galley, colour);
+            elided
+        };
+        let mut shortened = line(&family, first, 13., pal().text);
         if let Some(t) = &below {
-            p.text(egui::pos2(x, rect.top() + 34.0), Align2::LEFT_CENTER, t, FontId::proportional(12.5), pal().muted);
+            if selected_product.is_some() {
+                let mut job =
+                    egui::text::LayoutJob::simple(t.clone(), FontId::proportional(12.5), pal().muted, (rect.right() - x - 24.).max(1.));
+                job.wrap.max_rows = 2;
+                let galley = p.layout_job(job);
+                shortened |= galley.elided;
+                p.galley(egui::pos2(x, rect.top() + 26.), galley, pal().muted);
+            } else {
+                shortened |= line(lang::t(t), rect.top() + 34., 12.5, pal().muted);
+            }
+        }
+        if shortened {
+            r.clone().on_hover_text(below.as_ref().map_or_else(|| family.clone(), |name| format!("{family}\n{}", lang::t(name))));
         }
         if enabled {
             let c = egui::pos2(rect.right() - 14.0, rect.center().y);
@@ -1923,11 +2195,77 @@ impl BimApp {
         // short rather than widen it.
         let margin = ui.style().spacing.menu_margin.sum().x;
         let inside = rect.width() - margin;
-        Popup::menu(&r).width(inside).show(|ui| {
+        let mut popup = Popup::menu(&r).width(inside);
+        let device_menu = category == "component"
+            && self.interface == crate::Interface::Engineer
+            && crate::style::dark_focus()
+            && lang::get() == lang::Lang::Russian;
+        let focus_current = device_menu && r.clicked() && r.has_focus();
+        let key = r.id.with("cable-search");
+        if wire {
+            popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            if r.clicked() {
+                ui.data_mut(|d| d.remove::<String>(key));
+            }
+        }
+        popup.show(|ui| {
             ui.set_max_width(inside);
+            if wire {
+                ui.set_width(inside);
+                // Keep the search field stationary as the result count changes.
+                let height = room.clamp(128., 360.);
+                ui.set_height(height);
+                let mut query = ui.data_mut(|d| d.get_temp::<String>(key).unwrap_or_default());
+                let label = ui.label("Марка или артикул");
+                let input = ui.add(egui::TextEdit::singleline(&mut query).desired_width(f32::INFINITY)).labelled_by(label.id);
+                if r.clicked() {
+                    input.request_focus();
+                }
+                if input.changed() {
+                    ui.data_mut(|d| d.insert_temp(key, query.clone()));
+                }
+                let filter = query.trim().to_lowercase();
+                let mut cables: Vec<_> = names
+                    .iter()
+                    .filter(|n| {
+                        filter.is_empty()
+                            || n.to_lowercase().contains(&filter)
+                            || product(n).is_some_and(|p| {
+                                [&p.article, &p.description, &p.manufacturer, &p.brand].iter().any(|s| s.to_lowercase().contains(&filter))
+                            })
+                    })
+                    .collect();
+                cables.sort_by_key(|n| (placeholder(n), product(n).is_none()));
+                if cables.is_empty() {
+                    ui.weak("Кабель не найден");
+                }
+                egui::ScrollArea::vertical().max_height(ui.available_height()).show(ui, |ui| {
+                    for n in cables {
+                        let caption = if placeholder(n) {
+                            format!("Заглушка · {n}")
+                        } else if let Some(p) = product(n)
+                            && !n.contains(&p.article)
+                        {
+                            format!("{n} · {}", p.article)
+                        } else {
+                            n.clone()
+                        };
+                        if ui.add(egui::Button::selectable(current.as_ref() == Some(n), caption).wrap()).clicked() {
+                            picked = Some(n.clone());
+                            ui.close();
+                        }
+                    }
+                });
+                return;
+            }
             let walls = category == "wall";
             let sections = if walls { type_sections(&names, |n| curtain_type(model, n)) } else { vec![(None, names.clone())] };
             egui::ScrollArea::vertical().max_height(room.max(100.0)).auto_shrink([false, true]).show(ui, |ui| {
+                // Spatial navigation can jump to a control behind the floating list.
+                let step = device_menu
+                    .then(|| ui.input(|i| i.num_presses(egui::Key::ArrowDown) as isize - i.num_presses(egui::Key::ArrowUp) as isize))
+                    .unwrap_or(0);
+                let mut rows = Vec::new();
                 for (heading, names) in &sections {
                     if let Some(h) = heading {
                         ui.label(RichText::new(t(h)).small().strong().color(pal().muted));
@@ -1940,14 +2278,65 @@ impl BimApp {
                                 wall_type_sample(ui, swatch, model, n);
                                 clicked |= sample.clicked();
                             }
-                            let row = egui::Button::selectable(current.as_ref() == Some(n), (n.as_str(), egui::Atom::grow())).truncate();
+                            let caption = n.split_once(": ").map_or_else(
+                                || lang::parameter_label(n).to_owned(),
+                                |(family, ty)| format!("{}: {}", lang::parameter_label(family), lang::parameter_label(ty)),
+                            );
+                            let row =
+                                egui::Button::selectable(current.as_ref() == Some(n), (caption.as_str(), egui::Atom::grow())).truncate();
                             let wide = ui.available_width();
-                            clicked |= ui.add_sized(vec2(wide, 22.0), row).on_hover_text(n.as_str()).clicked();
+                            let response = ui.add_sized(vec2(wide, 22.0), row);
+                            if step != 0 {
+                                rows.push(response.clone());
+                            }
+                            if focus_current && current.as_ref() == Some(n) {
+                                response.request_focus();
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            clicked |= response.clicked();
+                            if self.interface == crate::settings::Interface::Engineer
+                                && category == "beam"
+                                && let Subject::Element(id) = subject
+                                && let Some(e @ Element::Beam(beam)) = model.elements.get(id)
+                                && let Some(next) = model.types.runs.get("beam").and_then(|types| types.get(n))
+                            {
+                                use egui::RectAlign;
+                                let mut tip = egui::Tooltip::for_enabled(&response).width(230.).gap(12.);
+                                tip.popup = tip.popup.align(RectAlign::LEFT).align_alternatives(&[
+                                    RectAlign::LEFT_END,
+                                    RectAlign::LEFT_START,
+                                    RectAlign::RIGHT,
+                                ]);
+                                tip.show(|ui| {
+                                    if let Some(g) = model.run_geom(e) {
+                                        ui.strong(lang::parameter_label(&beam.type_name));
+                                        crate::engineer::workflow::beam_section(ui, model, g);
+                                    }
+                                    if n != &beam.type_name {
+                                        ui.separator();
+                                        ui.strong(&caption);
+                                        crate::engineer::workflow::beam_section(
+                                            ui,
+                                            model,
+                                            bimcraft_core::runs::Geom::of(model, beam, next),
+                                        );
+                                        ui.weak(t(msg!("Check beam bearing after changing the section.")));
+                                    }
+                                });
+                            } else {
+                                response.on_hover_text(n.as_str());
+                            }
                             if clicked {
                                 picked = Some(n.clone());
                             }
                         });
                     }
+                }
+                if let Some(index) = rows.iter().position(egui::Response::has_focus) {
+                    ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                    let next = &rows[index.saturating_add_signed(step).min(rows.len() - 1)];
+                    next.request_focus();
+                    next.scroll_to_me(None);
                 }
             });
         });
@@ -1955,6 +2344,9 @@ impl BimApp {
         match (picked, subject) {
             (Some(n), Subject::Element(_) | Subject::Elements(_)) if current.as_ref() != Some(&n) && pair.is_some() => {
                 if let Some((f, t)) = pair {
+                    if self.interface == crate::settings::Interface::Engineer && self.preview_device_type(&f, &t) {
+                        return;
+                    }
                     self.run("modify", json!({"ids": self.palette_ids(), "family": f, "type": t}));
                 }
             }
@@ -1990,7 +2382,7 @@ impl BimApp {
     /// The element's parameters, group by group.
     /// The elements' parameters, group by group: what they share shows, what varies is blank.
     /// An edit changes all of them, in one step.
-    fn parameters(&mut self, ui: &mut Ui, model: &Model, ids: &[Id], rows: &[Row]) {
+    fn parameters(&mut self, ui: &mut Ui, model: &Model, ids: &[Id], rows: &[Row], base_edit: Option<String>) {
         let Some(&id) = ids.first() else { return };
         let all = self.elements_json(model, ids);
         let Some(first) = all.first().map(Arc::clone) else { return };
@@ -2020,7 +2412,7 @@ impl BimApp {
                 groups.push(g);
             }
         }
-        let mut change: Option<(&str, Result<Value, String>)> = None;
+        let mut change = base_edit.map(|typed| ("base_offset", parse(Length, &typed, model.units)));
         // A second field the change sets with it: a room's Limit Offset, kept where its top is as its Upper Limit changes.
         let mut also: Option<(&str, Value)> = None;
         let mut crop = None;
@@ -2028,15 +2420,65 @@ impl BimApp {
         let mut select = None;
         let units = model.units;
         // A note on a sheet sits in paper mm.
-        let paper = matches!(model.elements.get(id), Some(Element::Text(n)) if model.sheet(n.view).is_some());
+        let paper = match model.elements.get(id) {
+            Some(Element::Text(n)) => model.sheet(n.view).is_some(),
+            Some(Element::Annotation(a)) => model.sheet(a.view).is_some(),
+            _ => false,
+        };
         // A floor or a ceiling that follows a room: its level and offset are the room's, shown and not typed.
         let followed = self.follows_a_room(ids);
+        let viewport = self.focus_viewport(id);
+        if viewport {
+            let label = ui.label(lang::parameter_label(msg!("View Scale (1 : n)")));
+            if let Some(typed) = self.field(ui, id, "scale", shown(Number, &v["scale"], units), label.id, "") {
+                change = Some(("scale", parse(Number, &typed, units)));
+            }
+            let mut follows = v["follow_scale"].as_bool().unwrap_or(false);
+            if ui.checkbox(&mut follows, lang::parameter_label(msg!("Follow View Scale"))).changed() {
+                change = Some(("follow_scale", Ok(json!(follows))));
+            }
+            groups.retain(|group| *group != "Graphics");
+        }
         for group in groups {
             let open = !self.collapsed.contains(group);
-            if group_header(ui, t(group), open) && !self.collapsed.remove(group) {
+            let note = group == "Text" && self.focus_sheet_note(id);
+            let coordinates = viewport && group == "Other";
+            let caption = if note {
+                "Содержание"
+            } else if coordinates {
+                lang::parameter_label("Location")
+            } else {
+                t(group)
+            };
+            let header = group_bar(ui, caption, open);
+            if header.clicked() && !self.collapsed.remove(group) {
                 self.collapsed.insert(group);
             }
             if !open {
+                continue;
+            }
+            if coordinates {
+                if let Some(typed) = self.field(ui, id, "at", shown(PaperPoint, &v["at"], units), header.id, "") {
+                    change = Some(("at", parse(PaperPoint, &typed, units)));
+                }
+                continue;
+            }
+            if note {
+                if let Some(typed) = self.field(ui, id, "text", shown(Text, &v["text"], units), header.id, "") {
+                    change = Some(("text", parse(Text, &typed, units)));
+                }
+                if self.form3_paper() && matches!(model.elements.get(id),Some(Element::Text(n)) if n.leader.is_some()) {
+                    ui.checkbox(&mut self.paper.hold_note_tip, "Закрепить стрелку")
+                        .on_hover_text("При перетаскивании одной надписи двигается только текст. Режим общий для листов формы 3.");
+                }
+                let mut on = v["override_format"].as_bool().unwrap_or(false);
+                if ui.checkbox(&mut on, t(msg!("Override Formatting"))).changed() {
+                    if change.is_some() {
+                        also = Some(("override_format", json!(on)));
+                    } else {
+                        change = Some(("override_format", Ok(json!(on))));
+                    }
+                }
                 continue;
             }
             grid(ui, ("properties", id, group), |ui| {
@@ -2059,7 +2501,16 @@ impl BimApp {
                         Length if followed && key == "offset" => LengthShown,
                         kind => kind,
                     };
-                    let label = t(label);
+                    let label = if key == "name"
+                        && matches!(model.elements.get(id), Some(Element::Grid(_)))
+                        && crate::style::dark_focus()
+                        && lang::get() == lang::Lang::Russian
+                        && egui::TextStyle::Body.resolve(ui.style()).size > 14.
+                    {
+                        "Имя оси"
+                    } else {
+                        lang::parameter_label(label)
+                    };
                     let name = ui.label(label);
                     match kind {
                         // A component's Work Plane, `Level : Level 1`: what it is on in the interface's words, its name as it is.
@@ -2068,9 +2519,25 @@ impl BimApp {
                             let said = said.split_once(" : ").map_or(said.clone(), |(what, name)| format!("{} : {name}", t(what)));
                             ui.label(RichText::new(said).color(pal().muted));
                         }
+                        Shown if key == "of" => {
+                            ui.label(RichText::new(lang::category(val.as_str().unwrap_or_default(), true)).color(pal().muted));
+                        }
                         Shown => {
                             let said = text(val);
-                            ui.label(RichText::new(t(&said)).color(pal().muted));
+                            let caption = match (key, said.as_str()) {
+                                ("kind", "aligned") => "Aligned",
+                                ("kind", "linear") => "Linear",
+                                ("kind", "angular") => "Angular",
+                                ("kind", "radial") => "Radial",
+                                ("kind", "diameter") => "Diameter",
+                                ("kind", "arc_length") => "Arc Length",
+                                ("orient", "horizontal") => "Horizontal",
+                                ("orient", "vertical") => "Vertical",
+                                ("side", "left") => "Left",
+                                ("side", "right") => "Right",
+                                _ => &said,
+                            };
+                            ui.label(RichText::new(lang::translated_in(lang::get(), caption).unwrap_or(&said)).color(pal().muted));
                         }
                         // An angle's degrees; else lengths.
                         Values if v["kind"] == "angular" => {
@@ -2080,7 +2547,7 @@ impl BimApp {
                             ui.label(RichText::new(shown(kind, val, units)).color(pal().muted));
                         }
                         LevelName => {
-                            ui.label(RichText::new(level_name(val)).color(pal().muted));
+                            ui.label(RichText::new(lang::level_label(&level_name(val)).as_ref()).color(pal().muted));
                         }
                         ViewName => {
                             let name = id_of(val).and_then(|v| model.view_name(v)).unwrap_or_default();
@@ -2104,7 +2571,7 @@ impl BimApp {
                             }
                         }
                         Level if followed && key == "level" => {
-                            ui.label(RichText::new(level_name(val)).color(pal().muted));
+                            ui.label(RichText::new(lang::level_label(&level_name(val)).as_ref()).color(pal().muted));
                         }
                         Level => {
                             if let Some(l) = combo(ui, (id, key), name.id, &level_name(val), &levels) {
@@ -2323,54 +2790,10 @@ impl BimApp {
                         ui.selectable_value(&mut changed.space, space, t(label));
                     }
                 });
-                ui.collapsing(t(msg!("Notify on Fire")), |ui| {
-                    for target in model.rare("fire_zone") {
-                        let Some(Element::FireZone(target_zone)) = model.elements.get(target) else { continue };
-                        if target_zone.kind == FireZoneKind::Notification {
-                            let guid = model.guid(target);
-                            let mut on = changed.notify.contains(&guid);
-                            if ui.checkbox(&mut on, format!("{} ({target})", target_zone.name)).changed() {
-                                changed.notify.retain(|g| *g != guid);
-                                changed.notify.extend(on.then_some(guid));
-                            }
-                        }
-                    }
-                });
+                crate::sketch::zone::notification_links(ui, model, &mut changed);
             }
             ui.collapsing(t(msg!("Room Overrides")), |ui| {
-                let lookup = model.lookup();
-                for room_id in lookup.referrers(&zone.level) {
-                    let Some(Element::Room(room)) = model.elements.get(room_id) else { continue };
-                    if room.level != zone.level {
-                        continue;
-                    }
-                    let guid = model.guid(room_id);
-                    let options = [(None, msg!("By Boundary")), (Some(true), msg!("Include")), (Some(false), msg!("Exclude"))];
-                    let mut rule = options
-                        .iter()
-                        .find(|(value, _)| match value {
-                            Some(true) => changed.include_rooms.contains(&guid),
-                            Some(false) => changed.exclude_rooms.contains(&guid),
-                            None => false,
-                        })
-                        .and_then(|(value, _)| *value);
-                    let was = rule;
-                    let label = options.iter().find(|(value, _)| *value == rule).map_or("", |(_, label)| label);
-                    ui.horizontal(|ui| {
-                        ComboBox::from_id_salt((id, room_id)).selected_text(t(label)).show_ui(ui, |ui| {
-                            for (value, label) in options {
-                                ui.selectable_value(&mut rule, value, t(label));
-                            }
-                        });
-                        ui.label(format!("{} {} ({room_id})", room.number, room.name));
-                    });
-                    if rule != was {
-                        changed.include_rooms.retain(|g| *g != guid);
-                        changed.exclude_rooms.retain(|g| *g != guid);
-                        changed.include_rooms.extend((rule == Some(true)).then_some(guid));
-                        changed.exclude_rooms.extend((rule == Some(false)).then_some(guid));
-                    }
-                }
+                crate::sketch::zone::room_rules(ui, model, &mut changed);
             });
         });
         if changed != *zone {
@@ -2387,7 +2810,29 @@ impl BimApp {
             Some((i, k, t)) if focused && *i == id && k == key => t.clone(),
             _ => current.clone(),
         };
-        let r = ui.add(TextEdit::singleline(&mut typed).id(wid).desired_width(f32::INFINITY).hint_text(hint)).labelled_by(label);
+        let note = key == "text" && self.focus_sheet_note(id);
+        let editor = if note {
+            TextEdit::multiline(&mut typed).desired_rows(1).return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter))
+        } else {
+            TextEdit::singleline(&mut typed)
+        };
+        let r = ui.add(editor.id(wid).desired_width(f32::INFINITY).hint_text(hint)).labelled_by(label);
+        if key == "base_offset" && matches!(self.session.model.elements.get(id), Some(Element::Wall(_))) {
+            Self::enter_length_parameter(&r);
+        }
+        if note {
+            // egui also matches Shift+Enter against an unmodified shortcut.
+            if r.has_focus()
+                && ui.input_mut(|i| !i.consume_key(egui::Modifiers::SHIFT, Key::Enter) && i.consume_key(egui::Modifiers::NONE, Key::Enter))
+            {
+                r.surrender_focus();
+            }
+            r.clone().on_hover_text("Enter — применить, Shift+Enter — новая строка, Esc — отменить");
+        }
+        if issue_property(ui, id).is_some_and(|name| name == key.strip_prefix("params.").unwrap_or(key)) {
+            ui.data_mut(|d| d.remove::<(Id, &'static str)>(locate_property()));
+            r.scroll_to_me(Some(egui::Align::Center));
+        }
         if r.has_focus() {
             self.edit = Some((id, key.to_string(), typed));
             return None;
@@ -2430,6 +2875,9 @@ impl BimApp {
                 Under::Group(x) => x.label(),
                 Under::Own(s) => self.collapse_key(s),
             };
+            if issue_property(ui, id).is_some_and(|name| params.iter().any(|p| p.name == name)) {
+                self.collapsed.remove(group);
+            }
             let open = !self.collapsed.contains(group);
             if group_header(ui, t(group), open) && !self.collapsed.remove(group) {
                 self.collapsed.insert(group);
@@ -2441,7 +2889,8 @@ impl BimApp {
                 Grid::new(("component", id, group)).num_columns(2).min_col_width(124.0).show(ui, |ui| {
                     for p in params {
                         let val = shared(&p.name);
-                        let name = ui.label(&p.name);
+                        let caption = lang::parameter_label(&p.name);
+                        let name = ui.label(caption);
                         let kind = if p.kind == Holds::Length { Length } else { Number };
                         match p.kind {
                             // What a formula works out, or a reporting parameter reads: shown, not typed.
@@ -2460,7 +2909,7 @@ impl BimApp {
                             Holds::YesNo => {
                                 let mut on = val.as_f64().is_some_and(|x| x != 0.0);
                                 let r = ui.checkbox(&mut on, "");
-                                r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, &p.name));
+                                r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, caption));
                                 if r.labelled_by(name.id).changed() {
                                     change = Some((p.name.clone(), Ok(json!(on))));
                                 }
@@ -2704,6 +3153,9 @@ impl BimApp {
         let units = model.units;
         for (group, params) in groups {
             let key: &'static str = if group == "Project Parameters" { "Project Parameters" } else { self.collapse_key(group) };
+            if issue_property(ui, id).is_some_and(|name| params.iter().any(|(p, _)| *p == name)) {
+                self.collapsed.remove(key);
+            }
             let open = !self.collapsed.contains(key);
             if group_header(ui, t(group), open) && !self.collapsed.remove(key) {
                 self.collapsed.insert(key);
@@ -2715,11 +3167,12 @@ impl BimApp {
             grid(ui, ("project-parameters", id, group), |ui| {
                 for &(name, p) in &params {
                     let val = value(name);
-                    let label = if p.description.is_empty() {
-                        ui.label(name.as_str())
-                    } else {
-                        ui.label(name.as_str()).on_hover_text(&p.description)
+                    use bimcraft_core::low_voltage::marking::Field;
+                    let heading = match (cat, name.as_str()) {
+                        ("component", n) if [Field::Mark.parameter(), Field::Address.parameter()].contains(&n) => t(n),
+                        _ => name.as_str(),
                     };
+                    let label = if p.description.is_empty() { ui.label(heading) } else { ui.label(heading).on_hover_text(&p.description) };
                     if p.read_only {
                         // Shown, and changed only by a command.
                         ui.add_enabled(false, egui::Label::new(value_shown(p.kind, &val, units)));
@@ -2769,12 +3222,13 @@ impl BimApp {
     /// A sheet's title block, as Revit's palette has a sheet's: which one it's drawn with (the built-in one, none at all, or
     /// one of the project's), and its values of that one's sheet fields; Edit Title Blocks… and the project's values a click
     /// away.
-    fn sheet_title_block(&mut self, ui: &mut Ui, model: &Model, ids: &[Id]) {
+    pub(crate) fn sheet_title_block(&mut self, ui: &mut Ui, model: &Model, ids: &[Id]) {
         let &[id] = ids else { return };
         let Some(sheet) = model.sheet(id) else { return };
         let group = "Title Block";
         let open = !self.collapsed.contains(group);
-        if group_header(ui, t(group), open) && !self.collapsed.remove(group) {
+        let caption = if crate::style::dark_focus() && lang::get() == lang::Lang::Russian { "Поля листа" } else { t(group) };
+        if group_header(ui, caption, open) && !self.collapsed.remove(group) {
             self.collapsed.insert(group);
         }
         if !open {
@@ -2785,24 +3239,37 @@ impl BimApp {
         let mut change: Option<Value> = None;
         let tb = model.title_blocks.get(&sheet.title_block);
         let values = bimcraft_core::sheet::title_values(model, id);
-        grid(ui, ("sheet-title-block", id), |ui| {
+        let focus = crate::style::dark_focus() && lang::get() == lang::Lang::Russian;
+        let mut picker = |ui: &mut Ui| {
             let label = ui.label(t("Title Block"));
             let shown = match chosen.as_str() {
                 "" => built_in.to_string(),
                 bimcraft_core::titleblock::NONE => none.to_string(),
                 _ => chosen.clone(),
             };
-            let r =
-                ComboBox::from_id_salt(("sheet-title-block-pick", id)).selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut chosen, String::new(), built_in);
-                    // No border, title box or folding marks, for one drawn on the sheet itself.
-                    ui.selectable_value(&mut chosen, bimcraft_core::titleblock::NONE.to_string(), none);
-                    for n in model.title_blocks.keys() {
-                        ui.selectable_value(&mut chosen, n.clone(), n);
-                    }
-                });
-            r.response.labelled_by(label.id);
-            ui.end_row();
+            let combo = ComboBox::from_id_salt(("sheet-title-block-pick", id)).selected_text(shown.clone()).width(ui.available_width());
+            let combo = if focus { combo.truncate() } else { combo };
+            let r = combo.show_ui(ui, |ui| {
+                ui.selectable_value(&mut chosen, String::new(), built_in);
+                // No border, title box or folding marks, for one drawn on the sheet itself.
+                ui.selectable_value(&mut chosen, bimcraft_core::titleblock::NONE.to_string(), none);
+                for n in model.title_blocks.keys() {
+                    ui.selectable_value(&mut chosen, n.clone(), n);
+                }
+            });
+            let response = r.response.labelled_by(label.id);
+            if focus {
+                response.on_hover_text(shown);
+            }
+        };
+        if focus {
+            picker(ui);
+        }
+        grid(ui, ("sheet-title-block", id), |ui| {
+            if !focus {
+                picker(ui);
+                ui.end_row();
+            }
             for f in tb.iter().flat_map(|tb| tb.fields.iter()).filter(|f| f.scope == bimcraft_core::titleblock::Scope::Sheet) {
                 let key = f.key.to_ascii_uppercase();
                 let label = ui.label(f.shown());
@@ -3435,6 +3902,7 @@ impl BimApp {
                     for g in groups {
                         tb.group(g.label());
                         for (key, kind, typed, computed, _) in d.fields.iter_mut().filter(|f| f.4 == g) {
+                            let key = lang::parameter_label(key);
                             match kind {
                                 // What a formula works out, shown as Revit greys it.
                                 _ if *computed => tb.shown(key, typed),

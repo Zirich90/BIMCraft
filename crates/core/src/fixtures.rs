@@ -455,6 +455,7 @@ fn telecom(language: Language) -> Vec<(String, Value)> {
     // The mounting height, and `d` mm over it.
     let up = |d: f64| f(format!("{mounting} + ({d})"));
     let (half_w, minus_half_w) = (format!("{width} / 2"), format!("-({width}) / 2"));
+    let ports = crate::low_voltage::sks::PORT_COUNT;
     // A wall plate with a jack opening cut into it for each of `ports`.
     let plate = |ports: usize| {
         let mut forms = vec![block([n(-42.0), n(-12.0), n(42.0), n(0.0)], f(mounting.clone()), up(85.0), &plaster)];
@@ -490,10 +491,20 @@ fn telecom(language: Language) -> Vec<(String, Value)> {
             w(msg!("Patch Panel")),
             json!({
                 "category": "patchpanel",
-                "parameters": [size(&mounting, 1500.0), material(&mat, &metal)],
-                "types": {"24 ports": {}, "48 ports": {}},
+                "parameters": [size(&mounting, 1500.0), material(&mat, &metal), size(ports, 24.0)],
+                "types": {"24 ports": {}, "48 ports": {ports: 48}},
                 "room_calculation_point": room_point(up(22.0)),
                 "forms": [block([n(-241.5), n(-50.0), n(241.5), n(0.0)], f(mounting.clone()), up(44.0), &mat)]
+            }),
+        ),
+        (
+            w(msg!("Network Switch")),
+            json!({
+                "category": "networkswitch",
+                "parameters": [size(&mounting, 1600.0),material(&mat,&metal),size(ports,24.0)],
+                "types": {"8 ports": {ports: 8}, "24 ports": {}, "48 ports": {ports: 48}},
+                "room_calculation_point":room_point(up(22.0)),
+                "forms":[block([n(-241.5),n(-260.0),n(241.5),n(0.0)],f(mounting.clone()),up(44.0),&mat)]
             }),
         ),
         // A floor rack, 19 inches: its frame and its front door.
@@ -588,11 +599,19 @@ fn fire_and_security(language: Language) -> Vec<(String, Value)> {
         (msg!("Motion Detector"), "motiondetector", 2300.0, vec![wall_box(60.0, 50.0, 90.0, &plaster)]),
         (msg!("Camera"), "camera", 2700.0, vec![wall_box(40.0, 120.0, 40.0, &metal), camera_body]),
     ] {
+        let mut parameters = vec![size(&mounting, m)];
+        if matches!(category, "camera" | "motiondetector") {
+            use crate::low_voltage::coverage::{ANGLE, RANGE};
+            parameters.extend([
+                json!({"name":w(RANGE),"value":0.0,"instance":true}),
+                json!({"name":w(ANGLE),"kind":"angle","value":0.0,"instance":true}),
+            ]);
+        }
         out.push((
             w(name),
             json!({
                 "category": category,
-                "parameters": [size(&mounting, m)],
+                "parameters": parameters,
                 "types": one(&format!("{m}")),
                 "forms": forms
             }),

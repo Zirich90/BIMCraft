@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 use crate::model::{Element, Id, Model};
 
+pub type DetectorPlanner = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
 pub type Run = fn(&mut Session, &Value) -> Result<Value, String>;
 
 /// How a command from outside the binary runs: a plugin's function, which needs the instance it lives in.
@@ -166,6 +168,8 @@ pub struct Session {
     revision_snapshot: Option<(Weak<Model>, crate::ids::Guid)>,
     /// Where the model was opened from or last saved to.
     pub path: Option<PathBuf>,
+    /// The source IFC of an import, which remains an untitled project until Save As.
+    pub(crate) ifc_source: Option<PathBuf>,
     /// The phase, and the design option (`set: option`), what a command makes is made in; none: the
     /// project's first phase, and no option. Not the model's: set with `phase` and `option`.
     pub phase: Option<String>,
@@ -177,7 +181,7 @@ pub struct Session {
     pub(crate) checks: usize,
     /// How many times the project was replaced, so a transaction knows its history went with it.
     resets: usize,
-    /// User-approved workbook paths, keyed by absolute project path. Never loaded from a model.
+    /// Workbook paths keyed by absolute project path. An empty path records an explicit unlink.
     pub catalogue_bindings: BTreeMap<PathBuf, PathBuf>,
     pub(crate) catalogue_untitled: Option<PathBuf>,
     pub(crate) catalogue_read_only: bool,
@@ -192,6 +196,7 @@ pub struct Session {
     /// The commands plugins registered, beside the static [`commands`]. They belong to this session, not the
     /// process, so two sessions and the tests never share them.
     external: Vec<ExternalCommand>,
+    pub(crate) detector_planner: Option<DetectorPlanner>,
     /// Whether the session may only read its project, and if so what would let it edit, which each refusal ends with: an agent's,
     /// when the user lets agents only read (the window's File > Settings > Agents, `bimcraft-cli mcp --read-only`). Then a command
     /// that would replace the project, undo or redo, or write over its own file is refused before it runs, and one that changed the
@@ -274,6 +279,7 @@ impl Session {
             model: Arc::new(Model::new("Project")),
             revision_snapshot: None,
             path: None,
+            ifc_source: None,
             phase: None,
             option: None,
             undo: Vec::new(),
@@ -289,6 +295,7 @@ impl Session {
             dwg: None,
             exports: crate::export::Registry::default(),
             external: Vec::new(),
+            detector_planner: None,
             read_only: None,
             author: None,
             no_files: false,
@@ -352,6 +359,14 @@ impl Session {
         Arc::new(model)
     }
 
+    pub fn project_directory(&self) -> Option<&Path> {
+        self.ifc_source
+            .as_deref()
+            .or(self.path.as_deref())?
+            .parent()
+            .map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+    }
+
     pub fn catalogue_path(&self) -> Option<&Path> {
         match &self.path {
             Some(project) => self.catalogue_for(project),
@@ -361,17 +376,28 @@ impl Session {
 
     pub(crate) fn catalogue_for(&self, project: &Path) -> Option<&Path> {
         let key = std::path::absolute(project).ok()?;
-        self.catalogue_bindings.get(&key).map(PathBuf::as_path)
+        self.catalogue_bindings.get(&key).filter(|p| !p.as_os_str().is_empty()).map(PathBuf::as_path)
+    }
+
+    /// Discover only the conventional workbook beside a native project, respecting the user's binding or unlink.
+    pub fn discover_project_catalogue(&mut self, project: &Path) {
+        if !project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bimc") || ext.eq_ignore_ascii_case("bimcraft")) {
+            return;
+        }
+        let Ok(key) = std::path::absolute(project) else { return };
+        if self.catalogue_bindings.contains_key(&key) {
+            return;
+        }
+        let sibling = key.with_file_name("equipment.ods");
+        if crate::ods::workbook_exists(&sibling) == Ok(true) {
+            self.catalogue_bindings.insert(key, sibling);
+        }
     }
 
     pub(crate) fn set_catalogue_path(&mut self, path: Option<PathBuf>) {
         if let Some(project) = &self.path {
             if let Ok(key) = std::path::absolute(project) {
-                if let Some(path) = path {
-                    self.catalogue_bindings.insert(key, path);
-                } else {
-                    self.catalogue_bindings.remove(&key);
-                }
+                self.catalogue_bindings.insert(key, path.unwrap_or_default());
             }
         } else {
             self.catalogue_untitled = path;
@@ -388,6 +414,7 @@ impl Session {
     pub fn reset(&mut self, model: Model, path: Option<PathBuf>) {
         self.model = Arc::new(model);
         self.path = path;
+        self.ifc_source = None;
         self.catalogue_untitled = None;
         self.catalogue_read_only = false;
         (self.phase, self.option) = (None, None);
@@ -450,14 +477,26 @@ impl Session {
         Ok(())
     }
 
+    pub fn set_detector_planner(&mut self, planner: DetectorPlanner) {
+        self.detector_planner = Some(planner);
+    }
+
+    pub fn has_detector_planner(&self) -> bool {
+        self.detector_planner.is_some() || cfg!(any(test, feature = "detector-test-reference"))
+    }
+
     /// Takes out every command a plugin registered.
     pub fn unregister_plugin(&mut self, plugin: &str) {
+        if plugin == "smp-detectors" {
+            self.detector_planner = None;
+        }
         self.external.retain(|c| c.plugin != plugin);
     }
 
     /// Takes out every command from outside, as a plugin folder is read again.
     pub fn clear_external(&mut self) {
         self.external.clear();
+        self.detector_planner = None;
     }
 
     /// The commands from outside, as a front end lists them.
@@ -679,7 +718,16 @@ impl Session {
                     self.model_mut().follow_run_mounts(&before)?;
                     self.model_mut().follow_component_mounts(&before)?;
                     self.model_mut().follow_carrier_type_changes(&before);
+                    crate::low_voltage::rack::follow(self.model_mut(), &before)?;
                     self.model_mut().refresh_wire_connections(&before)?;
+                    crate::low_voltage::network::follow(self.model_mut(), &before, cmd.id);
+                    crate::low_voltage::passages::follow(self.model_mut());
+                    if cmd.id == "modify"
+                        && let Some(id) = v["id"].as_u64()
+                        && self.model.elements.get(id).and_then(|e| e.run()).is_some_and(|r| r.connections.iter().any(|c| c.dynamic))
+                    {
+                        v = crate::commands::element_json(&self.model, id);
+                    }
                 }
                 // What was made or changed must be as a sketch of it solves too (an outline that is simple), which a file
                 // from before may break; Insert from File brings in what it finds.
@@ -912,6 +960,7 @@ impl Session {
     pub fn transaction<T>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
         let before = Arc::clone(&self.model);
         let checked = self.verified.as_ref().is_some_and(|v| Arc::ptr_eq(v, &before));
+        let ifc_source = self.ifc_source.clone();
         let (path, phase, option) = (self.path.clone(), self.phase.clone(), self.option.clone());
         let (mut undo, redo, resets) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo), self.resets);
         let catalogue_owned = self.catalogue_owned.clone();
@@ -926,6 +975,7 @@ impl Session {
                 let binding_changed =
                     self.path != path || self.catalogue_untitled != catalogue_untitled || self.catalogue_bindings != catalogue_bindings;
                 (self.model, self.path, self.phase, self.option) = (before, path, phase, option);
+                self.ifc_source = ifc_source;
                 (self.undo, self.redo) = (undo, redo);
                 self.catalogue_untitled = catalogue_untitled;
                 self.catalogue_bindings = catalogue_bindings;

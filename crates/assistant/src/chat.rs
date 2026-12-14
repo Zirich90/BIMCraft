@@ -78,6 +78,7 @@ pub struct Chat {
     /// What wakes the window when a reply has come: the window sets it before it sends.
     pub wake: Arc<dyn Fn() + Send + Sync>,
     flight: Option<Receiver<Result<Reply, String>>>,
+    codex: Option<crate::codex::Turn>,
     turn: Option<Turn>,
     /// The model's checklist, as it last wrote it: the palette shows it while the turn runs.
     pub todos: Vec<Todo>,
@@ -102,6 +103,7 @@ impl Chat {
             net,
             wake: Arc::new(|| {}),
             flight: None,
+            codex: None,
             turn: None,
             todos: Vec::new(),
             attached: Vec::new(),
@@ -187,7 +189,7 @@ impl Chat {
         if self.busy() || text.trim().is_empty() {
             return;
         }
-        if !key_ok(key) {
+        if self.provider != Provider::Codex && !key_ok(key) {
             return self.note("Give a key and a model id first.");
         }
         let Some(files) = self.load_attached() else { return };
@@ -283,6 +285,15 @@ impl Chat {
             return Err("Stopped: the conversation has grown past what is sent at once. Clear the chat to start a new one.".into());
         }
         let (provider, model, pays) = (turn.provider, turn.model.clone(), turn.pays.clone());
+        if provider == Provider::Codex {
+            if turn.by.is_some() || !provider.models().contains(&model.as_str()) {
+                return Err("Выберите модель Codex 6.2 в локальном проекте.".into());
+            }
+            let (codex, flight) = crate::codex::start(&model, &self.history, Arc::clone(&self.wake))?;
+            self.codex = Some(codex);
+            self.flight = Some(flight);
+            return Ok(());
+        }
         let (net, history, wake) = (Arc::clone(&self.net), self.history.clone(), Arc::clone(&self.wake));
         let (tx, rx) = channel();
         std::thread::Builder::new()
@@ -308,7 +319,9 @@ impl Chat {
             Some(Ok(reply)) => reply,
             Some(Err(TryRecvError::Disconnected)) => Err("the request stopped without an answer".into()),
         };
-        self.flight = None;
+        if self.codex.is_none() {
+            self.flight = None;
+        }
         let reply = match got {
             Ok(reply) => reply,
             Err(e) => {
@@ -355,8 +368,9 @@ impl Chat {
                 error: d.error,
             });
         }
+        let next = self.codex.as_ref().map(|c| c.answer(&done));
         self.history.push(Msg::Results(done));
-        if let Err(e) = self.launch() {
+        if let Err(e) = next.unwrap_or_else(|| self.launch()) {
             self.note(e);
             self.finish(session);
         }
@@ -376,7 +390,7 @@ impl Chat {
     /// the old one must not run its tools on the new one, and nothing of the old turn is left to merge. The provider, the model and
     /// the network stay.
     pub fn reset(&mut self) {
-        (self.flight, self.turn) = (None, None);
+        (self.flight, self.turn, self.codex) = (None, None, None);
         self.log.clear();
         self.history.clear();
         self.todos.clear();
@@ -387,6 +401,8 @@ impl Chat {
 
     /// Ends the turn: its batches become one undo step.
     fn finish(&mut self, session: &mut Session) {
+        self.codex = None;
+        self.flight = None;
         if let Some(turn) = self.turn.take() {
             session.merge_steps(LABEL, &turn.label);
         }
@@ -395,7 +411,7 @@ impl Chat {
 
 /// The conversation as text, for a model that didn't have it: the words, the tools called and what they gave, without reasoning or
 /// pictures; its last [`MAX_FOLD`] characters.
-fn fold(history: &[Msg]) -> String {
+pub(crate) fn fold(history: &[Msg]) -> String {
     let mut out = String::new();
     for m in history {
         match m {

@@ -15,6 +15,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      windows_only:
+        description: Build only the Windows installer and portable ZIP
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,17 +42,14 @@ jobs:
       - name: Rust
         run: rustup update stable && rustup default stable
 
-      # As in ci.yml: the plugin tests load the guest SDK's sample module, which is not in the repository, and fail in CI
-      # without it.
-      - name: Sample plugin
+      - name: Prepare temporary directory
+        run: New-Item -ItemType Directory -Force -Path target/tmp | Out-Null
+
+      - name: Prepare test fixture for full test runs
+        if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
         run: |
-          # Cargo points TEMP and TMP at target/tmp, which must exist for the MSVC linker.
-          New-Item -ItemType Directory -Force -Path target/tmp | Out-Null
           rustup target add wasm32-unknown-unknown
           cargo build --manifest-path crates/plugin/tests/sample-plugin/Cargo.toml --target wasm32-unknown-unknown --release
-
-      - name: Test
-        run: cargo test --workspace
 
       # The C runtime linked in, as CADCraft does, so the exes run on a Windows without the Visual C++
       # redistributable. Scoped to the target, so build scripts and proc macros are left as they are.
@@ -82,7 +84,7 @@ jobs:
           # The desktop app's updater takes this exact name from the release (`Target::asset_name` in crates/update), and installs it
           # only if it matches the SHA-256 digest GitHub gives the uploaded asset: rename it there too, or updates stop installing.
           $msi = "bimcraft-$version-windows-x64.msi"
-          & $wix build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d BinDir=target\x86_64-pc-windows-msvc\release -o $msi
+          & $wix build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d "BinDir=$PWD\target\x86_64-pc-windows-msvc\release" -o $msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "MSI=$msi"
 
@@ -93,7 +95,7 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $rebuilt = "$env:RUNNER_TEMP\rebuilt.msi"
-          & "$env:USERPROFILE\.dotnet\tools\wix.exe" build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d BinDir=target\x86_64-pc-windows-msvc\release -o $rebuilt
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d "BinDir=$PWD\target\x86_64-pc-windows-msvc\release" -o $rebuilt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           packaging/windows/check-install.ps1 -Msi $env:MSI -Upgrade $rebuilt
 
@@ -111,7 +113,14 @@ jobs:
             ${{ env.MSI }}
             ${{ env.PORTABLE }}
 
+      - name: Test
+        if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: cargo test --workspace --locked
+
   linux:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: Linux ${{ matrix.arch }}
     # The oldest Ubuntu runner, so the binaries need glibc 2.35 at most and run on the distros after it.
     runs-on: ${{ matrix.runner }}
@@ -240,6 +249,7 @@ jobs:
           if-no-files-found: error
 
   linux-riscv64:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: Linux riscv64
     # Cross-built on Ubuntu 24.04, whose ports archive has the riscv64 libraries to build against: the
     # packages need glibc 2.39 or later. No AppImage: appimagetool has no riscv64 runtime.
@@ -294,6 +304,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: macOS universal
     runs-on: macos-15
     steps:

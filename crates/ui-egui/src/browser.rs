@@ -4,7 +4,10 @@
 //! case aside) must match an entry's name or the name of a group it is in, so `ceiling 2` finds Level 2's ceiling plan,
 //! and what matched is marked.
 
+pub(crate) mod documents;
+mod specification;
 use bimcraft_i18n::msg;
+pub(crate) use specification::SpecificationWindow;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, CollapsingHeader, Layout, Rect, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, WidgetInfo, WidgetType, vec2};
@@ -21,7 +24,8 @@ use crate::{BimApp, SCHEDULES, Sheet, Tool, icon_button};
 pub const MAX_FIND: usize = 64;
 
 /// What the Project Browser keeps to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tab {
     #[default]
     All,
@@ -58,7 +62,7 @@ impl Tab {
         }
     }
 
-    fn ready(self) -> bool {
+    pub(crate) fn ready(self) -> bool {
         self != Tab::Legends
     }
 }
@@ -234,7 +238,10 @@ impl BimApp {
     /// The Project Browser's palette: the minimap of the view, its tabs and its search over the tree, which scrolls under them.
     pub(crate) fn browser_palette(&mut self, ui: &mut Ui) {
         egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 }).show(ui, |ui| {
-            self.minimap(ui);
+            // Keep the Focus sheet commands in place when switching between a plan and a sheet.
+            if self.interface != crate::settings::Interface::Engineer || self.browser_tab != Tab::Sheets {
+                self.minimap(ui);
+            }
             self.browser_tabs(ui);
             ui.add_space(4.0);
             self.browser_search(ui);
@@ -284,6 +291,16 @@ impl BimApp {
                 let r = if tab.ready() { r.on_hover_text(&what) } else { r.on_hover_text(t("Coming in a later version")) };
                 if r.clicked() {
                     self.browser_tab = tab;
+                    if self.interface == crate::settings::Interface::Engineer && !self.family_doc() {
+                        use crate::engineer::layout::Navigator;
+                        if tab == Tab::Sheets {
+                            self.focus_layout.navigator = Some(Navigator::Sheets);
+                            self.close_network_review();
+                        } else {
+                            self.focus_layout.navigator = Some(Navigator::Browser);
+                            self.focus_layout.browser_tab = tab;
+                        }
+                    }
                 }
             }
         });
@@ -324,6 +341,12 @@ impl BimApp {
 
     /// The tree: what the tab keeps to, as far as it matches the search.
     fn browser(&mut self, ui: &mut Ui) {
+        if self.browser_tab == Tab::Sheets && !self.family_doc() {
+            self.grouping_menu(ui);
+            self.sheet_actions(ui);
+            self.specification_structure(ui);
+            self.assembly_button(ui);
+        }
         if self.browser_tab == Tab::Legends {
             ui.label(egui::RichText::new(t("Legends are coming in a later version.")).color(pal().muted));
             return;
@@ -394,7 +417,7 @@ impl BimApp {
                 if views.is_empty() {
                     self.status = crate::Status { text: t("None of these can be printed yet.").into(), error: true };
                 } else {
-                    self.name_set = Some(crate::printsets::NameSet { name: self.free_set_name(), views, error: None });
+                    self.name_set = Some(crate::printsets::NameSet { name: self.free_set_name(), views, automatic: true, error: None });
                 }
             }
             Some(Act::Fold(open)) => self.browser_fold = Some(open),
@@ -509,6 +532,9 @@ impl BimApp {
     /// What the browser lists under the tab in force.
     fn browser_tree(&self) -> Vec<Node> {
         let tab = self.browser_tab;
+        if tab == Tab::Sheets {
+            return self.document_tree();
+        }
         let wants = |t: Tab| tab == Tab::All || tab == t;
         let mut out = Vec::new();
         if wants(Tab::Views) {
@@ -680,10 +706,10 @@ impl BimApp {
     /// The sheets, by number, as "A101 - Name".
     fn sheets(&self) -> Vec<(Id, String)> {
         let m = &self.session.model;
-        let mut sheets: Vec<(Id, String)> =
-            m.rare("sheet").into_iter().filter_map(|id| m.sheet(id).map(|s| (id, format!("{} - {}", s.number, s.name)))).collect();
-        sheets.sort_by(|a, b| a.1.cmp(&b.1));
-        sheets
+        crate::export::sheets_by_number(m)
+            .into_iter()
+            .filter_map(|id| m.sheet(id).map(|s| (id, format!("{} - {}", s.number, s.name))))
+            .collect()
     }
 
     /// Families, each its types: one picked, the Component tool places it. Folded but on its own tab.

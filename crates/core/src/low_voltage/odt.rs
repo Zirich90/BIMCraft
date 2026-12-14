@@ -103,7 +103,7 @@ pub(crate) fn fill_set(sources: &[(PathBuf, Vec<u8>)], fields: &BTreeMap<String,
     Ok(output)
 }
 
-fn content_xml(bytes: &[u8]) -> Result<String, String> {
+pub(super) fn content_xml(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 > MAX_ARCHIVE {
         return Err("ODT template exceeds the 256 MiB size limit".into());
     }

@@ -56,6 +56,7 @@ pub(super) struct Draft {
     operation: Option<Operation>,
     params: Vec<ParamText>,
     types: Vec<(String, BTreeMap<String, String>)>,
+    device_passports: BTreeMap<String, bimcraft_core::low_voltage::passport::DevicePassport>,
     forms: Vec<FormText>,
     symbols: Vec<SymbolText>,
     connectors: Vec<super::connectors::ConnectorText>,
@@ -82,6 +83,7 @@ impl Draft {
             types: ed.types.clone(),
             forms: ed.forms.clone(),
             symbols: ed.symbols.clone(),
+            device_passports: ed.device_passports.clone(),
             connectors: ed.connectors.clone(),
             adaptive: ed.adaptive.clone(),
             picked: ed.picked,
@@ -99,8 +101,12 @@ impl Draft {
         ed.operation = self.operation;
         ed.params = self.params;
         ed.types = self.types;
+        ed.device_passports = self.device_passports;
         ed.forms = self.forms;
         ed.symbols = self.symbols;
+        if ed.category.is_annotation() {
+            ed.let_everything_go();
+        }
         ed.adaptive = self.adaptive;
         ed.picked = self.picked;
         ed.planes = self.planes;
@@ -141,6 +147,11 @@ impl FamilyEditor {
             self.delete_plane(g)?;
         } else if let Some(i) = self.selected_form() {
             self.remove_form(i);
+        } else if self.category.is_annotation() && self.selected_symbol().is_some() {
+            for i in self.paper_selected().into_iter().rev() {
+                self.remove_symbol(i);
+            }
+            self.let_everything_go();
         } else if let Some(i) = self.selected_symbol() {
             self.remove_symbol(i);
         } else if let Some(i) = self.selected_connector() {
@@ -406,6 +417,7 @@ impl BimApp {
             self.select_and_properties(ui, ed);
         }
         match tab {
+            DocTab::Create if ed.category.is_annotation() => {}
             DocTab::Create if adaptive => {
                 draw_panel(ui, ed);
                 work_plane_panel(ui, ed);
@@ -457,6 +469,7 @@ impl BimApp {
             _ => {}
         }
         match tab {
+            DocTab::Create if ed.category.is_annotation() => {}
             DocTab::Create => {
                 // Model and Datum make room first in a narrow window: their last tools are greyed, not in BIMCraft yet.
                 ribbon::yielding(ui, msg!("Model"), |ui| {
@@ -538,6 +551,23 @@ impl BimApp {
                     self.test_placement_panel(ui, ed);
                 }
             }
+            DocTab::Annotate if ed.category.is_annotation() => {
+                use super::paper_symbols::Tool;
+                ribbon::panel(ui, msg!("Detail"), |ui| {
+                    for (tool, icon, label) in [
+                        (Tool::Line, Icon::Line, msg!("Line")),
+                        (Tool::Arc, Icon::Line, msg!("Arc")),
+                        (Tool::Text, Icon::Text, "Text"),
+                        (Tool::Label, Icon::Text, msg!("Label")),
+                        (Tool::Dot, Icon::PointElement, msg!("Dot")),
+                        (Tool::Fill, Icon::FilledRegion, msg!("Filled Region")),
+                    ] {
+                        if big_button(ui, icon, label, false, label).clicked() {
+                            ed.draw_paper_symbol(tool);
+                        }
+                    }
+                });
+            }
             DocTab::Annotate => {
                 // What the family's plans draw besides its forms (a door's swing): Revit's Symbolic Line and Text, and a dot. Each
                 // is made selected, its numbers typed in Properties.
@@ -615,6 +645,20 @@ impl BimApp {
                         }
                     });
                 }
+            }
+            DocTab::Modify | DocTab::Context if ed.category.is_annotation() => {
+                ribbon::panel(ui, msg!("Modify"), |ui| {
+                    let tip = msg!("Copy (CO): copies of what is selected, from a point clicked to another");
+                    if ui
+                        .add_enabled_ui(ed.selected_symbol().is_some(), |ui| {
+                            crate::small_button(ui, Icon::Copy, "Copy", ed.views.paper_copy.is_some(), tip)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        ed.copy_paper_selection();
+                    }
+                });
             }
             DocTab::Modify | DocTab::Context => {
                 if tab == DocTab::Context && drawing {
@@ -1562,7 +1606,11 @@ impl BimApp {
         // Escape lets a selected form go, though a button clicked has the keyboard (the window's own Escape does it otherwise).
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             // The plane being drawn first, then the tool, then the selection.
-            if ed.stop_picking() || ed.views.pivoting.take().is_some() {
+            if ed.category.is_annotation() {
+                if ed.views.paper_drawing.take().is_none() && ed.views.paper_copy.take().is_none() {
+                    ed.let_everything_go();
+                }
+            } else if ed.stop_picking() || ed.views.pivoting.take().is_some() {
             } else if let Some(refs) = ed.views.dimensioning.as_mut() {
                 if refs.is_empty() {
                     ed.views.dimensioning = None;

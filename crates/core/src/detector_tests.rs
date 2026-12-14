@@ -170,7 +170,7 @@ fn fire_zone_checks_dedicated_room_projection_without_merging_adjacent_rooms() {
 #[test]
 fn fire_zone_uses_room_overrides_height_and_notification_links() {
     let mut s = Session::new();
-    let (excluded, _) = room(&mut s, json!([[0, 0], [4000, 0], [4000, 4000], [0, 4000]]), [2000.0, 2000.0], None);
+    let (excluded, excluded_region) = room(&mut s, json!([[0, 0], [4000, 0], [4000, 4000], [0, 4000]]), [2000.0, 2000.0], None);
     let (included, _) = room(&mut s, json!([[8000, 0], [12000, 0], [12000, 4000], [8000, 4000]]), [10000.0, 2000.0], None);
     let device = |s: &mut Session, at: Value, height| {
         let id = run(s, "component", json!({"family":"Smoke Detector","at":at}))["id"].as_u64().unwrap();
@@ -179,9 +179,9 @@ fn fire_zone_uses_room_overrides_height_and_notification_links() {
         run(s, "modify", json!({"id":id,"offset":offset}));
         id
     };
-    device(&mut s, json!([2000, 2000]), 2200);
+    let removed = device(&mut s, json!([2000, 2000]), 2200);
     let extended = device(&mut s, json!([10000, 2000]), 2200);
-    device(&mut s, json!([10000, 2000]), 4000);
+    let high = device(&mut s, json!([10000, 2000]), 4000);
     let direct = device(&mut s, json!([5000, 2000]), 2200);
     run(&mut s, "component", json!({"family":"Manual Call Point","at":[5000,2000]}));
     let level = s.model.levels()[0].0;
@@ -199,6 +199,13 @@ fn fire_zone_uses_room_overrides_height_and_notification_links() {
     let id = run(&mut s, "fire_zone", json!({"zone":config}))["id"].as_u64().unwrap();
     let guid = s.model.guid(id);
     let report = run(&mut s, "fire_zone", json!({"id":guid}));
+    use crate::low_voltage::zone_geometry::{Assignment, review};
+    let reviewed = review(&s.model, id, s.model.guid(level)).unwrap();
+    assert_eq!(reviewed.devices[&removed].assignment, Assignment::Excluded);
+    assert_eq!(reviewed.devices[&extended].assignment, Assignment::Included);
+    assert_eq!(reviewed.devices[&high].assignment, Assignment::WrongHeight);
+    assert_eq!(reviewed.devices[&direct].zones, vec![id]);
+    assert!(reviewed.gaps.iter().all(|p| !excluded_region.contains(*p)));
     assert_eq!(report["devices"], json!([extended, direct]));
     assert_eq!(report["assessment"]["area_m2"], 24.0);
     assert_eq!(report["assessment"]["area"]["status"], "pass");
@@ -233,9 +240,16 @@ fn fire_zone_uses_room_overrides_height_and_notification_links() {
     let (reopened, left_out) = crate::model::Model::read(&s.model.to_json().unwrap()).unwrap();
     assert!(left_out.is_empty());
     assert_eq!(reopened.guid(id), guid);
-    let mut invalid = config.clone();
-    invalid["notify"] = json!([guid]);
-    assert!(fails(&mut s, "fire_zone", json!({"id":guid,"zone":invalid})).contains("notification"));
+    let Some(Element::FireZone(saved)) = reopened.elements.get(id) else { panic!("missing detection zone") };
+    assert_eq!(saved.notify, [s.model.guid(notify)]);
+    for targets in [json!([guid]), json!([notify, notify]), json!(["11111111-1111-4111-8111-111111111111"])] {
+        let mut invalid = config.clone();
+        invalid["notify"] = targets;
+        fails(&mut s, "fire_zone", json!({"id":guid,"zone":invalid}));
+    }
+    let mut reversed = config.clone();
+    reversed["kind"] = json!("notification");
+    assert!(fails(&mut s, "fire_zone", json!({"id":guid,"zone":reversed})).contains("only detection"));
     run(&mut s, "delete", json!({"ids":[notify,included]}));
     let report = run(&mut s, "fire_zone", json!({"id":guid}));
     assert_eq!(report["devices"], json!([direct]));
@@ -1350,4 +1364,117 @@ fn sp484_high_heat_requires_a_supported_class_and_temperature_evidence() {
     let result = run(&mut s, "resat", json!({"room":room,"ids":placed["ids"],"heat":evidence}));
     assert_eq!(result["ids"], placed["ids"]);
     assert_eq!(result["changed"].as_array().unwrap().len(), placed["ids"].as_array().unwrap().len());
+}
+
+#[test]
+fn round_detectors_mount_their_base_to_either_side_of_a_rotated_wall() {
+    let mut s = Session::new();
+    let wall = run(&mut s, "wall", json!({"points":[[1000,2000],[5000,5000]],"height":3000}))["ids"][0].as_u64().unwrap();
+    let host = s.model.guid(wall);
+    for (family, face) in [("Smoke Detector", "exterior"), ("Heat Detector", "interior")] {
+        let mount = crate::model::RunMount { host, face: face.into() };
+        let (origin, tangent, normal) = s.model.run_mount_frame(&mount).unwrap();
+        let contact = crate::view3d::add(crate::view3d::add(origin, crate::view3d::mul(tangent, 1800.0)), [0.0, 0.0, 2200.0]);
+        let placed = run(&mut s, "component", json!({"family":family,"at":[contact[0],contact[1]],"offset":-800.0,"mount":mount}));
+        let id = placed["id"].as_u64().unwrap();
+        let Some(Element::Component(detector)) = s.model.elements.get(id) else { panic!("missing detector") };
+        let pose = s.model.component_placement(detector);
+        assert!(!pose.upright);
+        let base = [0.0, 0.0, s.model.component_contact_height(detector, "bottom")];
+        for point in [pose.place(base), s.model.fixed_wire_contact(detector, base)] {
+            let [x, y, z] = crate::view3d::sub(point, contact);
+            assert!(x.hypot(y).hypot(z) < 1e-6, "{point:?} != {contact:?}");
+        }
+        let distances: Vec<_> = s
+            .model
+            .component_pieces(detector)
+            .iter()
+            .flat_map(|piece| piece.tris.iter().flatten())
+            .map(|&point| crate::view3d::dot(crate::view3d::sub(point, contact), normal))
+            .collect();
+        assert!(distances.iter().all(|&d| d >= -1e-6));
+        assert!(distances.iter().any(|&d| d > 10.0));
+    }
+    assert_eq!(s.model.check(), Ok(()));
+}
+
+#[test]
+fn detector_provider_is_used_for_preview_and_invalid_results_are_atomic() {
+    let mut s = Session::new();
+    let (room, _) = room(&mut s, json!([[0, 0], [8000, 0], [8000, 6000], [0, 6000]]), [4000.0, 3000.0], None);
+    s.set_detector_planner(std::sync::Arc::new(|input| {
+        assert_eq!(input["reach"], 6400.0);
+        Ok(json!([[[4200, 3200], null]]))
+    }));
+    let preview = run(&mut s, "resat", json!({"room":room,"kind":"smoke","preview":true}));
+    assert_eq!(preview["targets"][0]["at"], json!([4200.0, 3200.0]));
+    for bad in [json!([]), json!([[[9000, 3000], null]]), json!([[[4000, 3000], -1]]), json!([[[4000, 3000], null], [[4000, 3000], null]])]
+    {
+        let before = s.model.to_json().unwrap();
+        s.set_detector_planner(std::sync::Arc::new(move |_| Ok(bad.clone())));
+        assert!(s.execute("detectors", &json!({"room":room})).is_err());
+        assert_eq!(s.model.to_json().unwrap(), before);
+    }
+    s.clear_external();
+    assert!(s.detector_planner.is_none());
+}
+
+#[test]
+fn zone_review_separates_membership_edges_overlaps_and_gaps() {
+    use crate::low_voltage::zone_geometry::{Assignment, review};
+    let mut s = Session::new();
+    let level = s.model.levels()[0].0;
+    let mut zone = json!({"name":"A","kind":"detection","level":level,"height":3500,
+        "boundary":[[0,0],[16000,0],[16000,4000],[0,4000]]});
+    let id = run(&mut s, "fire_zone", json!({"zone":zone}))["id"].as_u64().unwrap();
+    let mut place = |x| run(&mut s, "component", json!({"family":"Smoke Detector","at":[x,2000]}))["id"].as_u64().unwrap();
+    let inside = place(2000);
+    let edge = place(16000);
+    let outside = place(-500);
+    let check = |s: &Session| review(&s.model, id, s.model.guid(level)).unwrap();
+    let r = check(&s);
+    assert_eq!(r.devices[&inside].assignment, Assignment::Inside);
+    assert_eq!(r.devices[&edge].assignment, Assignment::Boundary);
+    assert_eq!(r.devices[&outside].assignment, Assignment::Outside);
+    assert!(r.gaps.contains(&P2(15125., 2125.)));
+    assert!(!r.gaps.contains(&P2(2125., 2125.)));
+    zone["name"] = json!("B");
+    run(&mut s, "fire_zone", json!({"zone":zone}));
+    assert_eq!(check(&s).devices[&inside].zones.len(), 2);
+    run(&mut s, "undo", json!({}));
+    assert_eq!(check(&s).devices[&inside].zones, vec![id]);
+    zone["height"] = json!(13000);
+    run(&mut s, "fire_zone", json!({"id":id,"zone":zone}));
+    let unknown = check(&s);
+    assert_eq!(unknown.invalid_fields, vec![inside]);
+    assert_eq!(unknown.samples, 0);
+    assert!(unknown.gaps.is_empty());
+}
+
+#[test]
+fn soue_acoustics_follows_moved_source_and_undo() {
+    use crate::low_voltage::zone_geometry::acoustics::Field;
+    let mut s = Session::new();
+    let level = s.model.levels()[0].0;
+    let id = run(&mut s, "component", json!({"family":"Sounder","at":[2000,2000]}))["id"].as_u64().unwrap();
+    run(&mut s, "component", json!({"family":"Exit Sign","at":[3000,2000]}));
+    let zone = run(
+        &mut s,
+        "fire_zone",
+        json!({"zone":{"name":"S","level":level,"kind":"notification","height":5000,
+        "boundary":[[0,0],[5000,0],[5000,5000],[0,5000]]}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let field = |s: &Session| Field::new(&s.model, zone).unwrap();
+    let before = field(&s);
+    assert_eq!(before.sources.len(), 1);
+    let levels = [(s.model.guid(id), 90.)].into();
+    let at = P2(1000., 2000.);
+    let initial = before.predict(at, Some(60.), &levels).unwrap();
+    run(&mut s, "move", json!({"ids":[id],"by":[1000,0]}));
+    let after = field(&s).predict(at, Some(60.), &levels).unwrap();
+    assert!(after.signal < initial.signal);
+    run(&mut s, "undo", json!({}));
+    assert_eq!(field(&s).predict(at, Some(60.), &levels).unwrap().signal, initial.signal);
 }

@@ -86,6 +86,7 @@ fn found_otherwise(e: &Element) -> bool {
             | Element::PropertyLine(_)
             | Element::Ceiling(_)
             | Element::Text(_)
+            | Element::Annotation(_)
             | Element::DetailLine(_)
             | Element::FilledRegion(_)
             | Element::Dimension(_)
@@ -142,8 +143,10 @@ pub const RARE: &[&str] = &[
     "cadimport",
     "mass",
     "link",
+    "circuit",
     "column",
     "structuralcolumn",
+    "stripfooting",
     "shaft",
     "sheet",
     "viewport",
@@ -153,6 +156,7 @@ pub const RARE: &[&str] = &[
     "schedule",
     "panelschedule",
     "view3d",
+    "tag",
 ];
 
 /// The categories of a drawing set: views, sheets and what places a view on a sheet. Their names and numbers are kept
@@ -571,9 +575,24 @@ pub struct Derived {
     parent: Option<(u64, u64, Arc<Lookup>)>,
     /// What a slab asks of each shaft, with the token and version of the elements it is of.
     shafts: Mutex<Option<KeptShafts>>,
+    anchors: Mutex<Option<KeptAnchors>>,
+    level_tags: Mutex<Option<KeptLevelTags>>,
+    /// Wall, opening and run geometry for one element state and type library.
+    wall_index: Mutex<Option<KeptWallIndex>>,
+    /// A parent snapshot whose index can be updated from the element journal.
+    parent_wall_index: Mutex<Option<KeptWallIndex>>,
 }
 
+type KeptWallIndex = ((u64, u64), crate::shared::Identity<crate::model::Types>, Arc<crate::walls::Index>);
 type KeptShafts = (u64, u64, Arc<Vec<ShaftReach>>);
+pub(crate) type Anchors = Arc<(crate::geom::P2, Vec<f64>)>;
+type KeptAnchors = (
+    (u64, u64),
+    crate::shared::Identity<crate::model::Types>,
+    crate::shared::Identity<BTreeMap<String, crate::family::Family>>,
+    HashMap<Id, Anchors>,
+);
+type KeptLevelTags = ((u64, u64), HashMap<Guid, Arc<BTreeSet<Id>>>);
 
 /// A shaft as a slab asks of it: its span, its plan box [x0, y0, x1, y1] and its outline.
 #[derive(Debug)]
@@ -588,6 +607,36 @@ pub struct ShaftReach {
 impl Derived {
     fn current(&self) -> Option<(u64, u64, Arc<Lookup>)> {
         self.now.lock().ok().and_then(|now| now.clone())
+    }
+
+    pub(crate) fn wall_index(
+        &self,
+        elements: &Elements,
+        types: &crate::shared::Shared<crate::model::Types>,
+        make: impl FnOnce() -> crate::walls::Index,
+        update: impl FnOnce(&crate::walls::Index, &BTreeSet<Id>) -> crate::walls::Index,
+    ) -> Arc<crate::walls::Index> {
+        let state = elements.state();
+        if let Ok(cached) = self.wall_index.lock()
+            && let Some((of, identity, index)) = cached.as_ref()
+            && *of == state
+            && identity.is_of(types)
+        {
+            return Arc::clone(index);
+        }
+        let parent = self.parent_wall_index.lock().ok().and_then(|mut cached| cached.take());
+        let index = match parent {
+            Some((of, identity, index)) if of == elements.base() && identity.is_of(types) => match elements.touched() {
+                Some(ids) if ids.is_empty() => index,
+                Some(ids) => Arc::new(update(&index, &ids)),
+                None => Arc::new(make()),
+            },
+            _ => Arc::new(make()),
+        };
+        if let Ok(mut cached) = self.wall_index.lock() {
+            *cached = Some((state, types.identity(), Arc::clone(&index)));
+        }
+        index
     }
 
     /// What `make` finds of the shafts of `elements`, kept until they change.
@@ -610,6 +659,51 @@ impl Derived {
     pub fn made(&self, elements: &Elements) -> Option<Arc<Lookup>> {
         let state = elements.state();
         self.current().filter(|(t, v, _)| (*t, *v) == state).map(|(_, _, l)| l)
+    }
+
+    /// A dimension's direction and positions of its references. Type and family edits
+    /// can move the geometry without touching the dimension or its elements.
+    pub(crate) fn anchors(&self, m: &crate::model::Model, id: Id, make: impl FnOnce() -> (crate::geom::P2, Vec<f64>)) -> Anchors {
+        let state = m.elements.state();
+        let current = |(of, types, families, _): &KeptAnchors| *of == state && types.is_of(&m.types) && families.is_of(&m.families);
+        if let Ok(cache) = self.anchors.lock()
+            && let Some((.., anchors)) = cache.as_ref().filter(|saved| current(saved))
+            && let Some(anchor) = anchors.get(&id)
+        {
+            return Arc::clone(anchor);
+        }
+        let value = Arc::new(make());
+        if let Ok(mut cache) = self.anchors.lock() {
+            if cache.as_ref().is_none_or(|saved| !current(saved)) {
+                *cache = Some((state, m.types.identity(), m.families.identity(), HashMap::new()));
+            }
+            if let Some((.., anchors)) = cache.as_mut() {
+                anchors.insert(id, Arc::clone(&value));
+            }
+        }
+        value
+    }
+
+    /// Tags that inherit their level, kept until the element state changes.
+    pub(crate) fn level_tags(&self, elements: &Elements, level: Guid, make: impl FnOnce() -> BTreeSet<Id>) -> Arc<BTreeSet<Id>> {
+        let state = elements.state();
+        if let Ok(cache) = self.level_tags.lock()
+            && let Some((of, tags)) = cache.as_ref()
+            && *of == state
+            && let Some(value) = tags.get(&level)
+        {
+            return Arc::clone(value);
+        }
+        let value = Arc::new(make());
+        if let Ok(mut cache) = self.level_tags.lock() {
+            if cache.as_ref().is_none_or(|(of, _)| *of != state) {
+                *cache = Some((state, HashMap::new()));
+            }
+            if let Some((_, tags)) = cache.as_mut() {
+                tags.insert(level, Arc::clone(&value));
+            }
+        }
+        value
     }
 
     /// The lookup of `elements`: kept, brought up to date from the parent's, or made.
@@ -636,7 +730,15 @@ impl Clone for Derived {
     /// For the model's copy: what it starts from, this one's lookup. It is the copy's to bring up to date, if its elements
     /// were cloned from the elements this lookup is of, as they were then.
     fn clone(&self) -> Derived {
-        Derived { now: Mutex::new(None), parent: self.current(), shafts: Mutex::new(None) }
+        Derived {
+            now: Mutex::new(None),
+            parent: self.current(),
+            shafts: Mutex::new(None),
+            anchors: Mutex::new(None),
+            level_tags: Mutex::new(None),
+            wall_index: Mutex::new(None),
+            parent_wall_index: Mutex::new(self.wall_index.lock().ok().and_then(|cached| cached.clone())),
+        }
     }
 }
 
@@ -675,6 +777,20 @@ mod tests {
             assert!(updated.referrers.values().all(|bucket| !bucket.is_empty()));
             assert!(updated.rare.values().all(|ids| !ids.is_empty()));
         }
+    }
+
+    #[test]
+    fn wall_index_reuses_only_current_elements_and_types() {
+        let mut s = Session::new();
+        let first = s.model.wall_index();
+        assert!(Arc::ptr_eq(&first, &s.model.wall_index()));
+        s.execute("wall", &json!({"points": [[0, 0], [5000, 0]]})).unwrap();
+        let with_wall = s.model.wall_index();
+        assert!(!Arc::ptr_eq(&first, &with_wall));
+        assert!(Arc::ptr_eq(&with_wall, &s.model.wall_index()));
+        let model = s.model_mut();
+        model.types.wall.values_mut().next().unwrap().thickness += 1.0;
+        assert!(!Arc::ptr_eq(&with_wall, &model.wall_index()));
     }
 
     #[test]

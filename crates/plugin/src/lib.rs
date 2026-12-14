@@ -422,6 +422,15 @@ impl Plugins {
         session.clear_external();
         for plugin in self.plugins.iter().filter(|p| p.status.is_loaded()) {
             let Some(rt) = &plugin.runtime else { continue };
+            if plugin.manifest.id == "smp-detectors"
+                && plugin.manifest.functions.iter().any(|f| f.id == "run" && f.params["x-bimcraft-detector-grid"] == 1)
+            {
+                let runtime = Arc::clone(rt);
+                let log = Arc::clone(&self.log);
+                session.set_detector_planner(Arc::new(move |input| {
+                    runtime.invoke(&mut Session::new(), "smp-detectors", "grid", false, input, &log)
+                }));
+            }
             for f in &plugin.manifest.functions {
                 let id = command_id(&plugin.manifest.id, &f.id);
                 let params = serde_json::to_string(&f.params).unwrap_or_else(|_| "{}".to_string());

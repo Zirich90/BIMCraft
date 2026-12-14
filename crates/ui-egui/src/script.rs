@@ -20,6 +20,7 @@ pub(crate) struct RunScript {
     said: Option<(String, bool)>,
     /// The text box takes the keys when the dialog opens.
     focus: bool,
+    command_filter: String,
 }
 
 /// What a dry run's reply says in a line: how many elements it would make, change and take away, whether it would change
@@ -70,6 +71,33 @@ impl BimApp {
         let r = Modal::new(UiId::new("run-script"), t("Run Script")).width(640.0).show(ctx, |ui| {
             crate::popup::body(ui, |ui| {
                 ui.add_space(6.0);
+                ui.collapsing(t(bimcraft_i18n::msg!("Command catalog")), |ui| {
+                    ui.add(TextEdit::singleline(&mut d.command_filter).hint_text(t("Search")));
+                    let query = d.command_filter.trim().to_lowercase();
+                    let commands = bimcraft_core::engine::commands()
+                        .iter()
+                        .map(|cmd| (cmd.id, cmd.label, cmd.params))
+                        .chain(self.session.external().iter().map(|cmd| (cmd.id.as_str(), cmd.label.as_str(), cmd.params.as_str())));
+                    let shown: Vec<_> =
+                        commands.filter(|(id, label, _)| id.contains(&query) || t(label).to_lowercase().contains(&query)).collect();
+                    ScrollArea::vertical().id_salt("script-catalog").max_height(160.).show_rows(
+                        ui,
+                        ui.spacing().interact_size.y,
+                        shown.len(),
+                        |ui, range| {
+                            for &(id, label, params) in &shown[range] {
+                                if ui.button(format!("{} · {id}", t(label))).on_hover_text(params).clicked() {
+                                    if !d.text.is_empty() && !d.text.ends_with('\n') {
+                                        d.text.push('\n');
+                                    }
+                                    d.text.push_str(&format!("{id} {{}}"));
+                                    d.said = None;
+                                    d.focus = true;
+                                }
+                            }
+                        },
+                    );
+                });
                 let label = ui.label(t("Commands, one a line (id {json params}; # starts a comment):"));
                 let edit = ScrollArea::vertical()
                     .max_height(280.0)

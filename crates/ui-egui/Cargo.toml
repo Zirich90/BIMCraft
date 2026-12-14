@@ -37,6 +37,7 @@ visual-tests = ["egui_kittest/wgpu"]
 hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+bimcraft-core = { workspace = true, features = ["detector-test-reference"] }
 tempfile = { workspace = true }
 # `wgpu` lets a test render the window to a picture (looking at the result); `image` names the picture's type.
 egui_kittest = { workspace = true, features = ["wgpu"] }

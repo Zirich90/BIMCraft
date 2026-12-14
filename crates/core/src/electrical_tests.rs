@@ -936,8 +936,21 @@ fn fire_line_searches_four_isolators_across_five_detection_zones() {
     assert_fire_line_isolator_set(4);
 }
 
+fn isolator_family(s: &mut Session) {
+    for (name, system) in [("IKZ", "sps"), ("Other", "ots")] {
+        run(
+            s,
+            "family",
+            json!({"name":name,"category":"equipment","types":{"A":{}},"device_passports":{"A":{"systems":[system],"ports":[
+            {"name":"A","system":system,"purpose":"als","fire_ma":2.0,"standby_ma":1.0},
+            {"name":"B","system":system,"purpose":"als"}]}}}),
+        );
+    }
+}
+
 fn assert_fire_line_isolator_set(required: usize) {
     let mut s = Session::new();
+    isolator_family(&mut s);
     let positions = &[[0, 0], [4000, 0], [8000, 0], [8000, 4000], [4000, 4000], [0, 4000]][..required + 2];
     let ids: Vec<_> = positions
         .iter()
@@ -991,7 +1004,7 @@ fn assert_fire_line_isolator_set(required: usize) {
             format!(
                 "fire_isolator {}",
                 json!({
-                    "id":line,"wire":place["wire"],"fraction":place["fraction"],"family":"Sounder","apply":true
+                    "id":line,"wire":place["wire"],"fraction":place["fraction"],"family":"IKZ","apply":true
                 })
             )
         })
@@ -1007,6 +1020,7 @@ fn assert_fire_line_isolator_set(required: usize) {
 #[test]
 fn fire_line_faults_follow_wired_loop_and_transit_isolator() {
     let mut s = Session::new();
+    isolator_family(&mut s);
     let positions = [[0, 0], [4000, 0], [4000, 4000], [0, 4000]];
     let ids: Vec<_> = ["Fire Alarm Panel", "Smoke Detector", "Sounder", "Manual Call Point"]
         .into_iter()
@@ -1050,6 +1064,14 @@ fn fire_line_faults_follow_wired_loop_and_transit_isolator() {
     assert_eq!(protected["faults"][0]["automatic_lost"], 0, "the return port feeds an open loop");
     assert_eq!(protected["faults"][1]["automatic_lost"], 1);
     assert_eq!(protected["faults"][1]["manual_lost"], 0);
+    let check = |case: &Value, field, expected: &[&Value]| {
+        let actual: std::collections::BTreeSet<_> = case[field].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+        assert_eq!(actual, expected.iter().filter_map(|id| id.as_u64()).collect(), "{case}");
+    };
+    check(&protected["faults"][0], "unavailable", &[&wires[0]]);
+    check(&protected["faults"][0], "available", &[&ids[0], &ids[1], &ids[2], &ids[3], &wires[1], &wires[2], &wires[3]]);
+    check(&protected["faults"][1], "unavailable", &[&ids[1], &ids[2], &wires[0], &wires[1]]);
+    check(&protected["faults"][1], "available", &[&ids[0], &ids[3], &wires[2], &wires[3]]);
     assert_eq!(s.model, before);
     let already_protected =
         run(&mut s, "fire_line_faults", json!({"id":line,"isolators":[ids[2]],"source_isolates_ports":true,"propose":true}));
@@ -1065,10 +1087,7 @@ fn fire_line_faults_follow_wired_loop_and_transit_isolator() {
     let script = placements
         .iter()
         .map(|place| {
-            format!(
-                "fire_isolator {}",
-                json!({"id":line,"wire":place["wire"],"fraction":place["fraction"],"family":"Sounder","apply":true})
-            )
+            format!("fire_isolator {}", json!({"id":line,"wire":place["wire"],"fraction":place["fraction"],"family":"IKZ","apply":true}))
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -1089,7 +1108,7 @@ fn fire_line_faults_follow_wired_loop_and_transit_isolator() {
         &mut s,
         "fire_isolator",
         json!({
-            "id":line,"wire":placement["wire"],"fraction":placement["fraction"],"family":"Sounder","apply":true
+            "id":line,"wire":placement["wire"],"fraction":placement["fraction"],"family":"IKZ","apply":true
         }),
     );
     assert_eq!(run(&mut s, "fire_line_faults", json!({"id":line,"source_isolates_ports":true}))["status"], "pass");
@@ -1169,6 +1188,7 @@ fn fire_isolator_splits_a_wired_segment_in_one_undo() {
     use crate::model::{Element, Id, Model};
 
     let mut s = Session::new();
+    isolator_family(&mut s);
     let panel = run(&mut s, "component", json!({"family":"Fire Alarm Panel","at":[0,0]}))["id"].clone();
     let detector = run(&mut s, "component", json!({"family":"Smoke Detector","at":[4000,0]}))["id"].clone();
     let wire = run(&mut s, "wire", json!({"points":[[0,0],[4000,0]],"offset":1000}))["ids"][0].clone();
@@ -1178,29 +1198,42 @@ fn fire_isolator_splits_a_wired_segment_in_one_undo() {
     }
     let line = run(&mut s, "electrical_line", json!({"source":panel,"devices":[detector],"segments":[wire]}))["id"].clone();
     let ids = |value: &Value| serde_json::from_value::<Id>(value.clone()).unwrap();
+    for family in ["Sounder", "Other"] {
+        fails(&mut s, "fire_isolator", json!({"id":line,"wire":wire,"family":family,"apply":true}));
+    }
+    run(&mut s, "pin", json!({"ids":[wire]}));
+    fails(&mut s, "fire_isolator", json!({"id":line,"wire":wire,"family":"IKZ"}));
+    run(&mut s, "unpin", json!({"ids":[wire]}));
     let original_guid = s.model.guid(ids(&wire));
     let before = s.model.clone();
     let table_before = run(&mut s, "electrical_line_table", json!({"id":line}));
-    let mut params = json!({"id":line,"wire":wire,"family":"Sounder","fraction":0.25});
+    let mut params = json!({"id":line,"wire":wire,"family":"IKZ","fraction":0.25});
     let preview = run(&mut s, "fire_isolator", params.clone());
     assert_eq!(preview["at"], json!([1000.0, 0.0, 1000.0]));
     assert_eq!(s.model, before);
     assert_eq!(run(&mut s, "electrical_line_table", json!({"id":line})), table_before);
-    fails(&mut s, "fire_isolator", json!({"id":line,"wire":wire,"family":"Sounder","fraction":1,"apply":true}));
+    fails(&mut s, "fire_isolator", json!({"id":line,"wire":wire,"family":"IKZ","fraction":1,"apply":true}));
     params["apply"] = json!(true);
     let result = run(&mut s, "fire_isolator", params);
     let device = s.model.guid(ids(&result["device"]));
     let second = s.model.guid(ids(&result["segments"][1]));
+    let installed = s.model.clone();
+    for half in result["segments"].as_array().unwrap() {
+        fails(&mut s, "fire_isolator", json!({"id":line,"wire":half,"family":"IKZ","apply":true}));
+    }
+    assert_eq!(s.model, installed);
+    assert_eq!(run(&mut s, "fire_line_load", json!({"id":line}))["fire"]["known_ma"], 2.0);
     assert_eq!(s.model.guid(ids(&wire)), original_guid);
     let Some(Element::ElectricalLine(circuit)) = s.model.elements.get(ids(&line)) else { panic!("missing line") };
     assert_eq!(circuit.segments, [original_guid, second]);
     assert_eq!(circuit.devices, [s.model.guid(ids(&detector))]);
     assert_eq!(circuit.isolators, [device]);
+    assert_eq!(circuit.terminals.len(), 2);
     for (segment, endpoint) in [(original_guid, &panel), (second, &detector)] {
         let Some(Element::Wire(run)) = s.model.elements.get(segment) else { panic!("missing cable") };
         assert_eq!(run.connections.len(), 2);
         assert!(run.connections.iter().any(|end| end.device == s.model.guid(ids(endpoint))));
-        assert!(run.connections.iter().any(|end| end.device == device));
+        assert!(run.connections.iter().any(|end| end.device == device && end.terminal.is_some_and(|t| circuit.terminals.contains(&t))));
     }
     assert_eq!(run(&mut s, "fire_line_faults", json!({"id":line}))["faults"].as_array().unwrap().len(), 4);
     let table = run(&mut s, "electrical_line_table", json!({"id":line}));
@@ -1213,6 +1246,14 @@ fn fire_isolator_splits_a_wired_segment_in_one_undo() {
     let (loaded, left_out) = Model::read(&s.model.to_json().unwrap()).unwrap();
     assert!(left_out.is_empty(), "{left_out:?}");
     assert_eq!(loaded.elements.get(ids(&line)), s.model.elements.get(ids(&line)));
+    let moved = json!({"ids":[result["device"]],"by":[0,250]});
+    run(&mut s, "pin", json!({"ids":[result["device"]]}));
+    fails(&mut s, "move", moved.clone());
+    run(&mut s, "undo", json!({}));
+    run(&mut s, "move", moved);
+    assert_eq!(run(&mut s, "fire_line_faults", json!({"id":line}))["faults"].as_array().unwrap().len(), 4);
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.model, installed);
     run(&mut s, "undo", json!({}));
     assert_eq!(s.model, before);
     assert_eq!(run(&mut s, "electrical_line_table", json!({"id":line})), table_before);
@@ -1605,12 +1646,135 @@ fn typed_low_voltage_release_keeps_system_sections_and_rolls_back_bad_output() {
     assert!(
         content.contains("table:name=\"1 shared\"") && content.contains("table:name=\"2 sot\"") && content.contains("table:name=\"3 sps\"")
     );
-    let report = run(&mut s, "electrical_design_pdf", json!({"path":pdf,"code":"IOS5","title":"Fire and security systems"}));
+    assert_eq!(spec["ready"], false);
+    let params = json!({"path":pdf,"code":"IOS5","title":"Fire and security systems"});
+    fails(&mut s, "electrical_design_pdf", params.clone());
+    assert!(!pdf.exists());
+    let mut probe = params.clone();
+    probe["probe"] = json!(true);
+    let report = run(&mut s, "electrical_design_pdf", probe);
     assert_eq!(report["pages"], 5);
+    assert_eq!(report["ready"], false);
+    assert_eq!(report["probe"], true);
+    assert_eq!(report["diagnostics"], spec["diagnostics"]);
     let bytes = std::fs::read(&pdf).unwrap();
     assert!(bytes.starts_with(b"%PDF-1.7"));
     assert!(String::from_utf8_lossy(&bytes).contains("/Count 5"));
+    fails(&mut s, "electrical_design_pdf", params);
     fails(&mut s, "electrical_design_pdf", json!({"path":pdf,"code":"IOS5","title":"Fire","sheets":[first]}));
     assert_eq!(std::fs::read(pdf).unwrap(), bytes);
     assert_eq!(s.model, before);
+}
+
+#[test]
+fn typed_low_voltage_release_writes_final_pdf_only_for_a_ready_specification_and_valid_layout() {
+    let mut s = Session::new();
+    let panel = run(&mut s, "component", json!({"family":"Fire Alarm Panel","at":[0,0]}))["id"].as_u64().unwrap();
+    let smoke = run(&mut s, "component", json!({"family":"Smoke Detector","at":[1000,0]}))["id"].as_u64().unwrap();
+    run(&mut s, "electrical_line", json!({"source":panel,"devices":[smoke],"profile":"sot"}));
+    for id in [panel, smoke] {
+        let (family, ty) = s.model.elements[id].family().unwrap();
+        let name = format!("{family}: {ty}");
+        let product = serde_json::from_value(json!({"description":name,"brand":"QA","article":name,"manufacturer":"QA"})).unwrap();
+        s.model_mut().library.set_product(&Kind::FamilyType, &name, Some(product)).unwrap();
+    }
+    let spec = run(&mut s, "electrical_specification", json!({"system":"sot"}));
+    assert_eq!(spec["ready"], true, "{spec}");
+    let sheet = run(&mut s, "sheet", json!({"name":"Plans"}))["id"].clone();
+    let vp = run(&mut s, "place", json!({"sheet":sheet,"view":100000,"at":[110,150]}))["id"].clone();
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("ready.pdf");
+    let params = json!({"path":pdf,"code":"QA","title":"QA","system":"sot","sheets":[sheet]});
+    let report = run(&mut s, "electrical_design_pdf", params.clone());
+    assert_eq!(report["ready"], true);
+    assert_eq!(report["probe"], false);
+    assert_eq!(report["pages"], 5);
+    let clean = std::fs::read(&pdf).unwrap();
+    let mut probe = params.clone();
+    probe["probe"] = json!(true);
+    run(&mut s, "modify", json!({"id":vp,"at":[330,60]}));
+    for args in [params, probe] {
+        assert!(fails(&mut s, "electrical_design_pdf", args).contains("stamp"));
+        assert_eq!(std::fs::read(&pdf).unwrap(), clean);
+    }
+}
+
+#[test]
+fn replacing_a_wire_end_removes_only_its_old_leads_and_undo_restores_them() {
+    let mut s = Session::new();
+    let mut devices = Vec::new();
+    for x in [1000, 3000, 5000] {
+        devices.push(run(&mut s, "component", json!({"family":"Smoke Detector","at":[x,1000]}))["id"].as_u64().unwrap());
+    }
+    let [a, b, c] = devices[..] else { panic!() };
+    let wire = run(&mut s, "wire", json!({"points":[[1000,0],[3000,0]],"offset":1500,"system":"sps"}))["ids"][0].as_u64().unwrap();
+    for (end, device) in [(0, a), (1, b)] {
+        run(&mut s, "wire_connect", json!({"wire":wire,"device":device,"end":end,"point":[0,0,0]}));
+    }
+    let run_axis = s.model.run_of(wire).unwrap();
+    let leads = s.model.plan_wire_leads(wire, run_axis.start + crate::geom::P2(0., 500.), run_axis.end + crate::geom::P2(0., 500.));
+    assert_eq!(leads.len(), 2);
+    assert!(leads.iter().all(|[a, b]| (a.dist(*b) - 500.).abs() < 0.001));
+    let before = s.model.clone();
+    fails(&mut s, "wire_connect", json!({"wire":wire,"device":c,"replace_device":a,"end":1,"point":[0,0,0]}));
+    run(&mut s, "wire_connect", json!({"wire":wire,"device":c,"replace_device":b,"end":1,"point":[0,0,0]}));
+    let links = &s.model.run_of(wire).unwrap().connections;
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().any(|l| l.device == s.model.guid(a) && l.end == 0));
+    assert!(links.iter().any(|l| l.device == s.model.guid(c) && l.end == 1));
+    assert!(!s.model.elements.values().any(|e| e.run().and_then(|r| r.feeder.as_ref()).is_some_and(|f| f.device == s.model.guid(b))));
+    s.model.check().unwrap();
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.model, before);
+}
+
+#[test]
+fn notification_zone_review_matches_membership_without_changing_lines() {
+    use crate::low_voltage::zone_geometry::{Assignment, review};
+    use crate::model::Id;
+
+    let mut s = Session::new();
+    let level = s.model.levels()[0].0;
+    let id = |v: &Value| serde_json::from_value::<Id>(v.clone()).unwrap();
+    let mut device =
+        |family: &str, at: [i32; 2], offset: i32| id(&run(&mut s, "component", json!({"family":family,"at":at,"offset":offset}))["id"]);
+    let panel = device("Fire Alarm Panel", [0, 1500], 0);
+    let inner = device("Sounder", [1500, 1500], 0);
+    let outer = device("Sounder", [6500, 1500], 0);
+    let high = device("Sounder", [2000, 2000], 4500);
+    let detector = device("Smoke Detector", [2500, 2500], 1000);
+    let wire = id(&run(&mut s, "wire", json!({"points":[[0,1500],[1500,1500]],"offset":2300}))["ids"][0]);
+    for (end, device) in [panel, inner].into_iter().enumerate() {
+        run(&mut s, "wire_connect", json!({"wire":wire,"device":device,"point":[0,0,2300],"end":end}));
+    }
+    let line = id(&run(
+        &mut s,
+        "electrical_line",
+        json!({"source":panel,"devices":[inner],"segments":[wire],"system":"SOUE","profile":"soue_sound"}),
+    )["id"]);
+    let mut zone = |name: &str, kind: &str, left: i32, right: i32| {
+        id(&run(
+            &mut s,
+            "fire_zone",
+            json!({"zone":{"name":name,"kind":kind,"level":level,
+            "height":3000,"boundary":[[left,1000],[right,1000],[right,3000],[left,3000]]}}),
+        )["id"])
+    };
+    let a = zone("A", "notification", 1000, 4000);
+    let empty = zone("B", "notification", 3000, 5000);
+    let detection = zone("Detection", "detection", 1000, 4000);
+    let before = s.model.clone();
+    let guid = s.model.guid(level);
+    let r = review(&s.model, a, guid).unwrap();
+    assert_eq!(r.devices[&inner].zones, vec![a], "{:?}", r.devices[&inner].assignment);
+    assert_eq!(r.devices[&inner].links, vec![wire, line]);
+    assert!(r.devices[&outer].links.is_empty());
+    assert_eq!(r.devices[&outer].assignment, Assignment::Outside);
+    assert_eq!(r.devices[&high].assignment, Assignment::WrongHeight);
+    assert!(!r.devices.contains_key(&detector));
+    assert!(review(&s.model, empty, guid).unwrap().devices.values().all(|row| row.zones.is_empty()));
+    assert!(review(&s.model, detection, guid).unwrap().devices.contains_key(&detector));
+    assert_eq!(s.model, before);
+    let report = run(&mut s, "fire_zone", json!({"id":a}));
+    assert_eq!(report["devices"], json!([inner]));
 }

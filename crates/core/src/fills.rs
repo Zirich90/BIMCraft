@@ -991,9 +991,9 @@ mod tests {
         // The elevation's reply says it, as the plan's does.
         let r = run(&mut s, "render", json!({"view": elevation, "width": 4096, "height": 2048}));
         assert!(said(&r), "{r}");
-        // And the sheet's, as a PNG and as a PDF.
-        let sheet = run(&mut s, "sheet", json!({}))["id"].as_u64().unwrap();
-        run(&mut s, "place", json!({"sheet": "A101", "view": elevation, "at": [200, 150], "scale": 1}));
+        // Keep the hatch spacing above one pixel and the entire elevation inside the printable frame.
+        let sheet = run(&mut s, "sheet", json!({"size":"A1"}))["id"].as_u64().unwrap();
+        run(&mut s, "place", json!({"sheet": "A101", "view": elevation, "scale": 15}));
         let r = run(&mut s, "render", json!({"view": sheet}));
         assert!(said(&r), "the sheet as a PNG: {}", r["notes"]);
         let path = std::env::temp_dir().join(format!("bimcraft-notes-{}.pdf", std::process::id()));

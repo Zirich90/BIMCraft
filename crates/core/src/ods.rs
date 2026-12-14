@@ -5,7 +5,7 @@
 pub use crate::low_voltage::catalogue::{
     MAX_CELL, MAX_ROWS, apply_catalogue, catalogue_rows, pending_products, placeholder_element, read, transfer_rows, write,
 };
-pub(crate) use crate::low_voltage::catalogue::{read_workbook, sync_bound, workbook_exists, workbook_path, write_sheets};
+pub(crate) use crate::low_voltage::catalogue::{read_workbook, sync_bound, workbook_exists, workbook_path};
 
 use crate::xlsx::{Cell, Part, escape, sheet_name, zip};
 
@@ -16,7 +16,32 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// A spreadsheet of one table named `name` (cut to what a sheet name may hold), its first row `headings` in bold, then `rows`.
 pub fn spreadsheet(name: &str, headings: &[String], rows: &[Vec<Cell>]) -> Vec<u8> {
-    let content = content(&sheet_name(name), headings, rows);
+    styled_spreadsheet(name, headings, rows, None)
+}
+
+pub(crate) fn styled_spreadsheet(name: &str, headings: &[String], rows: &[Vec<Cell>], style: Option<&crate::text::TextType>) -> Vec<u8> {
+    styled_workbook(name, headings, rows, style, None)
+}
+
+pub(crate) struct ExtraSheet {
+    pub name: &'static str,
+    pub widths_mm: &'static [u16],
+    pub headings: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
+}
+impl ExtraSheet {
+    pub fn append(&self, xml: &mut String) {
+        append_table(xml, self.name, &self.headings, &self.rows, self.widths_mm);
+    }
+}
+pub(crate) fn styled_workbook(
+    name: &str,
+    headings: &[String],
+    rows: &[Vec<Cell>],
+    style: Option<&crate::text::TextType>,
+    extra: Option<&ExtraSheet>,
+) -> Vec<u8> {
+    let content = content(&sheet_name(name), headings, rows, style, extra);
     zip(&[
         Part { name: "mimetype", data: MIMETYPE.as_bytes(), store: true },
         Part { name: "META-INF/manifest.xml", data: MANIFEST.as_bytes(), store: false },
@@ -47,14 +72,51 @@ fn paragraph(s: &str) -> String {
     out
 }
 
-fn content(name: &str, headings: &[String], rows: &[Vec<Cell>]) -> String {
-    let columns = rows.iter().map(Vec::len).chain([headings.len()]).max().unwrap_or(0).max(1);
+pub(crate) fn cell_styles(style: Option<&crate::text::TextType>, extra: Option<&ExtraSheet>) -> String {
+    let props = style.map_or_else(String::new, |t| {
+        format!(r#" fo:font-family="{}" style:text-scale="{}%""#, quick_xml::escape::escape(&t.font), (100. * t.width_factor).round())
+    });
+    let mut columns = String::new();
+    if let Some(sheet) = extra {
+        for (i, width) in sheet.widths_mm.iter().enumerate() {
+            columns.push_str(&format!(r#"<style:style style:name="extra{i}" style:family="table-column"><style:table-column-properties style:column-width="{width}mm"/></style:style>"#));
+        }
+    }
+    format!(
+        r#"<office:automatic-styles>{columns}<style:style style:name="body" style:family="table-cell"><style:text-properties{props}/></style:style><style:style style:name="bold" style:family="table-cell"><style:text-properties fo:font-weight="bold"{props}/></style:style></office:automatic-styles>"#
+    )
+}
+
+fn content(
+    name: &str,
+    headings: &[String],
+    rows: &[Vec<Cell>],
+    style: Option<&crate::text::TextType>,
+    extra: Option<&ExtraSheet>,
+) -> String {
     let mut out = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.2"><office:automatic-styles><style:style style:name="bold" style:family="table-cell"><style:text-properties fo:font-weight="bold"/></style:style></office:automatic-styles><office:body><office:spreadsheet>"#,
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.2">"#,
     );
+    out.push_str(&cell_styles(style, extra));
+    out.push_str("<office:body><office:spreadsheet>");
+    append_table(&mut out, name, headings, rows, &[]);
+    if let Some(sheet) = extra {
+        sheet.append(&mut out);
+    }
+    out.push_str("</office:spreadsheet></office:body></office:document-content>");
+    out
+}
+fn append_table(out: &mut String, name: &str, headings: &[String], rows: &[Vec<Cell>], widths: &[u16]) {
+    let columns = rows.iter().map(Vec::len).chain([headings.len()]).max().unwrap_or(0).max(1);
     out.push_str(&format!("<table:table table:name=\"{}\">", escape(name)));
-    out.push_str(&format!("<table:table-column table:number-columns-repeated=\"{columns}\"/>"));
+    if widths.len() == columns {
+        for i in 0..columns {
+            out.push_str(&format!(r#"<table:table-column table:style-name="extra{i}" table:default-cell-style-name="body"/>"#));
+        }
+    } else {
+        out.push_str(&format!("<table:table-column table:default-cell-style-name=\"body\" table:number-columns-repeated=\"{columns}\"/>"));
+    }
     out.push_str("<table:table-row>");
     for h in headings {
         out.push_str(&format!(
@@ -81,8 +143,7 @@ fn content(name: &str, headings: &[String], rows: &[Vec<Cell>]) -> String {
         }
         out.push_str("</table:table-row>");
     }
-    out.push_str("</table:table></office:spreadsheet></office:body></office:document-content>");
-    out
+    out.push_str("</table:table>");
 }
 
 #[cfg(test)]

@@ -80,7 +80,12 @@ pub(crate) fn sync_bound(
 ) -> Result<serde_json::Value, String> {
     let path = workbook_path(path)?;
     let bytes = read_workbook(&path)?;
-    let mut rows: Vec<_> = read(&bytes)?
+    let named = read_sheet(&bytes, Some("Каталог"))?;
+    let (rows, name) = match named {
+        Some(rows) => (rows, Some("Каталог")),
+        None => (read(&bytes)?, None),
+    };
+    let mut rows: Vec<_> = rows
         .into_iter()
         .filter(|row| !row.first().and_then(|g| crate::ids::Guid::parse(g)).is_some_and(|guid| model.catalogue_retired.contains(&guid)))
         .collect();
@@ -175,6 +180,7 @@ pub(crate) fn sync_bound(
         }
         count
     };
+    super::assemblies::merge_workbook(&mut candidate, &bytes)?;
     candidate.follow_carrier_type_changes(model);
     if write {
         candidate.catalogue_retired.clear();
@@ -184,7 +190,8 @@ pub(crate) fn sync_bound(
     candidate.check()?;
     let mut backup = None;
     if write {
-        let output = replace_first_sheet(&bytes, &catalogue_rows(&candidate))?;
+        let output = replace_sheet(&bytes, name, &catalogue_rows(&candidate))?;
+        let output = super::assemblies::write_to_workbook(output, &candidate)?;
         if output != bytes {
             let parent = path.parent().ok_or("Catalogue path needs a parent directory")?;
             let mut staged_backup =
@@ -205,7 +212,7 @@ pub(crate) fn sync_bound(
 }
 
 // Keep sheet names, other sheets, styles and embedded assets. Only the database rows belong to BIMCraft.
-fn replace_first_sheet(bytes: &[u8], rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
+pub(super) fn replace_sheet(bytes: &[u8], name: Option<&str>, rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut content = String::new();
     archive.by_name("content.xml").map_err(|e| e.to_string())?.take(MAX_XML + 1).read_to_string(&mut content).map_err(|e| e.to_string())?;
@@ -213,13 +220,14 @@ fn replace_first_sheet(bytes: &[u8], rows: &[Vec<String>]) -> Result<Vec<u8>, St
     let mut inner_start = None;
     let mut inner_end = None;
     let mut depth = 0usize;
+    let mut spreadsheet_end = None;
     loop {
         let before = reader.buffer_position() as usize;
         match reader.read_event().map_err(|e| e.to_string())? {
             Event::Start(e) => {
                 if inner_start.is_some() {
                     depth += 1;
-                } else if e.local_name().as_ref() == b"table" {
+                } else if e.local_name().as_ref() == b"table" && sheet_matches(&e, name)? {
                     inner_start = Some(reader.buffer_position() as usize);
                     depth = 1;
                 }
@@ -231,12 +239,12 @@ fn replace_first_sheet(bytes: &[u8], rows: &[Vec<String>]) -> Result<Vec<u8>, St
                     break;
                 }
             }
+            Event::End(e) if e.local_name().as_ref() == b"spreadsheet" => spreadsheet_end = Some(before),
             Event::Eof => break,
             _ => {}
         }
     }
-    let (start, end) = inner_start.zip(inner_end).ok_or("ODS first sheet is missing")?;
-    let generated = write(rows)?;
+    let generated = write_sheets([(name.unwrap_or("Каталог"), rows)])?;
     let mut generated_archive = ZipArchive::new(Cursor::new(generated)).map_err(|e| e.to_string())?;
     let mut generated_xml = String::new();
     generated_archive.by_name("content.xml").map_err(|e| e.to_string())?.read_to_string(&mut generated_xml).map_err(|e| e.to_string())?;
@@ -244,7 +252,19 @@ fn replace_first_sheet(bytes: &[u8], rows: &[Vec<String>]) -> Result<Vec<u8>, St
     let first = table + generated_xml[table..].find('>').ok_or("ODS generated sheet is malformed")? + 1;
     let last = generated_xml.rfind("</table:table>").ok_or("ODS generated sheet is malformed")?;
     let body = generated_xml[first..last].replace("<table:table-row>", "<table:table-row xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">");
-    content.replace_range(start..end, &body);
+    if let Some((start, end)) = inner_start.zip(inner_end) {
+        content.replace_range(start..end, &body);
+    } else if name.is_some() {
+        let at = spreadsheet_end.ok_or("ODS spreadsheet is missing")?;
+        let open = generated_xml[table..first].replacen(
+            "<table:table ",
+            "<table:table xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" ",
+            1,
+        );
+        content.insert_str(at, &format!("{open}{body}</table:table>"));
+    } else {
+        return Err("ODS first sheet is missing".into());
+    }
     if content.len() as u64 > MAX_XML {
         return Err("ODS content is too large".into());
     }
@@ -346,7 +366,7 @@ pub fn catalogue_rows(model: &crate::model::Model) -> Vec<Vec<String>> {
                 dimension_parameter(family, model.language, key)
                     .and_then(|p| values.as_ref()?.get(&p.name))
                     .and_then(|v| match v {
-                        crate::family::Val::Number(n) => Some(n.to_string()),
+                        crate::family::Val::Number(n) if *n > 0.0 => Some(n.to_string()),
                         _ => None,
                     })
                     .unwrap_or_default()
@@ -499,7 +519,22 @@ pub fn apply_catalogue(model: &mut crate::model::Model, rows: &[Vec<String>]) ->
                 .keys()
                 .filter_map(|family| name.strip_prefix(&format!("{family}: ")).map(|ty| (family.clone(), ty.to_string())))
                 .max_by_key(|(family, _)| family.len())
-                .ok_or("ODS device family is not in this project")?;
+                .or_else(|| name.split_once(": ").map(|(family, ty)| (family.to_owned(), ty.to_owned())))
+                .filter(|(family, ty)| !family.trim().is_empty() && !ty.trim().is_empty())
+                .ok_or("ODS family-type name must be Family: Type")?;
+            if !model.families.contains_key(&family_name) {
+                // A catalogue carries type data. Geometry and connectors belong to the authored family.
+                let parameters = ["Width", "Depth", "Height"].map(|key| {
+                    serde_json::json!({
+                        "name": model.language.word(key), "value": 0.0
+                    })
+                });
+                let family = crate::family::Family {
+                    parameters: serde_json::from_value(serde_json::json!(parameters)).map_err(|e| e.to_string())?,
+                    ..Default::default()
+                };
+                model.families.insert(family_name.clone(), family);
+            }
             let family = model.families.get(&family_name).ok_or("ODS device family is missing")?;
             let mut changes = Vec::new();
             for (column, key) in [(3, "Width"), (4, "Depth"), (12, "Height")] {
@@ -510,6 +545,12 @@ pub fn apply_catalogue(model: &mut crate::model::Model, rows: &[Vec<String>]) ->
                 }
             }
             let family = model.families.get_mut(&family_name).ok_or("ODS device family is missing")?;
+            if has_product_columns && let Some(passport) = family.device_passports.get_mut(&type_name) {
+                passport.designation.clone_from(&row[7]);
+                passport.brand.clone_from(&row[8]);
+                passport.article.clone_from(&row[9]);
+                passport.manufacturer.clone_from(&row[10]);
+            }
             let values = family.types.entry(type_name).or_default();
             for (parameter, value) in changes {
                 values.insert(parameter, value);
@@ -591,9 +632,21 @@ pub fn write(rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn write_sheets<'a>(sheets: impl IntoIterator<Item = (&'a str, &'a [Vec<String>])>) -> Result<Vec<u8>, String> {
+    styled_sheets(sheets, None, None)
+}
+
+pub(crate) fn styled_sheets<'a>(
+    sheets: impl IntoIterator<Item = (&'a str, &'a [Vec<String>])>,
+    style: Option<&crate::text::TextType>,
+    extra: Option<&crate::ods::ExtraSheet>,
+) -> Result<Vec<u8>, String> {
     let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:version=\"1.3\"><office:body><office:spreadsheet>",
+        r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.3">"#,
     );
+    if style.is_some() || extra.is_some() {
+        xml.push_str(&crate::ods::cell_styles(style, extra));
+    }
+    xml.push_str("<office:body><office:spreadsheet>");
     let mut count = 0;
     for (name, rows) in sheets {
         count += rows.len();
@@ -603,6 +656,10 @@ pub(crate) fn write_sheets<'a>(sheets: impl IntoIterator<Item = (&'a str, &'a [V
         xml.push_str("<table:table table:name=\"");
         xml.push_str(&escaped(name));
         xml.push_str("\">");
+        if style.is_some() {
+            let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            xml.push_str(&format!(r#"<table:table-column table:default-cell-style-name="body" table:number-columns-repeated="{cols}"/>"#));
+        }
         for row in rows {
             if row.len() > MAX_COLUMNS {
                 return Err("ODS catalogue has too many columns".into());
@@ -623,6 +680,15 @@ pub(crate) fn write_sheets<'a>(sheets: impl IntoIterator<Item = (&'a str, &'a [V
         }
         xml.push_str("</table:table>");
     }
+    if let Some(sheet) = extra {
+        if count + sheet.rows.len() + 1 > MAX_ROWS {
+            return Err("ODS workbook has too many rows".into());
+        }
+        sheet.append(&mut xml);
+        if xml.len() as u64 > MAX_XML {
+            return Err("ODS catalogue exceeds the size limit".into());
+        }
+    }
     xml.push_str("</office:spreadsheet></office:body></office:document-content>");
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -638,6 +704,21 @@ pub(crate) fn write_sheets<'a>(sheets: impl IntoIterator<Item = (&'a str, &'a [V
 
 /// Read the first sheet, omitting empty rows and trailing cells without expanding office-editor padding.
 pub fn read(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
+    read_sheet(bytes, None)?.ok_or_else(|| "ODS first sheet is missing or incomplete".into())
+}
+
+fn sheet_matches(event: &quick_xml::events::BytesStart<'_>, name: Option<&str>) -> Result<bool, String> {
+    let Some(name) = name else { return Ok(true) };
+    for attr in event.attributes() {
+        let attr = attr.map_err(|error| error.to_string())?;
+        if attr.key.local_name().as_ref() == b"name" {
+            return Ok(attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|error| error.to_string())? == name);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn read_sheet(bytes: &[u8], name: Option<&str>) -> Result<Option<Vec<Vec<String>>>, String> {
     if bytes.len() as u64 > MAX_XML {
         return Err("ODS file exceeds the size limit".into());
     }
@@ -663,7 +744,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
     let mut empty_columns = 0;
     loop {
         match reader.read_event().map_err(|e| e.to_string())? {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"table" => sheet = true,
+            Event::Start(e) if e.local_name().as_ref() == b"table" && sheet_matches(&e, name)? => sheet = true,
             Event::Start(e) if sheet && e.local_name().as_ref() == b"table-row" => {
                 row.clear();
                 empty_columns = 0;
@@ -736,9 +817,10 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
                 }
                 rows.extend(std::iter::repeat_n(row.clone(), row_repeat));
             }
-            Event::End(e) if sheet && e.local_name().as_ref() == b"table" => return Ok(rows),
+            Event::End(e) if sheet && e.local_name().as_ref() == b"table" => return Ok(Some(rows)),
             Event::DocType(_) => return Err("ODS document types are not supported".into()),
-            Event::Eof => return Err("ODS first sheet is missing or incomplete".into()),
+            Event::Eof if !sheet => return Ok(None),
+            Event::Eof => return Err("ODS sheet is incomplete".into()),
             _ => {}
         }
         if cell.len() > MAX_CELL {
