@@ -9812,3 +9812,100 @@ fn focus_ios5_dark_keys2629_visual_spec() {
     let out = std::path::PathBuf::from(std::env::var_os("BIMCRAFT_TEST_OUTPUT").unwrap());
     check_line680_spec(Some(&out), true);
 }
+
+#[test]
+#[ignore = "uses the local Sinda and device family fixtures"]
+fn focus_sinda_rubezh_placement_preview() {
+    let dir = std::path::PathBuf::from(std::env::var_os("BIMCRAFT_TEST_OUTPUT").unwrap());
+    let mut h = focus_render_plan("");
+    assert!(h.state_mut().open_path(&dir.join("model.bimc")));
+    h.run();
+    let family = "Приёмно-контрольные приборы · РУБЕЖ";
+    assert!(!h.state().session.model.families.contains_key(family));
+    h.state_mut().run("family", json!({"path":dir.join("rubezh.bimf")})).unwrap();
+    h.run();
+    press(&mut h, "Прибор");
+    press(&mut h, "Семейства проекта");
+    type_role(&mut h, Role::TextInput, "Найти прибор", "RBZ-319538");
+    press(&mut h, "Разместить прибор");
+    assert_eq!(h.state().placing(), Some((family.into(), "R3-Рубеж-2ОП".into())));
+    let pointer = h.state().plan_reading_area(&h.ctx).center();
+    let center = h.state().view_rect.center();
+    let level = h.state().plan_level().unwrap();
+    let offset = center - h.state().view_rect.min;
+    h.state_mut().canvas.hold(level, P2(2500., 2500.), offset, 0.021);
+    h.hover_at(pointer);
+    h.run();
+    h.render().unwrap().save(dir.join("blocked.png")).unwrap();
+    let before = h.state().session.model.clone();
+    click_at(&mut h, pointer);
+    assert_eq!(before, h.state().session.model);
+    assert_eq!(h.state().status.text, crate::lang::t("No wall surface at this height"));
+    press(&mut h, "Привязка к стене стороной крепления");
+    h.hover_at(pointer);
+    h.run();
+    assert!(
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Circle(c) if c.radius == 7.0 && c.center.distance(pointer) <= 14.0
+        )),
+        "missing equipment placement marker"
+    );
+    h.render().unwrap().save(dir.join("preview.png")).unwrap();
+    click_at(&mut h, pointer);
+    let m = &h.state().session.model;
+    let (id, c) = m
+        .elements
+        .iter()
+        .find_map(|(&id, e)| match e {
+            Element::Component(c) if c.family == family => Some((id, c)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{}; {:?}", h.state().status.text, h.state().tool));
+    assert_eq!(c.type_name, "R3-Рубеж-2ОП");
+    assert!(!m.component_marks(c).is_empty());
+    let count = m.elements.values().filter(|e| matches!(e, Element::ElectricalTerminal(t) if t.device==m.guid(id))).count();
+    assert!(count >= 4, "терминалов {count}");
+    h.render().unwrap().save(dir.join("placed.png")).unwrap();
+}
+
+#[test]
+#[ignore = "uses the local Sinda ODS-only fixture"]
+fn focus_sinda_rubezh_ods_body() {
+    let dir = std::path::PathBuf::from(std::env::var_os("BIMCRAFT_TEST_OUTPUT").unwrap());
+    let mut h = focus_render_plan("");
+    assert!(h.state_mut().open_path(&dir.join("model.bimc")));
+    h.run();
+    let path = dir.join("test-catalogue.ods");
+    std::fs::copy(dir.join("import-only.ods"), &path).unwrap();
+    h.state_mut().run("catalogue_link", json!({"path":path})).unwrap();
+    h.run();
+    h.step();
+    h.run();
+    press(&mut h, "Закрыть");
+    press(&mut h, "Прибор");
+    press(&mut h, "Семейства проекта");
+    type_role(&mut h, Role::TextInput, "Найти прибор", "RBZ-319538");
+    press(&mut h, "Разместить прибор");
+    assert_eq!(h.state().placing(), Some(("Приёмно-контрольные приборы · РУБЕЖ".into(), "R3-Рубеж-2ОП".into())));
+    let pointer = h.state().plan_reading_area(&h.ctx).center();
+    let level = h.state().plan_level().unwrap();
+    let offset = h.state().view_rect.center() - h.state().view_rect.min;
+    h.state_mut().canvas.hold(level, P2(6500., 6500.), offset, 0.65);
+    h.hover_at(pointer);
+    h.run();
+    h.render().unwrap().save(dir.join("ods-preview.png")).unwrap();
+    click_at(&mut h, pointer);
+    let m = &h.state().session.model;
+    let c = m
+        .elements
+        .values()
+        .find_map(|e| match e {
+            Element::Component(c) if c.type_name == "R3-Рубеж-2ОП" => Some(c),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{}", h.state().status.text));
+    assert!(m.families[&c.family].device_passports.is_empty());
+    assert_eq!(m.component_pieces(c).len(), 1);
+    assert_eq!(m.families[&c.family].device_bounds(&c.type_name), Some([[-100., -25., 0.], [100., 25., 160.]]));
+    h.render().unwrap().save(dir.join("ods-placed.png")).unwrap();
+}

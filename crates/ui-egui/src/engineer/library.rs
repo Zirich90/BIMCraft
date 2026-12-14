@@ -165,8 +165,8 @@ impl Browser {
                     ui.label(&i.detail);
                 }
                 let f = &model.families[&i.family];
-                if let Some(parts) = f.device_body(&i.ty) {
-                    shape::preview(ui, parts, usize::MAX);
+                if let Some(parts) = f.effective_device_body(&i.ty) {
+                    shape::preview(ui, &parts, usize::MAX);
                 } else {
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 132.), egui::Sense::hover());
                     paint(ui, rect, i.lines.get_or_insert_with(|| outline(f, &i.ty)));
@@ -226,8 +226,8 @@ pub(super) fn family_outline(f: &Family, ty: &str) -> Vec<Vec<egui::Pos2>> {
     }
     if lines.is_empty() {
         let mut add = |ps: Vec<_>| lines.push(ps.iter().chain(ps.first()).map(|p: &bimcraft_core::geom::P2| point(p.0, p.1)).collect());
-        if let Some(parts) = f.device_body(ty) {
-            for part in parts {
+        if let Some(parts) = f.effective_device_body(ty) {
+            for part in parts.iter() {
                 add(part.outline());
             }
         } else {

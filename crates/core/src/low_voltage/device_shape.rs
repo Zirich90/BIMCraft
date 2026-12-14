@@ -116,8 +116,31 @@ impl Family {
     pub fn device_body(&self, ty: &str) -> Option<&[Body]> {
         self.device_passports.get(ty).map(|p| p.body.as_slice()).filter(|b| !b.is_empty())
     }
+    /// ODS creates an empty family with three zero-default type lengths. Derive its
+    /// box on demand so old imports and subsequent dimension edits work alike.
+    pub fn effective_device_body(&self, ty: &str) -> Option<std::borrow::Cow<'_, [Body]>> {
+        if let Some(parts) = self.device_body(ty) {
+            return Some(std::borrow::Cow::Borrowed(parts));
+        }
+        if !self.forms.is_empty() || self.category != crate::family::Category::Furniture || self.parameters.len() != 3 {
+            return None;
+        }
+        let values = self.types.get(ty)?;
+        let keys = ["Width", "Depth", "Height"];
+        let params = &self.parameters;
+        if !params
+            .iter()
+            .all(|p| !p.instance && p.formula.is_none() && p.kind == crate::family::Kind::Length && p.value.as_f64() == Some(0.))
+            || !crate::language::Language::ALL.iter().any(|lang| params.iter().zip(keys).all(|(p, key)| p.name == lang.word(key)))
+        {
+            return None;
+        }
+        let length = |i: usize| values.get(&params[i].name)?.as_f64().filter(|n| (0.1..=MAX_COORD).contains(n));
+        let size = [length(0)?, length(1)?, length(2)?];
+        Some(std::borrow::Cow::Owned(vec![Body { center: [0., 0., size[2] / 2.], size, round: false }]))
+    }
     pub fn device_bounds(&self, ty: &str) -> Option<[P3; 2]> {
-        let parts = self.device_body(ty)?;
+        let parts = self.effective_device_body(ty)?;
         let mut bounds = parts[0].bounds();
         for p in &parts[1..] {
             let [a, b] = p.bounds();
@@ -129,7 +152,7 @@ impl Family {
         Some(bounds)
     }
     pub(crate) fn device_pieces(&self, ty: &str, base: Vec<Piece>) -> Vec<Piece> {
-        let Some(parts) = self.device_body(ty) else { return base };
+        let Some(parts) = self.effective_device_body(ty) else { return base };
         let material = base.first().map(|p| p.material.clone()).unwrap_or_default();
         parts.iter().filter_map(|b| b.piece(material.clone()).ok()).collect()
     }

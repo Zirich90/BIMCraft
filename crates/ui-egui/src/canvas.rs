@@ -3781,10 +3781,12 @@ impl BimApp {
             panel: None,
         };
         let z = m.elevation(level) + c.offset + m.component_contact_height(&c, face);
-        let probe = at - normal * 0.01;
-        let supported = walls::prisms(m, id, true)
-            .iter()
-            .any(|p| bimcraft_core::geom::contains(&p.ring, probe) && p.bottom.at(probe) <= z && z <= p.top.at(probe));
+        let tangent = normal.perp() * 0.001;
+        let a = at - tangent;
+        let b = at + tangent;
+        let supported =
+            bimcraft_core::view3d::Scene::wall_supports_segment(m, id, face, [a.0, a.1, z], [b.0, b.1, z], [normal.0, normal.1, 0.])
+                .unwrap_or(false);
         Some(if supported { Ok(c) } else { Err(bimcraft_i18n::msg!("No wall surface at this height")) })
     }
 
@@ -4962,6 +4964,23 @@ impl BimApp {
         // What a dimension or a tag made here says it is in: the plan view, when the plan on screen is one.
         let in_view = || m.plan_view(key).map(|_| m.guid(key));
         let sketched = |e: &Element| ghost(p, Place::at(origin), &render::sketch(m, *v, m.next_id, e), &[m.next_id], &|pt| pt);
+        let sketch_device = |c: Component| {
+            let catalogue_device = m
+                .families
+                .get(&c.family)
+                .is_some_and(|f| f.device_passports.contains_key(&c.type_name) || f.device_bounds(&c.type_name).is_some());
+            let at = c.at;
+            let drawing = render::sketch(m, *v, m.next_id, &Element::Component(c));
+            ghost(p, Place::at(origin), &drawing, &[m.next_id], &|pt| pt);
+            if self.interface == crate::settings::Interface::Engineer && catalogue_device {
+                let bounds = Rect::from_points(&drawing.prims.iter().flat_map(Prim::points).map(|(x, y)| pos2(x, y)).collect::<Vec<_>>());
+                if bounds.width().min(bounds.height()) < 6.0 {
+                    let center = sc.screen(at);
+                    p.circle(center, 7.0, canvas_pal().surface, stroke);
+                    p.circle_filled(center, 1.75, stroke.color);
+                }
+            }
+        };
         let ghost_of = |ids: &[Id], f: &dyn Fn(Pos2) -> Pos2| ghost(p, sc.place, sc.d, ids, f);
         let ghost = |f: &dyn Fn(Pos2) -> Pos2| ghost_of(&self.selection, f);
         let chain = match &self.tool {
@@ -5435,7 +5454,7 @@ impl BimApp {
                         }
                     };
                     let contact = sc.screen(c.at);
-                    sketched(&Element::Component(c));
+                    sketch_device(c);
                     p.circle_stroke(contact, 4., stroke);
                     return;
                 }
@@ -5467,9 +5486,8 @@ impl BimApp {
                         host: None,
                         panel: None,
                     };
-                    let e = Element::Component(c);
-                    sketched(&e);
-                    for (_, at, text, _) in standing_dimensions(p, m, v, &e) {
+                    sketch_device(c.clone());
+                    for (_, at, text, _) in standing_dimensions(p, m, v, &Element::Component(c)) {
                         tag(p, at, Align2::CENTER_CENTER, text);
                     }
                 }

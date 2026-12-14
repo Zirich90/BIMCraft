@@ -1996,6 +1996,22 @@ fn triangle_in_run(points: [P3; 3], run: crate::runs::Geom, axes: [P3; 3], lengt
 impl Scene {
     /// Continuous support of a contact line, including openings between its endpoints.
     pub fn supports_segment(&self, host: Id, face: &str, a: P3, b: P3, normal: P3) -> Result<bool, String> {
+        let face_tris =
+            self.tris.iter().zip(self.faces.iter()).filter(|(tri, named)| tri.owner == host && named.name() == face).map(|(tri, _)| tri.p);
+        Self::segment_covered(face_tris, a, b, normal)
+    }
+
+    /// Check the same named face as the scene, without constructing an entire 3D view.
+    pub fn wall_supports_segment(m: &Model, host: Id, face: &str, a: P3, b: P3, normal: P3) -> Result<bool, String> {
+        let Some(rule) = rule_of(m, host) else { return Ok(false) };
+        let mut tris = Vec::new();
+        for solid in wall_solids(m, host, None).into_iter().flat_map(|solid| layered(m, solid)) {
+            solid.tris(&mut tris);
+        }
+        Self::segment_covered(tris.into_iter().map(|tri| tri.p).filter(|p| rule.face(p) == face), a, b, normal)
+    }
+
+    fn segment_covered(tris: impl Iterator<Item = [P3; 3]>, a: P3, b: P3, normal: P3) -> Result<bool, String> {
         let delta = sub(b, a);
         let length = dot(delta, delta).sqrt();
         if !a.iter().chain(b.iter()).chain(normal.iter()).all(|v| v.is_finite() && v.abs() <= crate::model::MAX_COORD)
@@ -2011,11 +2027,11 @@ impl Scene {
             P2(dot(d, x), dot(d, y))
         };
         let mut spans = Vec::new();
-        for (tri, &named) in self.tris.iter().zip(self.faces.iter()) {
-            if tri.owner != host || named.name() != face || tri.p.iter().any(|p| dot(sub(*p, a), normal).abs() > 1e-6) {
+        for tri in tris {
+            if tri.iter().any(|p| dot(sub(*p, a), normal).abs() > 1e-6) {
                 continue;
             }
-            let mut triangle = tri.p.map(project);
+            let mut triangle = tri.map(project);
             let area = geom::area(&triangle);
             if area.abs() < 1e-12 {
                 continue;

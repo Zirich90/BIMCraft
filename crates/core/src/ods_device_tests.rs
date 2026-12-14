@@ -622,3 +622,41 @@ fn equipment_type_dimensions_update_every_instance_and_keep_identity() {
     let exported = ods::catalogue_rows(&s.model);
     assert_eq!(exported.iter().skip(1).find(|r| r[2] == "Fire Alarm Panel: 300 x 400").unwrap()[8], "Replacement panel");
 }
+
+#[test]
+fn ods_parametric_body_tracks_dimensions_without_a_family_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("devices.ods");
+    let mut s = Session::new();
+    let mut rows = ods::catalogue_rows(&s.model);
+    let mut row = vec![String::new(); rows[0].len()];
+    row[1] = "family-type".into();
+    row[2] = "Panels: R3".into();
+    row[3] = "200".into();
+    row[4] = "50".into();
+    row[9] = "RBZ-319538".into();
+    row[12] = "160".into();
+    rows.push(row.clone());
+    row[2] = "Panels: Incomplete".into();
+    row[12].clear();
+    rows.push(row);
+    std::fs::write(&path, ods::write(&rows).unwrap()).unwrap();
+    s.execute("catalogue_import", &json!({"path":path})).unwrap();
+    assert!(s.model.families["Panels"].device_bounds("Incomplete").is_none());
+    let id = s.execute("component", &json!({"family":"Panels","type":"R3","at":[0,0]})).unwrap()["id"].as_u64().unwrap();
+    let check = |s: &Session, half: f64| {
+        let Element::Component(c) = &s.model.elements[id] else { panic!() };
+        let pieces = s.model.component_local_pieces(c);
+        assert_eq!(pieces.len(), 1);
+        assert_eq!((pieces[0].bottom, pieces[0].top), (0., 160.));
+        assert_eq!(s.model.families["Panels"].device_bounds("R3"), Some([[-half, -25., 0.], [half, 25., 160.]]));
+    };
+    check(&s, 100.);
+    let mut rows = ods::catalogue_rows(&s.model);
+    rows.iter_mut().find(|r| r[2] == "Panels: R3").unwrap()[3] = "250".into();
+    std::fs::write(&path, ods::write(&rows).unwrap()).unwrap();
+    s.execute("catalogue_import", &json!({"path":path})).unwrap();
+    check(&s, 125.);
+    s.execute("undo", &json!({})).unwrap();
+    check(&s, 100.);
+}
