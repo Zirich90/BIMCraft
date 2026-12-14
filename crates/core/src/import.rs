@@ -405,6 +405,15 @@ fn outline(faces: &[Vec<P3>], on: Plane, up: bool) -> Option<geom::Region> {
     Some(geom::Region { outer: ring, holes })
 }
 
+/// Pick an interior room point even when the largest outer-ring triangle falls in a courtyard.
+fn space_point(region: &geom::Region) -> Option<P2> {
+    inside(&region.outer).filter(|p| region.contains(*p)).or_else(|| {
+        let mesh = crate::triangulation::constrained(&region.outer, &region.holes, &[], &[]).ok()?;
+        let [a, b, c] = *mesh.triangles.first()?;
+        Some((*mesh.points.get(a)? + *mesh.points.get(b)? + *mesh.points.get(c)?) * (1.0 / 3.0))
+    })
+}
+
 /// A slab's top, sloped or level: the plane of its largest face turned up, and its outline in
 /// plan and the holes in it; and how far its underside, the plane of its largest face turned down,
 /// lies below it, plumb.
@@ -961,14 +970,27 @@ impl<'a> Reader<'a> {
             "IFCFACE" | "IFCFACESURFACE" => {
                 let bounds: Vec<&Entity> = refs(a(0)).into_iter().filter_map(|b| self.get(b)).collect();
                 let outer = bounds.iter().find(|b| b.name == "IFCFACEOUTERBOUND").or(bounds.first());
-                if let Some(bound) = outer {
+                let ring = |bound: &Entity| {
                     let lp = self.at(bound.args.first());
                     let mut pts: Vec<P3> =
                         lp.map_or_else(Vec::new, |l| refs(l.args.first()).into_iter().filter_map(|p| self.point(Some(p))).collect());
                     if enumeration(bound.args.get(1)) == Some("F") {
                         pts.reverse();
                     }
-                    polygon(out, pts);
+                    pts
+                };
+                if let Some(&bound) = outer {
+                    let pts = ring(bound);
+                    if bounds.len() == 1 {
+                        polygon(out, pts);
+                    } else if let Some(&origin) = pts.first() {
+                        let frame = orthonormal(origin, [1.0, 0.0, 0.0], normal(&pts));
+                        let loops: Vec<_> = bounds.iter().map(|b| ring(b)).collect();
+                        match shapes::planar_face(frame, &loops) {
+                            Ok(triangles) => out.extend(triangles),
+                            Err(why) => self.give_up(why),
+                        }
+                    }
                 }
             }
             "IFCTRIANGULATEDFACESET" | "IFCTRIANGULATEDIRREGULARNETWORK" | "IFCPOLYGONALFACESET" => {
@@ -2956,7 +2978,9 @@ pub(crate) fn from_step(file: File, name: &str, seed: u64, budget: &Budget) -> R
             carrier: None,
             route: None,
             local_offset: 0.0,
+            plan_color: None,
             size_locked: false,
+            supports: None,
             compartments: Default::default(),
             compartment: String::new(),
             params: Default::default(),
@@ -3245,7 +3269,12 @@ pub(crate) fn from_step(file: File, name: &str, seed: u64, budget: &Budget) -> R
                 provision: None,
                 mount: None,
                 detector_space: None,
+                automatic_junction: false,
+                rack: None,
+                rack_rating: None,
+                patch_cord_mm: None,
                 connection_sides: Vec::new(),
+                systems: Vec::new(),
             };
             let cid = m.insert(Element::Component(c));
             from.insert(cid, who(id));
@@ -3785,8 +3814,8 @@ pub(crate) fn from_step(file: File, name: &str, seed: u64, budget: &Budget) -> R
         let Some(s) = e(id) else { continue };
         let faces = r.body(s);
         let floor = span(faces.iter().flatten().map(|p| p[2])).map(|(z0, _)| z0);
-        let footprint =
-            floor.and_then(|z0| outline(&faces, Plane::flat(z0), false)).and_then(|g| inside(&g.outer)).map(|p| r.flat([p.0, p.1, 0.0]));
+        let region = floor.and_then(|z0| outline(&faces, Plane::flat(z0), false));
+        let footprint = region.as_ref().and_then(space_point).map(|p| r.flat([p.0, p.1, 0.0]));
         let Some(point) = footprint.or_else(|| faces.is_empty().then(|| r.flat(r.frame(s).o))) else {
             leave(&mut skipped, &mut seen, id, "its footprint isn't one BIMCraft can read");
             continue;
@@ -3807,6 +3836,28 @@ pub(crate) fn from_step(file: File, name: &str, seed: u64, budget: &Budget) -> R
         };
         let level = level_for(id, floor.unwrap_or(0.0));
         let mut room = Room::new(level, micron(point), clip(&room_name), clip(&number));
+        if let (Some(mut region), Some(base)) = (region, floor) {
+            for ring in std::iter::once(&mut region.outer).chain(&mut region.holes) {
+                for q in ring {
+                    *q = micron(*q - r.shift);
+                }
+            }
+            if region.outer.len() + region.holes.iter().map(Vec::len).sum::<usize>() <= MAX_POINTS
+                && std::iter::once(&region.outer).chain(&region.holes).all(|ring| crate::model::boundary("IFC space", ring).is_ok())
+            {
+                // The authored space can span cubicles and room separators; its solid supplies the measured outline.
+                room.frozen = true;
+                room.kept = Some(crate::model::Kept { centre: Some(region.clone()), finish: Some(region) });
+            }
+            let upper: Vec<_> = faces.iter().filter(|face| normal(face)[2] > 0.2).collect();
+            if let Some(plane) = upper.first().and_then(|face| Plane::of(face))
+                && upper.iter().flat_map(|face| face.iter()).all(|p| (p[2] - plane.at(P2(p[0], p[1]))).abs() <= 0.5 && p[2] > base + TOL)
+            {
+                room.base_offset = base - elevation(level);
+                room.limit_offset = plane.at(room.point + r.shift) - elevation(level);
+                room.top_gradient = (plane.g.0.abs() + plane.g.1.abs() > 1e-9).then_some(plane.g);
+            }
+        }
         // Its colour on plans: the colour its body is styled in.
         // (A room type's, so a type of that colour.)
         if let Some(colour) = r.reps(s).into_iter().flat_map(|(_, items)| items).find_map(|item| colours.get(&item).copied()) {
@@ -4919,6 +4970,38 @@ ENDSEC;END-ISO-10303-21;",
         assert!(only(&past.model, "wire").is_empty());
         assert_eq!(past.skipped.len(), 1);
         assert!(past.skipped[0].contains("no body BIMCraft can read"), "{:?}", past.skipped);
+    }
+
+    #[test]
+    fn imported_space_keeps_its_authored_area_and_inclined_top_on_reexport() {
+        let bytes = b"ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCPROJECT('p',$,'Space test',$,$,$,$,$,#2);
+#4=IFCCARTESIANPOINT((0.,0.,0.));
+#5=IFCAXIS2PLACEMENT3D(#4,$,$);
+#6=IFCLOCALPLACEMENT($,#5);
+#7=IFCBUILDINGSTOREY('s',$,'Level',$,$,#6,$,$,.ELEMENT.,0.);
+#8=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4000.,0.,0.),(4000.,2000.,0.),(0.,2000.,0.),
+(0.,0.,6000.),(4000.,0.,6000.),(4000.,2000.,6100.),(0.,2000.,6100.)));
+#9=IFCTRIANGULATEDFACESET(#8,$,.T.,((1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),
+(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$);
+#10=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#9));
+#11=IFCPRODUCTDEFINITIONSHAPE($,$,(#10));
+#12=IFCSPACE('r',$,'01',$,$,#6,#11,'Gym',.ELEMENT.,.INTERNAL.,$);
+#13=IFCRELAGGREGATES('a',$,$,$,#7,(#12));
+ENDSEC;END-ISO-10303-21;";
+        let first = ifc(bytes, "space").unwrap().model;
+        let second = ifc(crate::ifc::export(&first).as_bytes(), "roundtrip").unwrap().model;
+        for model in [&first, &second] {
+            let rooms = only(model, "room");
+            let [Element::Room(room)] = rooms.as_slice() else { panic!("expected one room") };
+            let region = model.room_region_at(room, crate::model::RoomArea::Finish).unwrap();
+            assert!((region.area() - 8_000_000.0).abs() < 1.);
+            let plane = model.room_top_plane(room);
+            assert!((plane.at(P2(0., 0.)) - 6000.).abs() < 0.01);
+            assert!((plane.at(P2(0., 2000.)) - 6100.).abs() < 0.01);
+        }
     }
 
     #[test]

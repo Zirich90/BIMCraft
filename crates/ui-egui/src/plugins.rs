@@ -38,12 +38,45 @@ enum Asked {
 /// until it is closed. The title and the text are the plugin's own data, so they are not translated.
 pub(crate) struct PluginReport {
     title: String,
+    room: Option<String>,
     text: String,
     /// Copy was pressed: its button says so.
     copied: bool,
 }
 
+pub(crate) struct PluginInput {
+    form: Option<crate::plugin_form::Form>,
+    preview: bool,
+    id: String,
+    label: String,
+    text: String,
+}
+
+// smp-detectors 0.2.0 reports actual writes (zero in preview) and skips
+// rooms that already contain detectors. Never guess for other report formats.
+fn detector_preview_count(text: &str, room: u64) -> Option<usize> {
+    let line = text.strip_prefix(&format!("Помещение {room} · позиций "))?.strip_suffix(" · добавлено 0")?;
+    let (positions, existing) = line.split_once(" · было приборов ")?;
+    let positions = positions.parse::<usize>().ok()?;
+    Some(if existing.parse::<usize>().ok()? == 0 { positions } else { 0 })
+}
+
+#[test]
+fn detector_preview_count_requires_one_matching_room() {
+    let row = "Помещение 7 · позиций 3 · было приборов 0 · добавлено 0";
+    assert_eq!(detector_preview_count(row, 7), Some(3));
+    assert_eq!(detector_preview_count(&row.replace("приборов 0", "приборов 1"), 7), Some(0));
+    assert_eq!(detector_preview_count(row, 8), None);
+    assert_eq!(detector_preview_count(&format!("{row}\n{row}"), 7), None);
+    assert_eq!(detector_preview_count("Нет данных", 7), None);
+}
+
 impl BimApp {
+    pub(crate) fn plugin_modal_open(&self) -> bool {
+        self.plugin_report.is_some()
+            || self.plugin_input.as_ref().is_some_and(|input| !input.form.as_ref().is_some_and(|form| form.picking))
+    }
+
     /// Reads the plugin folder at `folder` on a thread of its own. The window comes up at once; the plugins are put in the
     /// session's registry in a frame or two. None: no folder, no plugins.
     pub fn load_plugins_soon(&mut self, folder: Option<PathBuf>) {
@@ -148,6 +181,15 @@ impl BimApp {
         tab.name.clone().unwrap_or_else(|| t("Plugins").to_string())
     }
 
+    pub(crate) fn plugin_actions(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.plugins.plugins.iter().filter(|p| p.status.is_loaded()).flat_map(|p| {
+            p.manifest
+                .functions
+                .iter()
+                .map(move |f| (bimcraft_plugin::command_id(&p.manifest.id, &f.id), format!("{} · {}", f.label, p.manifest.name)))
+        })
+    }
+
     /// A plugin tab's panels: each of its functions a button, which runs it with no parameters. A function that answers
     /// with a `report` has that text opened on screen under the button's label. The labels are the plugin's data, so
     /// they aren't translated.
@@ -169,7 +211,7 @@ impl BimApp {
     /// Keeps what a plugin's function asked the window to show, for
     /// [`plugin_report_window`](Self::plugin_report_window) to draw on the next frame.
     pub(crate) fn open_plugin_report(&mut self, title: String, text: &str) {
-        self.plugin_report = Some(PluginReport { title, text: text.to_string(), copied: false });
+        self.plugin_report = Some(PluginReport { title, room: None, text: text.to_string(), copied: false });
     }
 
     /// Runs a plugin's function as its ribbon button and Find do: one click, no parameters typed. A function whose
@@ -179,7 +221,7 @@ impl BimApp {
     /// A function that needs a file needs the permission too, so the check comes before the dialog: a plugin without it
     /// says what to do in the status bar and the system's dialog never opens.
     pub(crate) fn run_plugin_function(&mut self, id: &str, label: String, ctx: &Context) {
-        if let Some(field) = self.missing_path(id) {
+        if let Some((field, save)) = self.missing_path(id) {
             if let Some(name) = self.plugin_without_files(id) {
                 let text = self.file_access_ask(&name);
                 self.status = crate::Status { text, error: true };
@@ -187,19 +229,54 @@ impl BimApp {
             }
             let dialog = rfd::AsyncFileDialog::new().set_title(label.clone());
             self.plugin_pick = Some((id.to_string(), serde_json::Map::new()));
-            self.ask_file(ctx, dialog, false, move |app, path| {
+            self.ask_file(ctx, dialog, save, move |app, path| {
                 let Some((command, mut params)) = app.plugin_pick.take() else { return };
                 params.insert(field, serde_json::Value::String(path.to_string_lossy().into_owned()));
-                app.finish_plugin_function(&command, label, params);
+                app.start_plugin_input(&command, label, params);
             });
             return;
         }
-        self.finish_plugin_function(id, label, serde_json::Map::new());
+        self.start_plugin_input(id, label, serde_json::Map::new());
+    }
+
+    fn start_plugin_input(&mut self, id: &str, label: String, params: serde_json::Map<String, serde_json::Value>) {
+        let schema = self
+            .plugins
+            .plugins
+            .iter()
+            .flat_map(|p| p.manifest.functions.iter().map(move |f| (p, f)))
+            .find(|(p, f)| id == format!("plugin:{}:{}", p.manifest.id, f.id))
+            .map(|(_, f)| &f.params);
+        if let Some(schema) = schema
+            && let Some(mut example) = schema["examples"].get(0).filter(|v| v.is_object()).cloned()
+        {
+            if let Some(field) = schema["x-bimcraft-selection"].as_str() {
+                example[field] = serde_json::json!(self.selection);
+            }
+            if let Some(field) = schema["x-bimcraft-view"].as_str()
+                && let Some(id) = self.grid_view().or_else(|| self.active_3d())
+            {
+                example[field] = serde_json::json!([id]);
+            }
+            for (key, value) in &params {
+                example[key] = value.clone();
+            }
+            let preview = example["apply"] == false;
+            if preview && let Some(fields) = example.as_object_mut() {
+                fields.remove("apply");
+            }
+            if let Ok(text) = serde_json::to_string_pretty(&example) {
+                let form = (schema["x-bimcraft-form"] == true).then(|| crate::plugin_form::Form::new(example, schema));
+                self.plugin_input = Some(PluginInput { form, id: id.to_string(), label, text, preview });
+                return;
+            }
+        }
+        self.finish_plugin_function(id, label, params);
     }
 
     /// The plugin's name, when its function needs a file and the manifest asks for the `files` permission but the user
     /// hasn't allowed it: the call would be refused, and the file dialog must not open first.
-    fn plugin_without_files(&self, id: &str) -> Option<String> {
+    pub(crate) fn plugin_without_files(&self, id: &str) -> Option<String> {
         let (plugin, _) = id.strip_prefix("plugin:")?.split_once(':')?;
         let p = self.plugins.plugins.iter().find(|p| p.manifest.id == plugin)?;
         let asks = p.manifest.asks_for_files();
@@ -215,12 +292,13 @@ impl BimApp {
 
     /// Whether the function's manifest needs a file it wasn't given: a required `path` (or `file`) that a click on its
     /// button has no way to fill. It answers with that parameter's name.
-    fn missing_path(&self, id: &str) -> Option<String> {
+    pub(crate) fn missing_path(&self, id: &str) -> Option<(String, bool)> {
         let (plugin, function) = id.strip_prefix("plugin:")?.split_once(':')?;
         let p = self.plugins.plugins.iter().find(|p| p.manifest.id == plugin && p.status.is_loaded())?;
         let f = p.manifest.functions.iter().find(|f| f.id == function)?;
         let required = f.params.get("required")?.as_array()?;
-        ["path", "file"].into_iter().find(|key| required.iter().any(|r| r.as_str() == Some(key))).map(str::to_string)
+        let key = ["path", "file"].into_iter().find(|key| required.iter().any(|r| r.as_str() == Some(key)))?;
+        Some((key.to_string(), f.params["properties"][key]["format"].as_str() == Some("save-path")))
     }
 
     /// Runs the function with `params` and opens its `report`, as the button says what it found.
@@ -241,6 +319,10 @@ impl BimApp {
         let r = Modal::new(UiId::new("plugin-report"), report.title.clone()).width(680.0).show(ctx, |ui| {
             crate::popup::body(ui, |ui| {
                 ui.add_space(6.0);
+                if let Some(room) = &report.room {
+                    ui.add(Label::new(RichText::new(room).strong()).wrap());
+                    ui.separator();
+                }
                 for line in report.text.lines() {
                     if line.is_empty() {
                         ui.add_space(6.0);
@@ -266,6 +348,135 @@ impl BimApp {
         }
         if close || r.should_close() {
             self.plugin_report = None;
+        }
+    }
+
+    /// A manifest can supply an editable JSON example for a calculation. Submit explicitly.
+    pub(crate) fn plugin_input_window(&mut self, ctx: &Context) {
+        if self.plugin_report.is_some() {
+            return;
+        }
+        let Some(input) = self.plugin_input.as_mut() else { return };
+        if let Some(form) = &mut input.form
+            && form.picking
+        {
+            egui::Window::new(input.label.as_str()).id(UiId::new("plugin-pick-elements")).collapsible(false).resizable(false).show(
+                ctx,
+                |ui| {
+                    ui.label(format!("{} ({})", t("Select"), self.selection.len()));
+                    if ui.button(t("Done")).clicked() {
+                        if let Some(key) = form.schema["x-bimcraft-selection"].as_str() {
+                            form.values[key] = serde_json::json!(self.selection);
+                        }
+                        form.picking = false;
+                    }
+                    if ui.button(t("Cancel")).clicked() {
+                        form.picking = false;
+                    }
+                },
+            );
+            return;
+        }
+        let mut submit = None;
+        let mut cancel = false;
+        let window = Modal::new(UiId::new("plugin-input"), input.label.clone()).width(560.0).show(ctx, |ui| {
+            crate::popup::body(ui, |ui| {
+                if let Some(form) = &mut input.form {
+                    if form.raw {
+                        let parsed = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&input.text);
+                        if ui.add_enabled(parsed.is_ok(), egui::Button::new(t("Parameters"))).clicked()
+                            && let Ok(map) = parsed
+                        {
+                            form.values = serde_json::Value::Object(map);
+                            form.raw = false;
+                        }
+                    } else if ui.small_button("JSON").clicked()
+                        && let Ok(text) = serde_json::to_string_pretty(&form.values)
+                    {
+                        input.text = text;
+                        form.raw = true;
+                    }
+                }
+                if let Some(form) = &mut input.form
+                    && !form.raw
+                {
+                    form.draw(ui);
+                } else {
+                    ui.add(egui::TextEdit::multiline(&mut input.text).code_editor().desired_rows(12).desired_width(f32::INFINITY));
+                }
+            });
+            let params = match &input.form {
+                Some(form) if !form.raw => serde_json::from_value(form.values.clone()),
+                _ => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&input.text),
+            };
+            if let Err(err) = &params {
+                ui.label(err.to_string());
+            }
+            crate::popup::footer(ui, |ui| {
+                let actions = |ui: &mut egui::Ui| {
+                    cancel = ui.button(t("Cancel")).clicked();
+                    let preview = input.preview && ui.add_enabled(params.is_ok(), egui::Button::new(t("Preview"))).clicked();
+                    let apply = ui
+                        .add_enabled(params.is_ok(), egui::Button::new(t(if input.preview { msg!("Apply") } else { msg!("OK") })))
+                        .clicked();
+                    if (preview || apply)
+                        && let Ok(mut params) = params
+                    {
+                        if input.preview {
+                            params.insert("apply".into(), apply.into());
+                        }
+                        submit = Some((params, preview));
+                    }
+                };
+                if crate::style::dark_focus() && crate::lang::get() == crate::lang::Lang::Russian {
+                    ui.horizontal_wrapped(actions);
+                } else {
+                    actions(ui);
+                }
+            });
+        });
+        if let Some((params, preview)) = submit {
+            let id = input.id.clone();
+            let label = input.label.clone();
+            // Use the submitted selection, which can differ from the current selection after editing JSON.
+            let room = input.form.as_ref().and_then(|form| {
+                if !crate::style::dark_focus() || crate::lang::get() != crate::lang::Lang::Russian {
+                    return None;
+                }
+                let key = form.schema["x-bimcraft-selection"].as_str()?;
+                let [member] = params.get(key)?.as_array()?.as_slice() else { return None };
+                let room_id = member.as_u64()?;
+                let Some(bimcraft_core::model::Element::Room(r)) = self.session.model.elements.get(room_id) else { return None };
+                let stage = if preview { "Предпросмотр" } else { "Результат" };
+                let name = r.name.trim();
+                let mut caption = format!("{stage} · Помещение {}", r.number);
+                if !name.is_empty() {
+                    caption.push_str(" · ");
+                    caption.push_str(name);
+                }
+                Some((room_id, caption))
+            });
+            self.finish_plugin_function(&id, label, params);
+            if let Some(report) = &mut self.plugin_report {
+                report.room = room.map(|(room_id, mut caption)| {
+                    if preview
+                        && id == "plugin:smp-detectors:run"
+                        && self.interface == crate::Interface::Engineer
+                        && self.plugins.plugins.iter().any(|p| p.manifest.id == "smp-detectors" && p.manifest.version == "0.2.0")
+                        && let Some(count) = detector_preview_count(&report.text, room_id)
+                    {
+                        caption.push_str(&format!("\nК добавлению · {count} ИП"));
+                    }
+                    caption
+                });
+            }
+            if !preview && !self.status.error {
+                self.plugin_input = None;
+            }
+        } else if cancel || window.should_close() {
+            self.plugin_input = None;
+        } else if input.form.as_ref().is_some_and(|f| f.picking) {
+            self.set_tool(crate::Tool::Modify);
         }
     }
 

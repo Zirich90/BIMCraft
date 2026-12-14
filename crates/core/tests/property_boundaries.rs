@@ -8,22 +8,20 @@ mod tests {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
     }
 
-    // Bounds include the actual output strokes, not guessed name lengths or private layout state.
+    // Bounds include the actual output strokes and filled glyph contours, not guessed name lengths or private layout state.
     fn text_ink(d: &render::Drawing, id: u64) -> Vec<((f32, f32), f32)> {
         d.prims
             .iter()
             .zip(&d.owners)
             .zip(&d.parts)
-            .filter_map(|((p, owner), part)| {
-                if *owner == Some(id)
-                    && *part == render::Part::Text
-                    && let render::Prim::Line { pts, width, .. } = p
-                {
-                    return Some(pts.iter().map(|p| (*p, *width)).collect::<Vec<_>>());
-                }
-                None
+            .filter(|((_, owner), part)| **owner == Some(id) && **part == render::Part::Text)
+            .flat_map(|((p, _), _)| {
+                let width = match p {
+                    render::Prim::Line { width, .. } => *width,
+                    _ => 0.0,
+                };
+                p.points().into_iter().map(move |point| (point, width))
             })
-            .flatten()
             .collect()
     }
 

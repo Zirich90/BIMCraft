@@ -798,8 +798,9 @@ pub(crate) fn check_circuits(m: &Model) -> Result<(), String> {
     let mut owner: BTreeMap<Guid, Id> = BTreeMap::new();
     let mut numbers: BTreeMap<(Id, u32), Id> = BTreeMap::new();
     let mut poles_on: BTreeMap<Id, u32> = BTreeMap::new();
-    for (&id, e) in m.elements.iter() {
-        let Element::Circuit(c) = e else { continue };
+    let lookup = m.lookup();
+    for id in lookup.rare("circuit") {
+        let Some(Element::Circuit(c)) = m.elements.get(id) else { continue };
         let who = format!("circuit {id}");
         if c.name.chars().count() > MAX_TEXT {
             return Err(format!("{who}: its name is longer than {MAX_TEXT} characters"));

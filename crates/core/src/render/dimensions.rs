@@ -12,7 +12,15 @@ pub(super) fn dimension(d: &mut Drawing, m: &Model, dim: &Dimension) {
     if dim.alignment {
         return;
     }
-    let t = m.dimension_type(dim);
+    let mut t = m.dimension_type(dim);
+    if let Some(style) = &d.text_override
+        && matches!(dim.type_name.as_str(), crate::dims::DIAGONAL | crate::dims::ARROW)
+        && t.font == crate::text::ARIAL
+        && t.width_factor == 1.0
+    {
+        t.font.clone_from(&style.font);
+        t.width_factor = style.width_factor;
+    }
     let ink = Ink { mm: f64::from(d.k) / d.view.scale * sheet::DENSITY, color: Rgb(t.color[0], t.color[1], t.color[2]), t };
     match dim.kind {
         DimKind::Aligned | DimKind::Linear => aligned(d, m, dim, &ink),
@@ -88,7 +96,7 @@ impl Ink {
         if text.is_empty() {
             return;
         }
-        let tt = self.t.lettering();
+        let tt = d.annotation_type(self.t.lettering());
         let layout = crate::text::layout(&tt, text, &crate::text::styles(&tt, text, false, &[]));
         // Clockwise on screen, y down.
         // As it runs on screen; never right to left, upside down, which a turned view would make of some.
@@ -271,7 +279,7 @@ fn radial(d: &mut Drawing, m: &Model, dim: &Dimension, ink: &Ink, across: bool) 
         let along = if u.0 < -1e-9 { u * -1.0 } else { u };
         let up = along.perp();
         // Past its end, along it.
-        let tt = ink.t.lettering();
+        let tt = d.annotation_type(ink.t.lettering());
         let wide = crate::text::layout(&tt, label, &crate::text::styles(&tt, label, false, &[])).width * ink.mm;
         let at = end + u * (wide / 2.0 + ink.t.text_offset * ink.mm) - up * (ink.t.text_offset * ink.mm + ink.t.text_size * ink.mm / 2.0);
         ink.label(d, &m.dimension_extra(dim, 0), label, at, along, up);

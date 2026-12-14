@@ -240,8 +240,9 @@ fn it_goes_on_a_sheet_and_prints_with_it_a_space_struck_through_and_a_spare_grey
     make(&mut s, json!({"devices": [d[0]], "panel": b, "name": "Sala"}));
     make(&mut s, json!({"devices": [], "panel": b, "number": 2}));
     let v = view(&mut s, b, json!({"name": "QD-1", "notes": "Cabos em eletroduto"}));
-    run(&mut s, "sheet", json!({"name": "Quadros"}));
-    let vp = run(&mut s, "place", json!({"sheet": "A101", "view": "QD-1", "at": [200, 150]}))["id"].as_u64().unwrap();
+    // Leave room for the doubled schedule printed at the end of the test.
+    run(&mut s, "sheet", json!({"name": "Quadros", "size": "A1"}));
+    let vp = run(&mut s, "place", json!({"sheet": "A101", "view": "QD-1", "at": [420, 297]}))["id"].as_u64().unwrap();
     let sheet = s.model.elements.iter().find_map(|(i, e)| matches!(e, Element::Sheet(_)).then_some(*i)).unwrap();
     let (frame, (ox, oy)) = crate::sheet::frame(&s.model, vp).unwrap();
     assert!(frame.width > 300 && frame.height > 300, "its tables make its size: {frame:?}");

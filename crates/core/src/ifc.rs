@@ -933,6 +933,28 @@ impl Step {
         self.shell(&b, &t)
     }
 
+    fn room_prism(&mut self, region: &geom::Region, bottom: walls::Plane, top: walls::Plane, base: f64) -> u64 {
+        if region.holes.is_empty() {
+            return self.prism(&region.outer, &bottom, &top, base);
+        }
+        let mut vertices = Vec::new();
+        let mut faces = vec![Vec::new(), Vec::new()];
+        for ring in std::iter::once(&region.outer).chain(&region.holes) {
+            let start = vertices.len();
+            let n = ring.len();
+            vertices.extend(bottom.lift(ring));
+            vertices.extend(top.lift(ring));
+            faces[0].push((start..start + n).rev().collect());
+            faces[1].push((start + n..start + 2 * n).collect());
+            for i in 0..n {
+                let a = start + i;
+                let b = start + (i + 1) % n;
+                faces.push(vec![vec![a, b, b + n, a + n]]);
+            }
+        }
+        self.polyhedron(&(vertices, faces), base)
+    }
+
     /// Landings: each a slab from `base` up to its top, placed in `at`.
     fn landings(&mut self, l: &stairs::Layout, at: u64, base: f64, id: Id) -> Vec<u64> {
         l.pads
@@ -1600,6 +1622,17 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
                 // As tall as its upper limit and offsets make it, from its base offset; in its colour on plans, if it has one.
                 let height = m.room_height(r);
                 let shape = match rooms.region(r) {
+                    Some(region) if r.top_gradient.is_some() => {
+                        let top = m.room_top_plane(r);
+                        let base = m.elevation(r.level);
+                        let bottom = walls::Plane::flat(base + r.base_offset);
+                        let shell = w.room_prism(&region, bottom, top, base);
+                        if let Some(colour) = m.room_colour(r) {
+                            let style = w.surface_style("$", colour, "$");
+                            w.add(format!("IFCSTYLEDITEM(#{shell},(#{style}),$)"));
+                        }
+                        format!("#{}", w.solid(&[shell], &[]))
+                    }
                     Some(region) => {
                         let profile = w.profile(&region.outer, &region.holes);
                         let style = m.room_colour(r).map(|c| w.surface_style("$", c, "$"));
@@ -1621,8 +1654,8 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
                         ("NetPerimeter", "LENGTH", net.perimeter()),
                         ("GrossFloorArea", "AREA", gross.area() / 1e6),
                         ("NetFloorArea", "AREA", net.area() / 1e6),
-                        ("GrossVolume", "VOLUME", gross.area() * height / 1e9),
-                        ("NetVolume", "VOLUME", net.area() * height / 1e9),
+                        ("GrossVolume", "VOLUME", m.room_volume(r, &gross) / 1e9),
+                        ("NetVolume", "VOLUME", m.room_volume(r, &net) / 1e9),
                     ];
                     w.quantities(ent, "Qto_SpaceBaseQuantities", &values, id);
                 }

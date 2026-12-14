@@ -37,6 +37,7 @@ pub(crate) struct Seen {
 }
 
 thread_local! {
+    static FOCUS_PANELS: Cell<bool> = const { Cell::new(false) };
     /// Whether the tools drawn now are a panel's list: rows of an icon and its name, not the ribbon's buttons.
     static LISTING: Cell<bool> = const { Cell::new(false) };
     /// Whether the rows drawn now are BIMCraft's Tools palette, each panel's under its name ([`rows`]).
@@ -104,6 +105,34 @@ pub(crate) fn menu_rows(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// What the tools drawn this frame leave out (the user's hidden tools, the project's scale), and whether Edit Tools is on.
 pub(crate) fn tool_rules(hidden: std::collections::BTreeSet<String>, scale: Scale, editing: bool) {
     TOOL_RULES.with(|r| *r.borrow_mut() = (hidden, scale, editing));
+}
+
+pub(crate) fn in_focus_panels(draw: impl FnOnce()) {
+    FOCUS_PANELS.with(|focus| {
+        let saved = focus.replace(true);
+        draw();
+        focus.set(saved);
+    });
+}
+
+/// Render command groups in place in Focus, using the same actions as the ribbon menus.
+pub(crate) fn command_group<R>(ui: &mut Ui, title: impl AsRef<str>, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let title = title.as_ref();
+    if FOCUS_PANELS.with(Cell::get) && !egui::containers::menu::is_in_menu(ui) {
+        let group = ui.collapsing(title, contents);
+        egui::InnerResponse::new(group.body_returned, group.header_response)
+    } else {
+        ui.menu_button(title, contents)
+    }
+}
+
+/// The complete Focus palette also lists tools omitted by the user's compact palette.
+pub(crate) fn with_all_tools(draw: impl FnOnce()) {
+    TOOL_RULES.with(|rules| {
+        let saved = rules.replace((Default::default(), Scale::Team, false));
+        draw();
+        rules.replace(saved);
+    });
 }
 
 /// Whether Edit Tools is on, for a tool of a tab being drawn: every one is a box to tick, what it shows.
@@ -350,7 +379,20 @@ fn open_if_asked(ui: &Ui, r: &Response) {
 /// is not known until the next). egui keeps one popup open: a popup of the row's own would close the list that holds the row, and
 /// with it itself, so in a list the choices are a submenu of it. A tool the panel has handed over or folded has no button on the
 /// ribbon to hang them from: a request to open them opens the panel's list, where its row is.
-pub(crate) fn choices(ui: &Ui, r: &Response, open: bool, content: impl FnOnce(&mut Ui)) -> bool {
+pub(crate) fn choices(ui: &mut Ui, r: &Response, open: bool, content: impl FnOnce(&mut Ui)) -> bool {
+    if FOCUS_PANELS.with(Cell::get) && in_palette() {
+        let id = r.id.with("focus-choices");
+        let expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let expanded = r.enabled() && (open || if r.clicked() { !expanded } else { expanded });
+        ui.data_mut(|d| d.insert_temp(id, expanded));
+        if expanded {
+            let body = ui.scope_builder(egui::UiBuilder::new().id_salt(id).closable(), |ui| ui.vertical(content));
+            if body.response.should_close() {
+                ui.data_mut(|d| d.remove::<bool>(id));
+            }
+        }
+        return open && expanded;
+    }
     // The Tools palette is in no popup: there a row's choices are a menu of its own, as a ribbon button's are.
     if listing() && !in_palette() {
         egui::containers::menu::SubMenu::new().show(ui, r, content);

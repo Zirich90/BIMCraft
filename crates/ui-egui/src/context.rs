@@ -11,6 +11,34 @@ use egui::{Button, Response};
 use crate::lang::t;
 use crate::{BimApp, Sheet, Tool};
 
+type CarrierPreview<T = serde_json::Value> = Option<(T, Result<crate::low_voltage_ui::impact::Impact, String>)>;
+
+pub(crate) struct WireInTray {
+    carrier: bimcraft_core::model::Guid,
+    entry: String,
+    exit: String,
+    compartment: String,
+    system: Option<bimcraft_core::low_voltage::systems::System>,
+    continue_at_entry: bool,
+    incoming: Option<bimcraft_core::model::Guid>,
+    picking: bool,
+    picked_entry: Option<f64>,
+    selection: Vec<bimcraft_core::model::Id>,
+    revision: bimcraft_core::model::Guid,
+    preview: CarrierPreview,
+    refreshed: bool,
+    error: String,
+}
+
+fn wire_span(model: &bimcraft_core::model::Model, dialog: &WireInTray, length: f64) -> Option<(f64, f64)> {
+    let parse = |text: &str| {
+        crate::engineer::parse_length(model, text).filter(|value| *value >= 0.0 && *value <= length + 0.0005).map(|value| value.min(length))
+    };
+    let entry = parse(&dialog.entry)?;
+    let exit = if dialog.exit.trim().is_empty() { length } else { parse(&dialog.exit)? };
+    ((entry - exit).abs() > bimcraft_core::model::TOL).then_some((entry, exit))
+}
+
 pub(crate) struct WireConnectionDialog {
     wire: bimcraft_core::model::Guid,
     device: bimcraft_core::model::Guid,
@@ -28,7 +56,13 @@ pub(crate) struct WireConnectionDialog {
 pub(crate) struct CarrierAttachmentDialog {
     carrier: bimcraft_core::model::Guid,
     wires: Vec<bimcraft_core::model::Guid>,
-    selected: Option<bimcraft_core::model::Guid>,
+    selected: std::collections::BTreeSet<bimcraft_core::model::Guid>,
+    selection: Vec<bimcraft_core::model::Id>,
+    revision: bimcraft_core::model::Guid,
+    compartments: std::collections::BTreeMap<bimcraft_core::model::Guid, String>,
+    preview: CarrierPreview<Vec<(&'static str, serde_json::Value)>>,
+    refreshed: bool,
+    error: String,
 }
 
 pub(crate) struct CarrierFromWireDialog {
@@ -41,6 +75,10 @@ pub(crate) struct CarrierFromWireDialog {
 /// What an item of the menu does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
+    SelectWireRoute,
+    TraceSks,
+    PreviewRouteCarriers,
+    ConnectWireTee,
     AddRoutePoint,
     Move,
     MountToSurface,
@@ -69,6 +107,7 @@ pub(crate) enum Action {
     ReloadCad,
     CreateCarrierFromWire,
     ConnectEquipmentToWire,
+    DrawWireInCarrier,
     AttachExistingWire,
     /// The camera selected in a plan: open its 3D view.
     OpenView,
@@ -88,6 +127,10 @@ impl Action {
     /// Its label, in English: the menu translates it.
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Action::ConnectWireTee => msg!("Connect First Cable to Second (Tee)"),
+            Action::PreviewRouteCarriers => msg!("Preview Carriers for Entire Route"),
+            Action::SelectWireRoute => msg!("Select Entire Cable Route"),
+            Action::TraceSks => msg!("Trace Structured Cabling"),
             Action::AddRoutePoint => msg!("Add Route Point"),
             Action::Move => "Move",
             Action::Cancel => "Cancel",
@@ -110,6 +153,7 @@ impl Action {
             Action::MountToSurface => msg!("Mount to Surface"),
             Action::CreateCarrierFromWire => msg!("Create Carrier from Wire"),
             Action::ConnectEquipmentToWire => msg!("Connect Equipment to Wire"),
+            Action::DrawWireInCarrier => msg!("Draw Cable in Carrier"),
             Action::AttachExistingWire => msg!("Attach Existing Wire"),
             Action::OpenView => msg!("Open Camera View"),
             Action::WorkPlane => msg!("Set Work Plane…"),
@@ -197,7 +241,23 @@ impl BimApp {
                 groups.push(vec![Item::new(Action::Move, true)]);
             }
             let m = &self.session.model;
+            if let Some(&first) = self.selection.first()
+                && self
+                    .selection
+                    .iter()
+                    .all(|&id| matches!(m.elements.get(id),Some(bimcraft_core::model::Element::Wire(w)) if w.feeder.is_none()))
+            {
+                let head = bimcraft_core::low_voltage::route_head(m, m.guid(first));
+                if self.selection.iter().all(|&id| bimcraft_core::low_voltage::route_head(m, m.guid(id)) == head) {
+                    groups.push(vec![Item::new(Action::PreviewRouteCarriers, true)]);
+                } else if self.selection.len() == 2 {
+                    groups.push(vec![Item::new(Action::ConnectWireTee, true)]);
+                }
+            }
             if let [id] = self.selection.as_slice() {
+                if matches!(self.sheet, Sheet::Plan(_) | Sheet::Ceiling(_)) && bimcraft_core::low_voltage::sks::device(m, *id).is_some() {
+                    groups.push(vec![Item::new(Action::TraceSks, true)]);
+                }
                 if matches!(self.sheet, Sheet::Plan(_) | Sheet::Ceiling(_) | Sheet::View3D)
                     && matches!(
                         m.elements.get(*id),
@@ -210,10 +270,16 @@ impl BimApp {
                     groups.push(vec![Item::new(Action::MountToSurface, true)]);
                 }
                 if let Some(bimcraft_core::model::Element::Wire(wire)) = m.elements.get(*id) {
+                    if wire.route.is_some() {
+                        groups.push(vec![Item::new(Action::SelectWireRoute, true)]);
+                    }
                     groups.push(vec![Item::new(Action::CreateCarrierFromWire, wire.carrier.is_none() && wire.feeder.is_none())]);
                 }
                 if matches!(m.elements.get(*id), Some(bimcraft_core::model::Element::CableCarrier(_))) {
-                    groups.push(vec![Item::new(Action::AttachExistingWire, m.carrier_wire_candidates(*id).is_ok_and(|v| !v.is_empty()))]);
+                    groups.push(vec![
+                        Item::new(Action::DrawWireInCarrier, true),
+                        Item::new(Action::AttachExistingWire, m.carrier_wire_candidates(*id).is_ok_and(|v| !v.is_empty())),
+                    ]);
                 }
             }
             // A camera picked in a plan: open its 3D view, or delete it.
@@ -294,6 +360,25 @@ impl BimApp {
     /// Do what `action` says.
     pub(crate) fn act(&mut self, action: Action) {
         match action {
+            Action::ConnectWireTee => {
+                if let [branch, main] = self.selection.as_slice() {
+                    self.run("wire_tee", serde_json::json!({"branch":branch,"main":main}));
+                }
+            }
+            Action::PreviewRouteCarriers => {
+                if let Some(&id) = self.selection.first() {
+                    self.open_route_carriers(id);
+                }
+            }
+            Action::SelectWireRoute => {
+                if let [id] = self.selection.as_slice() {
+                    let model = &self.session.model;
+                    let head = bimcraft_core::low_voltage::route_head(model, model.guid(*id));
+                    self.selection =
+                        bimcraft_core::low_voltage::route_members(model, head).into_iter().filter_map(|g| model.elements.id(g)).collect();
+                }
+            }
+            Action::TraceSks => self.trace_selected_sks(),
             Action::AddRoutePoint => self.set_tool(Tool::Split),
             Action::Move => self.set_tool(Tool::Move(None)),
             Action::Cancel => self.escape(),
@@ -316,6 +401,26 @@ impl BimApp {
             Action::CreateGroup => self.create_group(),
             Action::Ungroup => self.ungroup(),
             Action::Delete => self.delete(),
+            Action::DrawWireInCarrier => {
+                if let [id] = self.selection.as_slice() {
+                    self.wire_in_tray = Some(WireInTray {
+                        carrier: self.session.model.guid(*id),
+                        entry: "0".into(),
+                        exit: String::new(),
+                        compartment: String::new(),
+                        system: self.wire_system,
+                        continue_at_entry: false,
+                        incoming: None,
+                        picking: false,
+                        picked_entry: None,
+                        selection: self.selection.clone(),
+                        revision: self.session.revision(),
+                        preview: None,
+                        refreshed: false,
+                        error: String::new(),
+                    });
+                }
+            }
             Action::AttachExistingWire => {
                 if let [id] = self.selection.as_slice() {
                     self.offer_carrier_attachment(*id);
@@ -725,6 +830,344 @@ impl BimApp {
         }
     }
 
+    pub(crate) fn picking_tray_span(&self) -> bool {
+        self.wire_in_tray.as_ref().is_some_and(|dialog| dialog.picking)
+    }
+
+    pub(crate) fn cancel_tray_span_pick(&mut self) -> bool {
+        let Some(dialog) = self.wire_in_tray.as_mut().filter(|dialog| dialog.picking) else { return false };
+        dialog.picking = false;
+        dialog.picked_entry = None;
+        true
+    }
+
+    pub(crate) fn tray_span_on_plan(
+        &mut self,
+        level: bimcraft_core::model::Guid,
+        view: bimcraft_core::render::View,
+        origin: egui::Pos2,
+        pointer: Option<(f32, f32)>,
+        click: Option<(f32, f32)>,
+        painter: &egui::Painter,
+    ) {
+        use bimcraft_core::{geom::P2, model::Element};
+        let Some(dialog) = self.wire_in_tray.as_mut() else { return };
+        let model = &self.session.model;
+        let Some(element @ Element::CableCarrier(host)) = model.elements.get(dialog.carrier) else { return };
+        let Some(axis) = model.run_geom(element).filter(|_| host.level == level) else { return };
+        let lateral = axis.frame().1;
+        let offset = host.compartments.get(&dialog.compartment).map_or(0.0, |part| part.offset);
+        let a = P2(axis.a[0] + offset * lateral[0], axis.a[1] + offset * lateral[1]);
+        let delta = P2(axis.b[0] - axis.a[0], axis.b[1] - axis.a[1]);
+        let length = axis.length();
+        let screen = |distance: f64| {
+            let (x, y) = view.px(a + delta * (distance / length));
+            origin + egui::vec2(x, y)
+        };
+        let station = |pixel| {
+            let point = view.mm(pixel);
+            let squared = delta.dot(delta);
+            if squared * view.scale * view.scale < 1.0 {
+                return None;
+            }
+            let fraction = ((point - a).dot(delta) / squared).clamp(0.0, 1.0);
+            let reach = crate::canvas::SNAP / view.scale;
+            let projected = a + delta * fraction;
+            if point.dist(projected) > reach {
+                return None;
+            }
+            if dialog.continue_at_entry && dialog.picked_entry.is_none() {
+                use bimcraft_core::model::TOL;
+                let start_z = axis.a[2] + offset * lateral[2];
+                let rise = axis.b[2] - axis.a[2];
+                let nearest = model
+                    .elements
+                    .values()
+                    .filter_map(|element| {
+                        let Element::Wire(wire) = element else { return None };
+                        if wire.level != level || wire.feeder.is_some() || wire.end.dist(point) > reach {
+                            return None;
+                        }
+                        let t = ((wire.end - a).dot(delta) / squared).clamp(0.0, 1.0);
+                        let z = model.elevation(level) + wire.end_offset.unwrap_or(wire.offset);
+                        if wire.end.dist(a + delta * t) > TOL || (z - start_z - rise * t).abs() > TOL {
+                            return None;
+                        }
+                        Some((wire.end.dist(point), t * length))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, distance)) = nearest {
+                    return Some(distance);
+                }
+            }
+            if projected.dist(a) <= reach {
+                return Some(0.0);
+            }
+            if projected.dist(a + delta) <= reach {
+                return Some(length);
+            }
+            Some(fraction * length)
+        };
+        let ink = egui::Color32::from_rgb(0, 129, 160);
+        if dialog.picking {
+            painter.line_segment([screen(0.0), screen(length)], egui::Stroke::new(2.0, ink.gamma_multiply(0.65)));
+            let prompt = if dialog.picked_entry.is_some() {
+                msg!("Click the cable exit on the tray")
+            } else {
+                msg!("Click the cable entry on the tray")
+            };
+            painter.text(
+                painter.clip_rect().center_top() + egui::vec2(0.0, 40.0),
+                egui::Align2::CENTER_TOP,
+                t(prompt),
+                egui::FontId::proportional(16.0),
+                ink,
+            );
+        }
+        let endpoints = if dialog.picking {
+            if let Some(station) = click.and_then(station) {
+                match dialog.picked_entry {
+                    Some(entry) if (station - entry).abs() > bimcraft_core::model::TOL => {
+                        dialog.entry = format!("{entry:.3} mm");
+                        dialog.exit = if station == length { String::new() } else { format!("{station:.3} mm") };
+                        dialog.picking = false;
+                        dialog.picked_entry = None;
+                        dialog.error.clear();
+                        Some((entry, station))
+                    }
+                    None => {
+                        dialog.picked_entry = Some(station);
+                        Some((station, station))
+                    }
+                    _ => None,
+                }
+            } else {
+                pointer
+                    .and_then(station)
+                    .map(|at| (dialog.picked_entry.unwrap_or(at), at))
+                    .or_else(|| dialog.picked_entry.map(|entry| (entry, entry)))
+            }
+        } else {
+            wire_span(model, dialog, length)
+        };
+        if let Some((entry, exit)) = endpoints {
+            let (start, end) = (screen(entry), screen(exit));
+            painter.line_segment([start, end], egui::Stroke::new(4.0, ink));
+            painter.circle_filled(start, 5.0, ink);
+            if start.distance(end) > 1.0 {
+                painter.circle_stroke(end, 6.0, egui::Stroke::new(2.0, ink));
+                painter.text(
+                    start.lerp(end, 0.5) - egui::vec2(0.0, 10.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    model.units.with_unit((entry - exit).abs()),
+                    egui::FontId::proportional(14.0),
+                    ink,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn wire_in_tray_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.wire_in_tray.take() else { return };
+        use crate::low_voltage_ui::impact::{self, Impact};
+        if dialog.selection != self.selection {
+            return;
+        }
+        let revision = self.session.revision();
+        let changed = revision != dialog.revision;
+        if changed {
+            dialog.revision = revision;
+            dialog.preview = None;
+            dialog.error.clear();
+            dialog.refreshed = true;
+            ctx.request_repaint();
+        }
+        let model = self.session.model.clone();
+        let Some(element @ bimcraft_core::model::Element::CableCarrier(host)) = model.elements.get(dialog.carrier) else { return };
+        let Some(axis) = model.run_geom(element) else { return };
+        if dialog.picking {
+            self.wire_in_tray = Some(dialog);
+            return;
+        }
+        let plan_picking = matches!(self.sheet, Sheet::Plan(key) | Sheet::Ceiling(key) if {
+            model.guid(model.plan_level(key).unwrap_or(key)) == host.level
+                && (axis.a[0] != axis.b[0] || axis.a[1] != axis.b[1])
+        });
+        let mut request = None;
+        let mut cancel = false;
+        let window = crate::popup::Modal::new(egui::Id::new("wire-in-carrier"), t(msg!("Draw Cable in Carrier"))).width(410.0);
+        let response = window.show(ctx, |ui| {
+            ui.label(format!("{} · {}", t(&host.type_name), crate::engineer::display_length(&model, axis.length())));
+            for (caption, field) in
+                [(msg!("Entry from carrier start"), &mut dialog.entry), (msg!("Exit from carrier start"), &mut dialog.exit)]
+            {
+                ui.horizontal(|ui| {
+                    let label = ui.label(t(caption));
+                    ui.add(egui::TextEdit::singleline(field).hint_text(crate::engineer::display_length(&model, axis.length())))
+                        .labelled_by(label.id);
+                });
+            }
+            if !host.compartments.is_empty() {
+                egui::ComboBox::from_label(t(msg!("Compartment"))).selected_text(&dialog.compartment).show_ui(ui, |ui| {
+                    for name in host.compartments.keys() {
+                        ui.selectable_value(&mut dialog.compartment, name.clone(), name);
+                    }
+                });
+            }
+            ui.checkbox(&mut dialog.continue_at_entry, t(msg!("Continue the cable ending at entry")));
+            if self.interface == crate::settings::Interface::Engineer && !dialog.continue_at_entry {
+                ui.horizontal(|ui| {
+                    ui.label(t(msg!("System")));
+                    if host.system.is_empty() {
+                        crate::low_voltage_ui::system_combo(ui, "tray-wire-system", &mut dialog.system, msg!("No system"));
+                    } else {
+                        ui.label(crate::engineer::carriers::system(&host.system));
+                        dialog.system = None;
+                    }
+                });
+            }
+            let compartment_ready = host.compartments.is_empty() || !dialog.compartment.is_empty();
+            if plan_picking && ui.add_enabled(compartment_ready, Button::new(t(msg!("Pick Entry and Exit on Plan")))).clicked() {
+                dialog.picking = true;
+                dialog.picked_entry = None;
+            }
+            let mut incoming = None;
+            let distances = wire_span(&model, &dialog, axis.length());
+            if let Some((entry, exit)) = distances {
+                ui.label(crate::lang::tf(msg!("Length in carrier: {}"), &[&crate::engineer::display_length(&model, (exit - entry).abs())]));
+                if dialog.continue_at_entry {
+                    use bimcraft_core::{
+                        geom::P2,
+                        view3d::{add, mul, sub},
+                    };
+                    let lateral = host.compartments.get(&dialog.compartment).map_or(0.0, |part| part.offset);
+                    let point = add(add(axis.a, mul(sub(axis.b, axis.a), entry / axis.length())), mul(axis.frame().1, lateral));
+                    use bimcraft_core::low_voltage::{route_head, wire_ends_at};
+                    let ends = wire_ends_at(&model, host.level, P2(point[0], point[1]), point[2]);
+                    let mut counts = std::collections::BTreeMap::new();
+                    for id in &ends {
+                        *counts.entry(route_head(&model, model.guid(*id))).or_insert(0) += 1;
+                    }
+                    let choices: Vec<_> = ends
+                        .into_iter()
+                        .filter_map(|id| {
+                            let wire = model.elements.get(id)?.run()?;
+                            let guid = model.guid(id);
+                            let head = route_head(&model, guid);
+                            if counts.get(&head) != Some(&1)
+                                || (!host.system.is_empty() && !wire.system.is_empty() && host.system != wire.system)
+                            {
+                                return None;
+                            }
+                            let mark = model.elements.get(head).and_then(|element| element.run()).and_then(|head| {
+                                ["Марка", "Mark"]
+                                    .iter()
+                                    .find_map(|key| head.params.get(*key)?.as_str().filter(|mark| !mark.trim().is_empty()))
+                            });
+                            Some((guid, id, format!("{} · {}", mark.unwrap_or(t(msg!("No cable mark"))), wire.type_name)))
+                        })
+                        .collect();
+
+                    match choices.as_slice() {
+                        [] => {
+                            dialog.incoming = None;
+                            ui.label(t(msg!("Choose an entry with a compatible free cable end.")));
+                        }
+                        [(guid, _, label)] => {
+                            incoming = Some(*guid);
+                            dialog.incoming = incoming;
+                            ui.label(label);
+                        }
+                        _ => {
+                            if !choices.iter().any(|(guid, ..)| dialog.incoming == Some(*guid)) {
+                                dialog.incoming = None;
+                            }
+                            ui.label(t(msg!("Select the cable to continue")));
+                            egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                for (guid, id, label) in choices {
+                                    ui.radio_value(&mut dialog.incoming, Some(guid), format!("{label} · #{id}"));
+                                }
+                            });
+                            incoming = dialog.incoming;
+                        }
+                    }
+                }
+            }
+            let candidate =
+                distances.filter(|_| compartment_ready && (!dialog.continue_at_entry || incoming.is_some())).map(|(entry, exit)| {
+                    let mut params =
+                        serde_json::json!({"in_carrier":dialog.carrier, "entry":entry, "exit":exit, "compartment":dialog.compartment});
+                    if let Some(guid) = incoming {
+                        params["route"] = serde_json::json!(guid);
+                        params
+                    } else {
+                        let mut request = self.typed("wire", params);
+                        if let Some(map) = request.as_object_mut() {
+                            map.remove("system");
+                            if let Some(system) = dialog.system {
+                                map.insert("system".into(), serde_json::json!(system.code()));
+                            }
+                        }
+                        request
+                    }
+                });
+            if let Some(params) = &candidate {
+                if dialog.preview.as_ref().is_none_or(|(prior, _)| prior != params) {
+                    let report = self.preview_command("wire", params).map(|(after, result)| {
+                        let mut impact = Impact::default();
+                        impact.length(msg!("Length in carrier"), Some(0.), impact::length(&after, impact::ids(&result), false));
+                        if let Some(id) = model.elements.id(dialog.carrier) {
+                            impact.carrier(id, &model, &after);
+                        }
+                        impact
+                    });
+                    dialog.preview = Some((params.clone(), report));
+                    dialog.error.clear();
+                }
+            } else {
+                dialog.preview = None;
+            }
+            if dialog.refreshed {
+                ui.weak(t(msg!("The project changed. Review the updated preview.")));
+            }
+            if let Some((_, preview)) = &dialog.preview {
+                match preview {
+                    Ok(report) => report.show(ui),
+                    Err(error) => {
+                        impact::heading(ui);
+                        impact::blocked(ui, error);
+                    }
+                }
+            }
+            if !dialog.error.is_empty() {
+                impact::blocked(ui, &dialog.error);
+            }
+            ui.horizontal(|ui| {
+                let ready = !changed && !dialog.picking && matches!(&dialog.preview, Some((_, Ok(_))));
+                if ui.add_enabled(ready, Button::new(t(msg!("Place Cable")))).clicked() {
+                    request = candidate;
+                }
+                cancel = ui.button(t("Cancel")).clicked();
+            });
+        });
+        if let Some(request) = request {
+            match self.exec("wire", &request) {
+                Ok(result) => {
+                    if self.interface == crate::settings::Interface::Engineer
+                        && let Some(id) = result["ids"][0].as_u64()
+                    {
+                        self.selection = vec![id];
+                    }
+                    return;
+                }
+                Err(error) => dialog.error = error,
+            }
+        }
+        if !cancel && !response.should_close() {
+            self.wire_in_tray = Some(dialog);
+        }
+    }
+
     pub(crate) fn offer_carrier_attachment(&mut self, carrier: bimcraft_core::model::Id) {
         let m = &self.session.model;
         if let Ok(wires) = m.carrier_wire_candidates(carrier)
@@ -733,40 +1176,187 @@ impl BimApp {
             self.carrier_attachment = Some(CarrierAttachmentDialog {
                 carrier: m.guid(carrier),
                 wires: wires.into_iter().map(|id| m.guid(id)).collect(),
-                selected: None,
+                selected: Default::default(),
+                compartments: Default::default(),
+                selection: self.selection.clone(),
+                revision: self.session.revision(),
+                preview: None,
+                refreshed: false,
+                error: String::new(),
             });
         }
     }
 
     pub(crate) fn carrier_attachment_window(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.carrier_attachment.take() else { return };
+        use crate::low_voltage_ui::impact::{self, Impact};
+        if self.selection != dialog.selection {
+            return;
+        }
+        let Some(carrier) = self.session.model.elements.id(dialog.carrier) else { return };
+        let revision = self.session.revision();
+        let changed = revision != dialog.revision;
+        if changed {
+            dialog.revision = revision;
+            let Ok(wires) = self.session.model.carrier_wire_candidates(carrier) else { return };
+            dialog.wires = wires.into_iter().map(|id| self.session.model.guid(id)).collect();
+            dialog.selected.retain(|g| dialog.wires.contains(g));
+            dialog.compartments.clear();
+            dialog.preview = None;
+            dialog.error.clear();
+            dialog.refreshed = true;
+            ctx.request_repaint();
+        }
+        let ids: Vec<_> = dialog.wires.iter().filter_map(|guid| self.session.model.elements.id(*guid)).collect();
+        let conflicts = self.session.model.carrier_attachment_conflicts(carrier, &ids);
+        let model = self.session.model.clone();
+        let Some(host) = model.run_of(carrier) else { return };
+        let mut line_marks = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+        for e in model.elements.values() {
+            if let bimcraft_core::model::Element::ElectricalLine(line) = e
+                && !line.mark_prefix.is_empty()
+            {
+                for guid in &line.segments {
+                    line_marks.entry(*guid).or_default().insert(line.mark_prefix.as_str());
+                }
+            }
+        }
         let mut attach = false;
         let mut cancel = false;
         let response = egui::Modal::new(egui::Id::new("carrier-attachment")).show(ctx, |ui| {
             ui.heading(t(msg!("Attach Existing Wire")));
-            ui.label(t(msg!("Overlapping wires: select a wire and confirm the attachment.")));
+            ui.label(t(msg!("Select the overlapping wire segments to attach.")));
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 for wire in &dialog.wires {
                     if let Some(id) = self.session.model.elements.id(*wire) {
-                        ui.radio_value(&mut dialog.selected, Some(*wire), crate::lang::tf(msg!("Wire {}"), &[&id.to_string()]));
+                        let m = &self.session.model;
+                        let e = m.elements.get(id);
+                        let length = e
+                            .and_then(|e| m.run_geom(e))
+                            .map(|g| {
+                                if self.interface == crate::settings::Interface::Engineer && !m.units.imperial() {
+                                    crate::low_voltage_ui::metres(g.length())
+                                } else {
+                                    m.units.with_unit(g.length())
+                                }
+                            })
+                            .unwrap_or_default();
+                        let system = e.and_then(|e| e.run()).map(|w| w.system.as_str()).unwrap_or_default();
+                        let label = crate::lang::tf(msg!("Wire {}"), &[&id.to_string()]);
+                        let route = e.and_then(|e| e.run()).and_then(|w| w.route).unwrap_or(*wire);
+                        let mark = crate::engineer::carriers::cable_mark(m, route);
+                        let line_labels = line_marks
+                            .get(wire)
+                            .or_else(|| line_marks.get(&route))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.horizontal_wrapped(|ui| {
+                            let choice = mark.unwrap_or(&label);
+                            let mut checkbox = None;
+                            if let Some(&reason) = conflicts.get(&id) {
+                                ui.label(format!("{choice} — {}", impact::conflict_label(reason))).on_hover_text(reason);
+                                dialog.selected.remove(wire);
+                            } else {
+                                let mut selected = dialog.selected.contains(wire);
+                                let control = ui.checkbox(&mut selected, choice);
+                                checkbox = Some(control.id);
+                                if control.changed() {
+                                    if selected {
+                                        dialog.selected.insert(*wire);
+                                    } else {
+                                        dialog.selected.remove(wire);
+                                    }
+                                    dialog.error.clear();
+                                }
+                            }
+                            let identity = ui.label(if mark.is_some() { label.as_str() } else { t(msg!("No cable mark")) });
+                            if !line_labels.is_empty() {
+                                ui.label(crate::lang::tf(msg!("Line {}"), &[&line_labels]));
+                            }
+                            ui.label(format!("{}  {length}", crate::engineer::carriers::system(system)));
+                            if !host.compartments.is_empty()
+                                && let Some(run) = m.run_of(id)
+                            {
+                                let slot = dialog.compartments.entry(*wire).or_insert_with(|| run.compartment.clone());
+                                ui.add_enabled_ui(dialog.selected.contains(wire), |ui| {
+                                    egui::ComboBox::from_id_salt(("wire-slot", wire))
+                                        .selected_text(if slot.is_empty() { t(msg!("Compartment")) } else { slot.as_str() })
+                                        .show_ui(ui, |ui| {
+                                            for name in host.compartments.keys() {
+                                                if ui.selectable_value(slot, name.clone(), name).changed() {
+                                                    dialog.error.clear();
+                                                }
+                                            }
+                                        })
+                                        .response
+                                        .labelled_by(if mark.is_some() { identity.id } else { checkbox.unwrap_or(identity.id) });
+                                });
+                            }
+                        });
                     }
                 }
             });
+            if dialog.refreshed {
+                ui.weak(t(msg!("The project changed. Review the updated preview.")));
+            }
+            let missing_slot = !host.compartments.is_empty()
+                && dialog.selected.iter().any(|g| !dialog.compartments.get(g).is_some_and(|name| host.compartments.contains_key(name)));
+            if dialog.selected.is_empty() || missing_slot {
+                dialog.preview = None;
+                if missing_slot {
+                    ui.weak(t(msg!("Select a compartment for each selected cable.")));
+                }
+            } else {
+                let mut request = Vec::new();
+                for &wire in &dialog.selected {
+                    if let Some(name) = dialog.compartments.get(&wire)
+                        && model.elements.get(wire).and_then(|e| e.run()).is_some_and(|w| w.compartment != *name)
+                    {
+                        request.push(("modify", serde_json::json!({"id":wire,"compartment":name})));
+                    }
+                }
+                request.push(("attach_carrier_wires", serde_json::json!({"carrier":dialog.carrier,"ids":dialog.selected})));
+                if dialog.preview.as_ref().is_none_or(|(prior, _)| *prior != request) {
+                    let report = self.preview_commands(&request).map(|after| {
+                        let mut impact = Impact::default();
+                        let before = &self.session.model;
+                        let selected = || dialog.selected.iter().filter_map(|g| before.elements.id(*g));
+                        impact.length(msg!("Length"), impact::length(before, selected(), false), impact::length(&after, selected(), false));
+                        impact.carrier(carrier, before, &after);
+                        impact
+                    });
+                    dialog.preview = Some((request, report));
+                }
+            }
+            match &dialog.preview {
+                Some((_, Ok(report))) => report.show(ui),
+                Some((_, Err(error))) => {
+                    impact::heading(ui);
+                    impact::blocked(ui, error);
+                }
+                None => {}
+            }
+            if !dialog.error.is_empty() {
+                impact::blocked(ui, &dialog.error);
+            }
             ui.horizontal(|ui| {
-                attach = ui.add_enabled(dialog.selected.is_some(), Button::new(t(msg!("Attach Selected Wire")))).clicked();
+                let ready = !changed && matches!(&dialog.preview, Some((_, Ok(_))));
+                attach = ui.add_enabled(ready, Button::new(t(msg!("Attach Selected Wires")))).clicked();
                 cancel = ui.button(t("Cancel")).clicked();
             });
         });
-        if attach
-            && let (Some(carrier), Some(wire)) =
-                (self.session.model.elements.id(dialog.carrier), dialog.selected.and_then(|g| self.session.model.elements.id(g)))
-        {
-            if self.session.model.carrier_wire_candidates(carrier).is_ok_and(|wires| wires.contains(&wire)) {
-                if self.run("modify", serde_json::json!({"id":wire,"carrier":dialog.carrier})).is_some() {
-                    return;
-                }
+        if attach && let Some((request, Ok(_))) = &dialog.preview {
+            let result = if let [(command, params)] = request.as_slice() {
+                self.exec(command, params).map(|_| ())
             } else {
-                self.status = crate::Status { text: t(msg!("The wire no longer overlaps this carrier.")).into(), error: true };
+                self.exec_batch(t(msg!("Attach Selected Wires")), request).map(|_| ())
+            };
+            match result {
+                Ok(()) => return,
+                Err(error) => dialog.error = error,
             }
         }
         if !cancel && !response.should_close() {

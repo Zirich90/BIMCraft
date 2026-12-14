@@ -30,12 +30,12 @@ pub const ACTIONS: &[&str] = &[
     "Roof",
     "Roof by Extrusion",
     "Ceiling",
-    "Shaft Opening",
+    bimcraft_i18n::msg!("Shaft Opening"),
     "Stair",
     "Ramp",
     "Railing",
     "Room",
-    "Room Separator",
+    bimcraft_i18n::msg!("Room Separator"),
     "Column",
     "Structural Column",
     "Beam",
@@ -67,6 +67,9 @@ pub const ACTIONS: &[&str] = &[
     "Thin Lines",
     "Properties",
     "Project Browser",
+    "Low Voltage Appearance",
+    "Plugins",
+    "Run Script",
     "Select All Instances",
     "Keyboard Shortcuts",
     "Visibility/Graphics",
@@ -117,6 +120,7 @@ pub const ACTIONS: &[&str] = &[
     "Data Outlet",
     "Voice Outlet",
     "Rack",
+    "Network Switch",
     "Patch Panel",
     "Snap to Endpoints",
     "Snap to Midpoints",
@@ -253,6 +257,20 @@ impl BimApp {
         self.show_palette(p, !self.docking.shown(p));
     }
 
+    pub(crate) fn structural_column_shortcut(&self) -> bool {
+        self.tab == Tab::Structure || (self.tab == Tab::Context && self.back == Tab::Structure)
+    }
+
+    /// Custom keys take precedence. A reassigned built-in must not be advertised for its old command.
+    pub(crate) fn shortcut_for_action(&self, action: &str, defaults: &[(&'static str, &str)]) -> Option<&str> {
+        self.custom_shortcuts.iter().find(|(_, name)| *name == action).map(|(key, _)| key.as_str()).or_else(|| {
+            defaults.iter().find_map(|&(key, name)| {
+                let available = key != "CL" || (action == "Structural Column") == self.structural_column_shortcut();
+                (name == action && available && !self.custom_shortcuts.contains_key(key)).then_some(key)
+            })
+        })
+    }
+
     /// Executes an action triggered by a shortcut key sequence.
     pub(crate) fn execute_shortcut_action(&mut self, action: &str) -> bool {
         match action {
@@ -293,6 +311,7 @@ impl BimApp {
             "Offset" => self.set_tool(Tool::Offset),
             "Demolish" => self.set_tool(Tool::Demolish),
             "Paint" => self.set_tool(Tool::Paint),
+            "Move" if self.move_paper_detail() => {}
             "Move" => self.set_tool(Tool::Move(None)),
             "Copy" => self.set_tool(Tool::Copy(None)),
             "Rotate" => self.set_tool(Tool::Rotate { centre: P2(0.0, 0.0), start: None, place: false }),
@@ -303,6 +322,9 @@ impl BimApp {
             "Create Similar" => self.create_similar(),
             "Properties" => self.toggle_properties(),
             "Project Browser" => self.toggle_browser(),
+            "Low Voltage Appearance" => self.open_low_voltage_appearance(),
+            "Plugins" => self.plugins_dialog = true,
+            "Run Script" => self.open_run_script(),
             "Select All Instances" => self.select_all_instances(),
             "Keyboard Shortcuts" => self.show_shortcuts = true,
             "Location" => self.open_location(),
@@ -378,6 +400,7 @@ impl BimApp {
             "Data Outlet" => self.set_tool(Tool::Fixture("dataoutlet")),
             "Voice Outlet" => self.set_tool(Tool::Fixture("voiceoutlet")),
             "Rack" => self.set_tool(Tool::Fixture("rack")),
+            "Network Switch" => self.set_tool(Tool::Fixture("networkswitch")),
             "Patch Panel" => self.set_tool(Tool::Fixture("patchpanel")),
             "Isolated Footing" => self.set_tool(Tool::Stand("footing")),
             "Wall Footing" => self.set_tool(Tool::Run("stripfooting", None)),
@@ -394,6 +417,8 @@ impl BimApp {
 
         let mut close = false;
         let mut load_asked = false;
+        let plugins: BTreeMap<_, _> = self.plugin_actions().collect();
+        let label = |id: &str| plugins.get(id).cloned().unwrap_or_else(|| t(id).to_owned());
 
         let r = Modal::new(UiId::new("shortcuts"), t("Keyboard Shortcuts")).width(580.0).show(ctx, |ui| {
             crate::popup::body(ui, |ui| {
@@ -404,7 +429,7 @@ impl BimApp {
                 ui.add_space(4.0);
 
                 // Controls toolbar: Search, Load File, Add Shortcut, Restore Defaults
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(TextEdit::singleline(&mut self.shortcuts_dialog.search).hint_text(t("Search…")).desired_width(180.0));
 
                     if ui.button(t("Load File...")).clicked() {
@@ -433,7 +458,7 @@ impl BimApp {
                     ui.add_space(6.0);
                     ui.group(|ui| {
                         ui.label(RichText::new(t("Add Shortcut")).strong());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(t("Shortcut Keys:"));
                             let r = ui.add(TextEdit::singleline(&mut self.shortcuts_dialog.new_keys).desired_width(60.0));
                             if r.changed() {
@@ -442,9 +467,12 @@ impl BimApp {
 
                             ui.label(t("Command / Tool:"));
                             let current_action = self.shortcuts_dialog.new_action.clone();
-                            ComboBox::from_id_salt("new_shortcut_action").selected_text(t(&current_action)).show_ui(ui, |ui| {
+                            ComboBox::from_id_salt("new_shortcut_action").selected_text(label(&current_action)).show_ui(ui, |ui| {
                                 for &act in ACTIONS {
                                     ui.selectable_value(&mut self.shortcuts_dialog.new_action, act.to_string(), t(act));
+                                }
+                                for (id, name) in &plugins {
+                                    ui.selectable_value(&mut self.shortcuts_dialog.new_action, id.clone(), name);
                                 }
                             });
 
@@ -462,11 +490,11 @@ impl BimApp {
                                 } else if let Some(conflict) = find_conflict(&key, &action, self) {
                                     // Verification: already exists!
                                     self.shortcuts_dialog.error =
-                                        Some(tf("The shortcut '{}' already exists for '{}'.", &[&key, t(&conflict)]));
+                                        Some(tf("The shortcut '{}' already exists for '{}'.", &[&key, &label(&conflict)]));
                                     self.shortcuts_dialog.message = None;
                                 } else {
                                     self.custom_shortcuts.insert(key.clone(), action.clone());
-                                    self.shortcuts_dialog.message = Some(tf("Shortcut '{}' added for '{}'.", &[&key, t(&action)]));
+                                    self.shortcuts_dialog.message = Some(tf("Shortcut '{}' added for '{}'.", &[&key, &label(&action)]));
                                     self.shortcuts_dialog.error = None;
                                     self.shortcuts_dialog.new_keys.clear();
                                     self.shortcuts_dialog.adding = false;
@@ -498,6 +526,9 @@ impl BimApp {
                     by_action.entry(act.clone()).or_default().push(key.clone());
                 }
 
+                for id in plugins.keys() {
+                    by_action.entry(id.clone()).or_default();
+                }
                 let search_term = self.shortcuts_dialog.search.trim().to_lowercase();
                 let mut rows: Vec<(String, Vec<String>)> = by_action
                     .into_iter()
@@ -506,11 +537,11 @@ impl BimApp {
                             return true;
                         }
                         act.to_lowercase().contains(&search_term)
-                            || t(act).to_lowercase().contains(&search_term)
+                            || label(act).to_lowercase().contains(&search_term)
                             || keys.iter().any(|k| k.to_lowercase().contains(&search_term))
                     })
                     .collect();
-                rows.sort_by(|a, b| t(&a.0).cmp(t(&b.0)));
+                rows.sort_by_cached_key(|(id, _)| label(id));
 
                 let mut save_edit = None;
                 let mut cancel_edit = false;
@@ -521,11 +552,13 @@ impl BimApp {
                             let is_editing = self.shortcuts_dialog.editing_action.as_deref() == Some(&action);
 
                             // Column 1: Action label
-                            ui.label(RichText::new(t(&action)).strong());
+                            let name = ui.label(RichText::new(label(&action)).strong());
 
                             // Column 2: Keys display or editor
                             if is_editing {
-                                let r = ui.add(TextEdit::singleline(&mut self.shortcuts_dialog.edit_keys).desired_width(100.0));
+                                let r = ui
+                                    .add(TextEdit::singleline(&mut self.shortcuts_dialog.edit_keys).desired_width(100.0))
+                                    .labelled_by(name.id);
                                 if r.changed() {
                                     self.shortcuts_dialog.edit_keys = self.shortcuts_dialog.edit_keys.to_ascii_uppercase();
                                 }
@@ -565,7 +598,8 @@ impl BimApp {
                     if !is_key(&new_key) {
                         self.shortcuts_dialog.error = Some(t("Shortcut keys are two characters, letters or numbers.").to_string());
                     } else if let Some(conflict) = find_conflict(&new_key, &action, self) {
-                        self.shortcuts_dialog.error = Some(tf("The shortcut '{}' already exists for '{}'.", &[&new_key, t(&conflict)]));
+                        self.shortcuts_dialog.error =
+                            Some(tf("The shortcut '{}' already exists for '{}'.", &[&new_key, &label(&conflict)]));
                     } else {
                         // Remove any previous keys assigned specifically to this action in custom
                         self.custom_shortcuts.retain(|_, v| *v != action);
@@ -696,6 +730,14 @@ mod tests {
         app.typed = "3D".to_string();
         assert!(app.shortcut());
         assert_eq!(app.sheet, crate::Sheet::View3D);
+    }
+
+    #[test]
+    fn run_script_is_available_from_project_search() {
+        let mut app = BimApp::new(Session::new());
+        assert!(app.find_matches("Run Script").iter().any(|(_, _, f)| matches!(f, crate::find::Found::Action("Run Script"))));
+        assert!(app.execute_shortcut_action("Run Script"));
+        assert!(app.run_script.is_some());
     }
 
     #[test]

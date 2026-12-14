@@ -504,3 +504,68 @@ fn carrier_dialog_edits_measured_type_section_through_command() {
     press(&mut h, "Clear measured section");
     assert!(h.state().session.model.carrier_section("Tray 100 x 50").is_none());
 }
+
+#[test]
+fn focus_detects_equipment_ods_copied_into_an_open_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("building.bimc");
+    let workbook = temp.path().join("equipment.ods");
+    let mut state = BimApp::new(Session::new());
+    let source = std::env::var_os("BIMCRAFT_TEST_PROJECT").map(std::path::PathBuf::from);
+    let bytes = if let Some(source) = source {
+        std::fs::copy(&source, &project).unwrap();
+        std::fs::read(source.with_file_name("equipment.ods")).unwrap()
+    } else {
+        state.session.execute("save", &json!({"path":project})).unwrap();
+        let mut rows = ods::catalogue_rows(&state.session.model);
+        let mut row = rows.iter().find(|r| r[1] == "family-type").unwrap().clone();
+        row[0].clear();
+        row[2] = "Portable family: New device".into();
+        rows.push(row);
+        ods::write(&rows).unwrap()
+    };
+    state.interface = crate::settings::Interface::Engineer;
+    assert!(state.open_path(&project));
+    let before = state.session.model.families.len();
+    let mut h = Harness::builder().with_size([1280., 800.]).with_step_dt(0.5).build_ui_state(|ui, s: &mut BimApp| s.show(ui), state);
+    h.step();
+    assert!(h.state().session.catalogue_path().is_none());
+    std::fs::write(&workbook, &bytes).unwrap();
+    for _ in 0..12 {
+        h.step();
+    }
+    assert_eq!(h.state().session.catalogue_path(), Some(workbook.as_path()));
+    assert!(h.state().session.model.families.len() > before);
+    assert_eq!(std::fs::read(&workbook).unwrap(), bytes);
+    assert!(h.state_mut().open_path(&project));
+    assert!(h.state().session.model.families.len() > before);
+}
+
+#[test]
+fn focus_writes_assemblies_to_project_equipment_workbook() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project.bimc");
+    let workbook = temp.path().join("equipment.ods");
+    let mut h = app("");
+    h.state_mut().session.execute("save", &json!({"path":project})).unwrap();
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    h.state_mut()
+        .session
+        .execute(
+            "assembly_save",
+            &json!({
+                "code":"QA","version":1,"name":"Test bracket","target":"carrier",
+                "parts":[{"name":"Bracket","article":"QA-1","unit":"pcs","rule":"each","quantity":1}]
+            }),
+        )
+        .unwrap();
+    h.state_mut().show_catalogue = true;
+    h.run();
+    press(&mut h, "Installation assemblies");
+    press(&mut h, "Synchronize equipment.ods");
+    assert_eq!(h.state().session.catalogue_path(), Some(workbook.as_path()));
+    assert!(!h.state().status.error, "{}", h.state().status.text);
+    let mut receiver = Session::new();
+    receiver.execute("open", &json!({"path":project})).unwrap();
+    assert!(receiver.model.assemblies.cards.contains_key("QA@1"));
+}

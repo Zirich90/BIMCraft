@@ -20,9 +20,55 @@ pub(crate) fn command(category: &str) -> &'static str {
     bimcraft_core::command_of(category)
 }
 
+/// The cable axis under the pointer, limited to the visible hit and a narrow screen-space snap.
+pub(crate) fn tee_snap(
+    m: &Model,
+    level: Id,
+    picked: Option<Id>,
+    cursor: egui::Pos2,
+    screen: impl Fn([f64; 3]) -> egui::Pos2,
+) -> Option<(Id, [f64; 3])> {
+    let id = picked?;
+    let e @ Element::Wire(w) = m.elements.get(id)? else { return None };
+    if w.feeder.is_some() || w.level != m.guid(level) || m.is_pinned(id) {
+        return None;
+    }
+    let g = m.run_geom(e)?;
+    let a = screen(g.a);
+    let d = screen(g.b) - a;
+    if d.length_sq() < 1.0 {
+        return None;
+    }
+    let fraction = ((cursor - a).dot(d) / d.length_sq()).clamp(0.0, 1.0);
+    let t = f64::from(fraction);
+    let xyz = std::array::from_fn(|i| g.a[i] + (g.b[i] - g.a[i]) * t);
+    if screen(xyz).distance(cursor) > 3.0 || t.min(1.0 - t) * g.length() <= TOL {
+        return None;
+    }
+    Some((id, xyz))
+}
+
+pub(crate) fn cable_hint(m: &Model, main: Id, from: Option<(Id, [f64; 3])>, source: Option<&str>) -> Result<String, String> {
+    let branch =
+        from.and_then(|(level, start)| bimcraft_core::low_voltage::wire_ending_at(m, m.guid(level), P2(start[0], start[1]), start[2]));
+    bimcraft_core::low_voltage::ports::tee_hint(m, main, branch, source)
+}
+pub(crate) fn tee_marker(p: &egui::Painter, at: egui::Pos2, hint: Result<String, String>) {
+    let (ink, label) = match hint {
+        Ok(name) => (crate::pal().accent, format!("{} · {name}", t(msg!("Tee snap point")))),
+        Err(reason) => (egui::Color32::from_rgb(191, 75, 25), reason),
+    };
+    p.circle_filled(at, 4.0, ink);
+    p.circle_stroke(at, 7.0, egui::Stroke::new(1.5, ink));
+    crate::canvas::tag(p, at + egui::vec2(10.0, -10.0), egui::Align2::LEFT_BOTTOM, label);
+}
+
 /// The family's normative mounting height of a device, when it has one.
 pub(crate) fn mounting_height(m: &Model, device: &Component) -> Option<f64> {
     m.families.get(&device.family).and_then(|family| {
+        if let Some([lo, hi]) = family.device_bounds(&device.type_name) {
+            return Some(lo[2].midpoint(hi[2]));
+        }
         let values = family.values(&device.type_name, &device.params).ok()?;
         match values.get(m.language.word(msg!("Mounting Height"))) {
             Some(bimcraft_core::family::Val::Number(height)) => Some(*height),
@@ -162,6 +208,18 @@ impl BimApp {
             ui.add(TextEdit::singleline(&mut self.footing_top).desired_width(64.0).hint_text(hint)).labelled_by(l.id);
         }
         ui.checkbox(&mut self.chain, t("Chain"));
+        if category == "wire" {
+            ui.label(t(msg!("System")));
+            if self.interface == crate::Interface::Engineer
+                && crate::style::dark_focus()
+                && crate::lang::get() == crate::lang::Lang::Russian
+                && self.options_rect.width() < 260.
+                && egui::TextStyle::Body.resolve(ui.style()).size > 14.
+            {
+                ui.end_row();
+            }
+            crate::low_voltage_ui::system_combo(ui, "new-wire-system", &mut self.wire_system, msg!("Infer from Model"));
+        }
         if matches!(category, "wire" | "cablecarrier") {
             let l = ui.label(t(msg!("End Offset:")));
             ui.add(TextEdit::singleline(&mut self.run_end_offset).desired_width(64.0).hint_text(hint)).labelled_by(l.id);
@@ -229,20 +287,88 @@ impl BimApp {
         Ok(self.typed(category, p))
     }
 
-    /// Pick the first point of a wire at a device and seed the editable routing offset.
+    pub(crate) fn tee_source(&self) -> Option<&str> {
+        let m = &self.session.model;
+        self.wire_start_connection
+            .and_then(|(g, _)| {
+                self.wire_ports
+                    .get(&g)
+                    .and_then(|t| m.elements.get(*t))
+                    .and_then(
+                        |e| if let Element::ElectricalTerminal(t) = e { Some(t.system.as_str()).filter(|v| !v.is_empty()) } else { None },
+                    )
+                    .or_else(|| {
+                        m.elements.get(g).and_then(|e| {
+                            if let Element::Component(c) = e { bimcraft_core::low_voltage::ports::device_system(m, c) } else { None }
+                        })
+                    })
+            })
+            .or_else(|| self.wire_system.map(|s| s.code()))
+    }
+    pub(crate) fn wire_port_connection(&self, device: Guid, height: f64) -> Value {
+        // Legacy fixtures without electrical terminals retain the mounting-height contact.
+        let m = &self.session.model;
+        let dynamic = matches!(m.elements.get(device),Some(Element::Component(c)) if m.families.get(&c.family).is_some_and(|f|f.device_passports.contains_key(&c.type_name)))
+            || m.elements
+                .values()
+                .any(|e| matches!(e,Element::ElectricalTerminal(port) if port.device==device && port.network_port.is_none()));
+        json!({"dynamic":dynamic,"free_port":true,"device":device,"point":[0,0,height],"terminal":self.wire_ports.get(&device)})
+    }
+
+    pub(crate) fn finish_wire_at_tee(&mut self, level: Id, start: [f64; 3], (main, end): (Id, [f64; 3])) {
+        let m = &self.session.model;
+        let base = m.elevation(level);
+        let mut params = self.typed(
+            "wire",
+            json!({"level":level,"points":[[start[0],start[1]],[end[0],end[1]]],
+            "offset":start[2]-base,"end_offset":end[2]-base,"justify":"centre","end_tee":main}),
+        );
+        if let Some((device, z)) = self.wire_start_connection {
+            params["start_connection"] = self.wire_port_connection(device, z);
+        } else if let Some(previous) = bimcraft_core::low_voltage::wire_ending_at(m, m.guid(level), P2(start[0], start[1]), start[2]) {
+            params["route"] = json!(previous);
+            if let Some(obj) = params.as_object_mut() {
+                obj.remove("type");
+            }
+        }
+        if self.run("wire", params).is_some() {
+            self.wire_start_connection = None;
+            self.free_run_start = None;
+            self.tool = Tool::Run("wire", None);
+        }
+    }
+
+    /// Start a manually drawn wire at a device and seed the editable routing offset.
     pub(crate) fn start_wire_at_device(&mut self, level: Id, picked: Option<Id>) -> bool {
         if !matches!(self.tool, Tool::Run("wire", None)) {
             return false;
         }
         let m = &self.session.model;
         let Some(id) = picked else { return false };
-        let Some(Element::Component(device)) = m.elements.get(id) else { return false };
+        let Some(Element::Component(device)) = m.elements.get(id).filter(|e| matches!(e, Element::Component(c) if c.is_placed())) else {
+            return false;
+        };
         let mounting = mounting_height(m, device);
         let offset = m.elevation(device.level) + device.offset + mounting.unwrap_or_default() - m.elevation(m.guid(level));
         self.beam_offset = format!("{offset:.3} mm");
         self.wire_start_connection = Some((m.guid(id), mounting.unwrap_or_default()));
         self.tool = Tool::Run("wire", Some(device.at));
         true
+    }
+
+    pub(crate) fn continue_wire_from_device(&mut self, level: Id, to: Id, free_3d: bool) {
+        self.wire_start_connection = None;
+        self.free_run_start = None;
+        self.tool = Tool::Run("wire", None);
+        if self.chain
+            && self.start_wire_at_device(level, Some(to))
+            && free_3d
+            && let Tool::Run("wire", Some(at)) = self.tool
+            && let Some(offset) = self.session.model.units.parse(&self.beam_offset)
+        {
+            let z = self.session.model.elevation(level) + offset;
+            self.free_run_start = Some(([at.0, at.1, z], None));
+        }
     }
 
     /// Finish the wire being drawn at a device: the segment ends over it at the routing height, and the connection drops
@@ -322,7 +448,12 @@ impl BimApp {
             provision: None,
             mount: None,
             detector_space: None,
+            automatic_junction: false,
+            rack: None,
+            rack_rating: None,
+            patch_cord_mm: None,
             connection_sides: Vec::new(),
+            systems: Vec::new(),
             adaptive: None,
             host: None,
             panel: None,
@@ -342,6 +473,21 @@ impl BimApp {
             }
         });
         Some(if mounting.is_some() { 0.0 } else { 1500.0 - self.placing_bottom(m, level) })
+    }
+
+    /// The offset a placement stands at, shared by the click and its preview: Shift takes the family's normative height,
+    /// bottom-height mode measures the typed height down to the equipment's bottom, else the typed offset. `None` when the
+    /// typed offset is no number.
+    pub(crate) fn placement_offset(&self, m: &Model, level: Guid, shift: bool) -> Option<f64> {
+        let mut offset = m.units.parse(&self.component_offset)?;
+        if shift {
+            if let Some(normative) = self.normative_placement_offset(m, level) {
+                offset = normative;
+            }
+        } else if self.height_by_bottom {
+            offset -= self.placing_bottom(m, level);
+        }
+        Some(offset)
     }
 
     /// A click of a run's tool at `p`: the start, then the end, which makes it, and with Chain starts the next there.
@@ -377,21 +523,33 @@ impl BimApp {
                 }
                 // A chain click continues the cable that ends here: one route, no gap.
                 if category == "wire"
+                    && self.wire_start_connection.is_none()
                     && let Some(route) =
-                        bimcraft_core::low_voltage::route_ending_at(&m, m.guid(level), a, m.elevation(level) + offset + lift.0)
+                        bimcraft_core::low_voltage::wire_ending_at(&m, m.guid(level), a, m.elevation(level) + offset + lift.0)
                 {
                     params["route"] = json!(route);
+                    if let Some(fields) = params.as_object_mut() {
+                        fields.remove("type");
+                    }
                 }
                 if category == "wire"
                     && let Some((device, height)) = self.wire_start_connection
                 {
-                    params["start_connection"] = json!({"device":device,"point":[0.0,0.0,height]});
+                    params["start_connection"] = self.wire_port_connection(device, height);
                 }
                 if let Some((device, height)) = end_connection {
-                    params["end_connection"] = json!({"device":device,"point":[0.0,0.0,height]});
+                    params["end_connection"] = self.wire_port_connection(device, height);
+                }
+                if self.interface == crate::settings::Interface::Engineer
+                    && !params["start_connection"]["terminal"].is_null()
+                    && !params["end_connection"]["terminal"].is_null()
+                    && let Some(end) = end_connection
+                {
+                    self.review_connection(params, end, p);
+                    return;
                 }
                 if let Some(result) = self.run(command(category), params) {
-                    self.wire_start_connection = None;
+                    self.wire_start_connection = end_connection.filter(|_| self.chain);
                     self.tool = Tool::Run(category, self.chain.then_some(p));
                     if matches!(category, "wire" | "cablecarrier") && !self.run_end_offset.trim().is_empty() && self.chain {
                         self.beam_offset = self.run_end_offset.clone();
@@ -404,6 +562,16 @@ impl BimApp {
                 }
             }
             Err(e) => self.status = Status { text: e, error: true },
+        }
+    }
+
+    pub(crate) fn advance_connected_run(&mut self, end: (Guid, f64), at: P2) {
+        self.wire_start_connection = self.chain.then_some(end);
+        self.tool = Tool::Run("wire", self.chain.then_some(at));
+        if self.sheet == crate::Sheet::View3D && self.free_run_3d {
+            self.free_run_start = None;
+        } else if self.chain && !self.run_end_offset.trim().is_empty() {
+            self.beam_offset = self.run_end_offset.clone();
         }
     }
 

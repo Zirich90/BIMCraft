@@ -20,13 +20,37 @@ const MAX_NAME: usize = 31;
 
 /// A workbook of one sheet named `name` (cut to what a sheet name may hold), its first row `headings` in bold, then `rows`.
 pub fn workbook(name: &str, headings: &[String], rows: &[Vec<Cell>]) -> Vec<u8> {
+    workbook_with_layout(name, headings, rows, &[], None)
+}
+
+/// Like the standard workbook, with bounded widths fitted to the longest cell in each column.
+pub(crate) fn fitted_workbook(name: &str, headings: &[String], rows: &[Vec<Cell>], font: Option<&str>) -> Vec<u8> {
+    let measure = |text: &str| text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+    let mut widths: Vec<_> = headings.iter().map(|heading| measure(heading)).collect();
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            let len = match cell {
+                Cell::Text(text) => measure(text),
+                Cell::Number(number) => number.to_string().len(),
+                Cell::Empty => 0,
+            };
+            *width = (*width).max(len);
+        }
+    }
+    for width in &mut widths {
+        *width = (*width + 3).clamp(10, 46);
+    }
+    workbook_with_layout(name, headings, rows, &widths, font)
+}
+
+fn workbook_with_layout(name: &str, headings: &[String], rows: &[Vec<Cell>], widths: &[usize], font: Option<&str>) -> Vec<u8> {
     let parts = [
         ("[Content_Types].xml", CONTENT_TYPES.to_string()),
         ("_rels/.rels", RELS.to_string()),
         ("xl/workbook.xml", workbook_xml(&sheet_name(name))),
         ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS.to_string()),
-        ("xl/styles.xml", STYLES.to_string()),
-        ("xl/worksheets/sheet1.xml", sheet(headings, rows)),
+        ("xl/styles.xml", font.map_or_else(|| STYLES.to_string(), |font| STYLES.replace("Calibri", &escape(font)))),
+        ("xl/worksheets/sheet1.xml", sheet(headings, rows, widths)),
     ];
     let parts: Vec<Part> = parts.iter().map(|(name, body)| Part { name, data: body.as_bytes(), store: false }).collect();
     zip(&parts)
@@ -278,11 +302,20 @@ fn column(mut i: usize) -> String {
     String::from_utf8_lossy(&s).into_owned()
 }
 
-fn sheet(headings: &[String], rows: &[Vec<Cell>]) -> String {
+fn sheet(headings: &[String], rows: &[Vec<Cell>], widths: &[usize]) -> String {
     let mut out = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
     );
+    if !widths.is_empty() {
+        out.push_str("<cols>");
+        for (index, width) in widths.iter().enumerate() {
+            let col = index + 1;
+            out.push_str(&format!(r#"<col min="{col}" max="{col}" width="{width}" customWidth="1"/>"#));
+        }
+        out.push_str("</cols>");
+    }
+    out.push_str("<sheetData>");
     let head: Vec<Cell> = headings.iter().map(|h| Cell::Text(h.clone())).collect();
     for (r, row) in std::iter::once(&head).chain(rows).enumerate() {
         let bold = r == 0;
@@ -543,6 +576,27 @@ mod tests {
         let rows = read(&book).unwrap();
         assert_eq!(rows[0], ["Name", "", "Rich"]);
         assert_eq!(rows[1], ["Fire & Smoke", "", "12.5", "inA"]);
+    }
+
+    #[test]
+    fn fitted_workbook_sets_column_widths_and_font_without_changing_default() {
+        let headings = ["XX".into(), "Высота".into(), "Длина".into()];
+        let rows = [vec![Cell::Text("text on a long line".into()), Cell::Text("х".repeat(100)), Cell::Number(1.5)]];
+        let standard = workbook("Test", &headings, &rows);
+        let fitted = fitted_workbook("Test", &headings, &rows, Some("ISOCPEUR"));
+        assert_eq!(read(&fitted).unwrap(), read(&standard).unwrap());
+        let parts = unzip(&fitted);
+        let sheet = &parts["xl/worksheets/sheet1.xml"];
+        assert!(sheet.contains("<cols>"));
+        assert!(sheet.contains(r#"min="1" max="1" width="22" customWidth="1""#));
+        assert!(sheet.contains(r#"min="2" max="2" width="46" customWidth="1""#));
+        assert!(sheet.contains(r#"min="3" max="3" width="10" customWidth="1""#));
+        let styles = &parts["xl/styles.xml"];
+        assert_eq!(styles.matches(r#"name val="ISOCPEUR""#).count(), 2);
+        assert!(!styles.contains("Calibri"));
+        let plain = unzip(&standard);
+        assert!(!plain["xl/worksheets/sheet1.xml"].contains("<cols>"));
+        assert_eq!(plain["xl/styles.xml"], STYLES);
     }
 
     #[test]

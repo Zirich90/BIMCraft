@@ -156,9 +156,7 @@ fn main() -> ExitCode {
     if let Some(file) = later {
         app.open_later(file);
     }
-    if let Some(path) = settings {
-        app.use_settings(path);
-    }
+    app.use_desktop_settings(settings);
     // The recent files sit beside the favorites too; the files the arguments opened are the newest.
     if let Some(path) = &favorites {
         app.keep_recent_in(bimcraft_ui_egui::recent::beside(path));

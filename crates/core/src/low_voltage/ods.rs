@@ -1,3 +1,4 @@
+use super::quantity::{Bucket, Cause};
 use crate::commands::*;
 use crate::engine::{Command, Files, Session};
 use crate::font;
@@ -63,7 +64,7 @@ fn electrical_line_table(s: &mut Session, p: &Value) -> R {
     let (mut line_count, mut terminal_count, mut bytes) = (0, 0, 0);
     for (&id, element) in m.elements.iter() {
         let Element::ElectricalLine(line) = element else { continue };
-        if selected.is_some_and(|chosen| chosen != id) || system.as_ref().is_some_and(|system| *system != line.system) {
+        if selected.is_some_and(|chosen| chosen != id) || system.as_ref().is_some_and(|system| !line.matches_system(system)) {
             continue;
         }
         line_count += 1;
@@ -79,7 +80,7 @@ fn electrical_line_table(s: &mut Session, p: &Value) -> R {
             }));
         }
         let ordered = line.order(m);
-        let marks = line.marks(m);
+        let marks = line.document_marks(m, &ordered);
         let addressed = ordered.iter().copied().enumerate().map(|(i, guid)| (guid, Some(i)));
         let isolators = line.isolators.iter().copied().map(|guid| (guid, None));
         for (guid, order) in addressed.chain(isolators) {
@@ -108,7 +109,7 @@ fn electrical_line_table(s: &mut Session, p: &Value) -> R {
                 json!(order.map(|i| i + 1)),
                 json!(device_id),
                 json!(guid),
-                json!(order.and_then(|i| marks.get(i))),
+                json!(order.and_then(|i| marks.get(i).cloned()).or_else(|| super::marking::document_mark(m, device))),
                 json!(device.family),
                 json!(device.type_name),
                 json!(attached),
@@ -155,15 +156,25 @@ fn electrical_specification(s: &mut Session, p: &Value) -> R {
         return Err(bad(c, "path must end in .csv, .xlsx, .ods or .pdf"));
     }
     let m = &s.model;
-    let by_section = path.as_ref().is_some_and(|path| path.to_ascii_lowercase().ends_with(".ods"));
-    let spec = specification(m, system.as_deref(), by_section)?;
-    let Specification { table, items, excluded, diagnostics, sections } = spec;
+    let spec = specification(m, system.as_deref(), None)?;
+    let display = spec.presentation();
+    let work = spec.work();
+    let ready = spec.ready();
+    let positions: Vec<_> = spec
+        .causes
+        .iter()
+        .map(|cause| match cause {
+            Cause::Position(n) => Some(*n),
+            Cause::Object(_) => None,
+        })
+        .collect();
+    let Specification { table, items, excluded, diagnostics, sections, references, .. } = spec;
     let mut pages = 0;
     if let Some(path) = path {
         if path.to_lowercase().ends_with(".ods") {
-            write_specification_ods(&path, &table, &sections)?;
+            write_specification_ods(&path, &table, &sections, &display, m, &work)?;
         } else if path.to_lowercase().ends_with(".pdf") {
-            let drawings = specification_pages(m, &table).map_err(|e| bad(c, e))?;
+            let drawings = specification_pages(m, &display).map_err(|e| bad(c, e))?;
             pages = drawings.len();
             let refs: Vec<_> = drawings.iter().map(|page| (page, SPECIFICATION_PAPER)).collect();
             let bytes = pdf::pdf(&refs);
@@ -172,23 +183,118 @@ fn electrical_specification(s: &mut Session, p: &Value) -> R {
             }
             crate::autosave::atomic_write_bytes(Path::new(&path), &bytes).map_err(|e| bad(c, e))?;
         } else {
-            export_report_table(c, &table, &path, "Specification")?;
+            export_report_table(c, &display, &path, "Specification")?;
         }
     }
     Ok(json!({"columns":table.columns.iter().map(|column| &column.heading).collect::<Vec<_>>(),
-        "rows":table.rows,"elements":table.ids,"items":items,"excluded":excluded,"diagnostics":diagnostics,"pages":pages,"sections":sections,
-        "ready":!table.rows.is_empty() && diagnostics.is_empty()}))
+        "rows":table.rows,"elements":table.ids,"items":items,"work":work,"excluded":excluded,"diagnostics":diagnostics,"diagnostic_positions":positions,"pages":pages,"sections":sections,"references":references,"groups":super::quantity::layout(m),
+        "ready":ready}))
 }
 
 pub(super) struct Specification {
     pub(super) table: schedule::Table,
-    items: Vec<Value>,
-    excluded: Vec<Id>,
-    diagnostics: Vec<String>,
+    pub(super) items: Vec<Value>,
+    pub(super) excluded: Vec<Id>,
+    pub(super) diagnostics: Vec<String>,
+    pub(super) causes: Vec<Cause>,
+    pub(super) references: Vec<Value>,
     sections: BTreeMap<String, Vec<usize>>,
 }
 
-pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -> Result<Specification, String> {
+impl Specification {
+    pub(super) fn ready(&self) -> bool {
+        !self.table.rows.is_empty() && self.diagnostics.is_empty()
+    }
+
+    // Derive work from the final positions so filters and shared carriers cannot
+    // produce different quantities in the specification and the work register.
+    pub(super) fn work(&self) -> Vec<Value> {
+        self.items
+            .iter()
+            .filter(|item| item["kind"] == "penetration")
+            .map(|item| {
+                json!({
+                    "position":item["position"], "album":item["album"], "network":item["network"], "mark":item["mark"],
+                    "work":item["work"], "material":item["name"], "article":item["article"], "status":item["status"],
+                    "unit":item["unit"],"quantity":item["quantity"]
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn presentation(&self) -> schedule::Table {
+        let mut out = schedule::Table { columns: self.table.columns.clone(), rows: vec![], ids: vec![], totals: None };
+        let heading = |out: &mut schedule::Table, text: String| {
+            let mut row = vec![Value::Null; out.columns.len()];
+            row[1] = json!(text);
+            out.rows.push(row);
+            out.ids.push(vec![]);
+        };
+        let mut group = "";
+        let mut section = "";
+        let mut number = 0;
+        let mut sub = 0;
+        for (i, item) in self.items.iter().enumerate() {
+            let name = item["group"].as_str().unwrap_or_default();
+            let key = item["section"].as_str().unwrap_or_default();
+            if name != group {
+                heading(&mut out, name.into());
+                group = name;
+                section = "";
+            }
+            if key != section {
+                if let Some((_, execution)) = key.split_once(" / ОКЛ · ") {
+                    if !section.contains(" / ОКЛ · ") {
+                        number += 1;
+                        sub = 0;
+                        heading(&mut out, format!("{number}. Огнестойкие кабельные линии"));
+                    }
+                    sub += 1;
+                    let mut carrier = 0.;
+                    let mut cables = BTreeMap::new();
+                    for &j in &self.sections[key] {
+                        let length = self.items[j]["length_mm"].as_f64().unwrap_or_default() / 1000.;
+                        if self.items[j]["kind"] == "carrier" {
+                            carrier += length;
+                        }
+                        if self.items[j]["kind"] == "wire" {
+                            let row = &self.table.rows[j];
+                            let brand = row[2].as_str().filter(|s| !s.is_empty()).or_else(|| row[1].as_str()).unwrap_or_default();
+                            *cables.entry(brand).or_insert(0.) += length;
+                        }
+                    }
+                    let meters = crate::commands::hundredth;
+                    let parts =
+                        cables.into_iter().map(|(brand, len)| format!("{brand} — {} м", meters(len))).collect::<Vec<_>>().join(" + ");
+                    let length = if carrier > 0. { format!(" — {} м", meters(carrier)) } else { String::new() };
+                    let contents = if parts.is_empty() { parts } else { format!(" ({parts})") };
+                    heading(&mut out, format!("{number}.{sub} {execution}{length}{contents}"));
+                } else {
+                    number += 1;
+                    let title = key.split_once(" / ").map_or_else(|| super::quantity::label(key), |(_, s)| s);
+                    heading(&mut out, format!("{number}. {title}"));
+                }
+                section = key;
+            }
+            out.rows.push(self.table.rows[i].clone());
+            out.ids.push(self.table.ids[i].clone());
+        }
+        for r in &self.references {
+            heading(
+                &mut out,
+                format!(
+                    "{} · КНС {} учтена в разделе {}",
+                    r["group"].as_str().unwrap_or_default(),
+                    r["carrier"],
+                    r["section"].as_str().unwrap_or_default()
+                ),
+            );
+        }
+        out
+    }
+}
+
+pub(super) fn specification(m: &Model, system: Option<&str>, level: Option<Guid>) -> Result<Specification, String> {
     use crate::schedule::{Column, Kind, Table};
     let c = "electrical_specification";
     let mut memberships = BTreeMap::<Guid, BTreeSet<String>>::new();
@@ -196,30 +302,53 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
     let mut occurrences = 0;
     for element in m.elements.values() {
         if let Element::ElectricalLine(line) = element {
-            if system.is_some_and(|system| system != line.system) {
-                continue;
-            }
             for guid in line.members().chain(line.isolators.iter().copied()).chain(line.segments.iter().copied()) {
                 occurrences += 1;
                 if occurrences > MAX_POINTS {
                     return Err(bad(c, "at most 10000 line member occurrences per specification; filter by system"));
                 }
-                included.entry(guid).or_default().insert(line.system.clone());
-                memberships.entry(guid).or_default().insert(line.section().into());
+                if matches!(m.elements.get(guid), Some(Element::Component(c)) if !c.systems.is_empty()) {
+                    continue;
+                }
+                included.entry(guid).or_default().insert(super::network_reports::network_name(line).to_owned());
+                memberships.entry(guid).or_default().insert(if line.section().is_empty() {
+                    "unclassified".into()
+                } else {
+                    super::quantity::key(line.section())
+                });
             }
         }
     }
     for (_, guid, element) in m.elements.with_guids() {
-        if let Element::Component(component) = element
-            && let Some(provision) = &component.provision
-            && system.is_none_or(|system| system == provision.system)
-        {
+        let primary = match element {
+            Element::Component(component) => component
+                .systems
+                .first()
+                .map(|system| (system.code(), system.section()))
+                .or_else(|| component.provision.as_ref().map(|p| (p.system.as_str(), super::systems::section_for_name(&p.system))))
+                .or_else(|| {
+                    ((component.rack.is_some()
+                        || m.families.get(&component.family).is_some_and(|f| f.category == crate::family::Category::Rack)
+                        || super::assemblies::assigned(element).is_some())
+                        && !included.contains_key(&guid))
+                    .then_some(("unclassified", "unclassified"))
+                }),
+            Element::Wire(wire) if wire.feeder.is_none() && !included.contains_key(&guid) => {
+                Some((wire.system.as_str(), super::systems::section_for_name(&wire.system)))
+            }
+            _ => None,
+        };
+        if let Some((name, section)) = primary {
             occurrences += 1;
             if occurrences > MAX_POINTS {
                 return Err(bad(c, "at most 10000 system memberships per specification; filter by system"));
             }
-            included.entry(guid).or_default().insert(provision.system.clone());
-            memberships.entry(guid).or_default().insert(super::systems::section_for_name(&provision.system).into());
+            included.entry(guid).or_default().insert(name.into());
+            memberships.entry(guid).or_default().insert(if section.is_empty() {
+                "unclassified".to_owned()
+            } else {
+                super::quantity::key(section)
+            });
         }
         if let Element::Wire(wire) = element
             && let Some(feeder) = &wire.feeder
@@ -258,6 +387,34 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
             return Err(bad(c, "at most 10000 included elements per specification; filter by system"));
         }
     }
+    // Empty carriers are physical stock as well, including a corridor tray placed before wiring.
+    for (_, guid, e) in m.elements.with_guids() {
+        if let Element::CableCarrier(r) = e {
+            included.entry(guid).or_insert_with(|| BTreeSet::from([r.system.clone()]));
+            memberships.entry(guid).or_insert_with(|| {
+                BTreeSet::from([if r.system.is_empty() { "unclassified".into() } else { super::quantity::key(&r.system) }])
+            });
+        }
+    }
+    if included.len() > MAX_POINTS {
+        return Err(bad(c, "at most 10000 included elements per specification; filter by system"));
+    }
+    let plan = super::quantity::plan(m, &included, &memberships, system, level);
+    let links = super::sks::links(m);
+    let cords = super::sks::cords(m, &links);
+    // A factory patch lead is bought by the piece. Keep its geometry in the cable journal.
+    let cord_segments: BTreeSet<_> = links
+        .iter()
+        .filter(|l| l.ends.iter().any(|e| e.side == super::sks::PortSide::Front))
+        .filter_map(|l| match m.elements.get(l.id) {
+            Some(Element::ElectricalLine(line)) => Some(&line.segments),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    let mut hardware_ids = Vec::new();
+    let mut partitions = BTreeMap::new();
     struct Item {
         elements: Vec<Id>,
         guids: Vec<Guid>,
@@ -267,17 +424,32 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
         unit: &'static str,
         name: String,
     }
-    let mut groups = BTreeMap::<(Guid, String, String), Item>::new();
+    let mut groups = BTreeMap::<(Guid, String, Bucket), Item>::new();
     let mut excluded = Vec::new();
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = plan.diagnostics;
     for (guid, systems) in included {
+        let Some(bucket) = plan.buckets.get(&guid) else { continue };
         let element = m.elements.get(guid).ok_or_else(|| bad(c, "included element is missing"))?;
         let id = m.elements.id(guid).ok_or_else(|| bad(c, "included element identity is missing"))?;
-        if crate::ods::placeholder_element(m, element) {
-            excluded.push(id);
-            diagnostics.push(format!("Element {id}: placeholder type excluded from specification"));
+        if matches!(element, Element::CableCarrier(_)) && !crate::ods::placeholder_element(m, element) {
+            hardware_ids.push(id);
+            partitions.insert(
+                id,
+                format!("{}:{}:{}", plan.visible.contains(&guid), super::assemblies::assigned(element).unwrap_or_default(), bucket.section),
+            );
+        }
+        if !plan.visible.contains(&guid)
+            || cord_segments.contains(&guid)
+            || matches!(element,Element::Wire(w) if w.feeder.as_ref().is_some_and(|f|cord_segments.contains(&f.wire)))
+        {
             continue;
         }
+        if crate::ods::placeholder_element(m, element) {
+            excluded.push(id);
+            diagnostics.push((Cause::Object(guid), format!("Element {id}: placeholder type excluded from specification")));
+            continue;
+        }
+
         let (kind, name, designation, quantity, length_mm, unit) = match element {
             Element::Component(component) => (
                 LibKind::FamilyType,
@@ -307,12 +479,7 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
             }
         };
         let type_guid = m.library.guid(&kind, &name).ok_or_else(|| bad(c, "specification type has no library identity"))?;
-        let section = match memberships.get(&guid).filter(|_| by_section) {
-            Some(sections) if sections.len() > 1 => "shared",
-            Some(sections) => sections.first().map_or("", String::as_str),
-            None => "",
-        };
-        let item = groups.entry((type_guid, designation, section.into())).or_insert_with(|| Item {
+        let item = groups.entry((type_guid, designation, bucket.clone())).or_insert_with(|| Item {
             elements: Vec::new(),
             guids: Vec::new(),
             systems: BTreeSet::new(),
@@ -352,7 +519,7 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
         totals: None,
     };
     let mut items = Vec::new();
-    let mut sections = BTreeMap::<String, Vec<usize>>::new();
+    let mut buckets = Vec::new();
     let mut bytes = 0;
     let mut sorted: Vec<_> = groups.into_iter().collect();
     sorted.sort_by(|((a_guid, a_designation, a_section), a), ((b_guid, b_designation, b_section), b)| {
@@ -363,7 +530,8 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
     });
     for ((type_guid, designation, section), item) in sorted {
         let (_, entry) = m.library.by_guid(type_guid).ok_or_else(|| bad(c, "specification type is missing"))?;
-        let product = entry.product.clone().unwrap_or_default();
+        let mut product = entry.product.clone().unwrap_or_default();
+        super::assemblies::complete_tube(m, &item.elements, &mut product);
         let missing: Vec<_> = [
             ("description", product.description.as_str()),
             ("brand", product.brand.as_str()),
@@ -375,17 +543,39 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
         .collect();
         let position = table.rows.len() + 1;
         if !missing.is_empty() {
-            diagnostics.push(format!("Position {position} ({}): missing product fields {}", item.name, missing.join(", ")));
+            diagnostics.push((
+                Cause::Position(position),
+                if m.language.code() == "ru" {
+                    format!("{} · Уточните данные изделия в каталоге", item.name)
+                } else {
+                    format!("{}: missing product fields {}", item.name, missing.join(", "))
+                },
+            ));
         }
-        let note = if missing.is_empty() { String::new() } else { format!("Missing: {}", missing.join(", ")) };
+        let ru = m.language.code() == "ru";
+        let note = if missing.is_empty() {
+            String::new()
+        } else if ru {
+            "Уточнить данные изделия".into()
+        } else {
+            format!("Missing: {}", missing.join(", "))
+        };
+        let unit = match (ru, item.unit) {
+            (true, "m") => "м",
+            (true, "pcs") => "шт.",
+            _ => item.unit,
+        };
+        let rounded = (item.quantity * 1e9).round() / 1e9;
+        let shown =
+            if rounded > 0. && (rounded - item.quantity).abs() <= item.quantity * f64::EPSILON * 8. { rounded } else { item.quantity };
         let row = vec![
             json!(position),
             json!(if product.description.trim().is_empty() { &item.name } else { &product.description }),
             json!(if designation.is_empty() { &product.brand } else { &designation }),
             json!(product.article),
             json!(product.manufacturer),
-            json!(item.unit),
-            json!(item.quantity),
+            json!(unit),
+            json!(shown),
             json!(product.mass_kg),
             json!(note),
         ];
@@ -393,20 +583,276 @@ pub(super) fn specification(m: &Model, system: Option<&str>, by_section: bool) -
         if bytes as u64 > MAX_FILE / 16 {
             return Err(bad(c, "specification cells exceed 16 MiB; filter by system"));
         }
-        items.push(json!({"position":position,"type_guid":type_guid,"name":item.name,"systems":item.systems,
+        let material = match item.guids.first().and_then(|g| m.elements.get(*g)) {
+            Some(Element::Wire(_)) => "wire",
+            Some(Element::CableCarrier(_)) => "carrier",
+            _ => "equipment",
+        };
+        items.push(json!({"position":position,"kind":material,"type_guid":type_guid,"name":item.name,"systems":item.systems,
             "elements":item.elements,"guids":item.guids,"quantity":item.quantity,"unit":item.unit,"length_mm":item.length_mm,
             "missing_product_fields":missing}));
-        let section = if section.is_empty() { "unclassified".into() } else { section };
-        sections.entry(section).or_default().push(table.rows.len());
+        buckets.push(section);
         table.ids.push(item.elements);
         table.rows.push(row);
     }
-    Ok(Specification { table, items, excluded, diagnostics, sections })
+    let (hardware, mut missing, loads) = super::hardware::partitioned(m, &hardware_ids, &partitions);
+    missing.retain(|v| plan.visible.contains(&m.guid(v.carrier)));
+    for id in loads
+        .iter()
+        .filter(|v| v.status == "overload" && plan.visible.contains(&m.guid(v.carrier)))
+        .map(|v| v.carrier)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        diagnostics.push((Cause::Object(m.guid(id)), format!("КНС №{id} · перегрузка опоры")));
+    }
+    if !missing.is_empty() {
+        diagnostics.push((
+            Cause::Object(m.guid(missing[0].carrier)),
+            format!("КНС · не найдено основание для {} опор, первая на участке №{}", missing.len(), missing[0].carrier),
+        ));
+    }
+    let mut takeoff = super::assemblies::Takeoff::default();
+    let mut counts = BTreeMap::<Id, usize>::new();
+    for load in &loads {
+        *counts.entry(load.carrier).or_default() += 1;
+    }
+    for &g in &plan.visible {
+        let Some(e) = m.elements.get(g) else { continue };
+        let Some(card) = super::assemblies::recipe(m, e) else { continue };
+        if crate::ods::placeholder_element(m, e) {
+            continue;
+        }
+        let Some(id) = m.elements.id(g) else { continue };
+        let mounts = counts.get(&id).copied().unwrap_or_default();
+        if card.mounts() && mounts == 0 {
+            diagnostics.push((Cause::Object(g), format!("КНС {id} · нет пригодных точек крепления для {}", card.key())));
+        }
+        takeoff.add(card, &plan.buckets[&g], Some(id), None, m.run_geom(e).map_or(0., |g| g.length() / 1000.), mounts)?;
+    }
+    for part in hardware {
+        let Some(&id) = part.elements.first() else { continue };
+        if !plan.visible.contains(&m.guid(id)) {
+            continue;
+        }
+        if matches!(part.kind, "anchor" | "rod" | "console" | "rail" | "clamp")
+            && m.elements
+                .get(id)
+                .and_then(|e| super::assemblies::recipe(m, e))
+                .is_some_and(|c| c.mounts() && c.support_kind().is_none_or(|kind| kind == part.kind))
+        {
+            continue;
+        }
+        let Some(bucket) = plan.buckets.get(&m.guid(id)) else { continue };
+        let position = table.rows.len() + 1;
+        let selected = part.article.is_some();
+        let row = vec![
+            json!(position),
+            json!(part.name),
+            json!(""),
+            json!(part.article.as_deref().unwrap_or_default()),
+            json!(part.manufacturer.as_deref().unwrap_or_default()),
+            json!("шт."),
+            json!(part.quantity),
+            Value::Null,
+            json!(match (selected, part.kind) {
+                (true, "bend") => "Проектное решение",
+                (true, _) => "По нагрузке на опору",
+                (false, _) => "Подобрать изделие",
+            }),
+        ];
+        bytes += serde_json::to_vec(&row).map_err(|e| bad(c, e))?.len();
+        if position > MAX_POINTS || bytes as u64 > MAX_FILE / 16 {
+            return Err(bad(c, "specification too large; filter by system"));
+        }
+        if !selected {
+            diagnostics.push((Cause::Position(position), format!("{} · Уточните изделие КНС", part.name)));
+        }
+        let guids: Vec<_> = part.elements.iter().map(|&id| m.guid(id)).collect();
+        items.push(json!({"position":position,"name":part.name,"kind":part.kind,"quantity":part.quantity,"unit":"шт.","elements":part.elements,"guids":guids,"article":part.article,"manufacturer":part.manufacturer,"missing_product_fields":if selected{json!([])}else{json!(["article","manufacturer"])}}));
+        buckets.push(bucket.clone());
+        table.ids.push(part.elements);
+        table.rows.push(row);
+    }
+    for p in &m.passages {
+        if level.is_some() && m.elements.get(p.host).and_then(|e| m.level_of(e)) != level {
+            continue;
+        }
+        let owner = p.routes.iter().filter_map(|g| plan.buckets.get(g).map(|bucket| (g, bucket))).min_by_key(|(_, bucket)| *bucket);
+        let systems = p.systems(m);
+        if system.is_some_and(|filter| {
+            owner.map_or_else(
+                || {
+                    !systems.iter().any(|name| {
+                        name == filter
+                            || super::systems::System::named(name).is_some_and(|profile| super::systems::matches_name(profile, filter))
+                    })
+                },
+                |(g, _)| !plan.visible.contains(g),
+            )
+        }) {
+            continue;
+        }
+        if let Some(issue) = p.issue(m) {
+            diagnostics.push((
+                Cause::Object(p.opening.or_else(|| p.routes.first().copied()).unwrap_or(p.host)),
+                format!("{} · {}", p.mark, issue),
+            ));
+        }
+        if !p.counted() {
+            continue;
+        }
+        let network =
+            systems.iter().map(|key| super::quantity::label(super::systems::section_for_name(key))).collect::<Vec<_>>().join(", ");
+        let group = owner.map_or_else(|| p.installer.clone(), |(_, bucket)| bucket.group.clone());
+        let bucket = Bucket {
+            order: owner.map_or(usize::MAX, |(_, bucket)| bucket.order),
+            category: 1002,
+            section: format!("{group} / Закладные · {} · {network}", p.installer),
+            group,
+        };
+        let sources = p.opening.map_or_else(|| p.routes.clone(), |g| vec![g]);
+        let ids: Vec<_> = sources.iter().filter_map(|&g| m.elements.id(g)).collect();
+        if let Some(card) = p.assembly.as_ref().and_then(|k| m.assemblies.cards.get(k)) {
+            takeoff.add(card, &bucket, ids.first().copied(), Some(&p.mark), 0., 0)?;
+        }
+        for (work, name) in p.work_rows() {
+            let position = table.rows.len() + 1;
+            if position > MAX_POINTS {
+                return Err(bad(c, "specification too large"));
+            }
+            items
+                .push(json!({"position":position,"name":name,"kind":"penetration","article":p.article(),"album":p.installer,"mark":p.mark,
+                "quantity":1,"unit":"шт.","elements":ids,"guids":sources,"work":work,"network":network,"status":p.status_ru()}));
+            buckets.push(bucket.clone());
+            table.ids.push(ids.clone());
+            table.rows.push(vec![
+                json!(position),
+                json!(name),
+                json!(""),
+                json!(p.article()),
+                json!(""),
+                json!("шт."),
+                json!(1),
+                Value::Null,
+                json!(format!("{} · {} · {}", p.installer, p.mark, p.status_ru())),
+            ]);
+        }
+    }
+    let mut cord_groups = BTreeMap::<(Bucket, u32), Vec<&super::sks::Cord>>::new();
+    for cord in &cords {
+        let g = m.guid(cord.panel);
+        if plan.visible.contains(&g)
+            && !excluded.contains(&cord.panel)
+            && let Some(bucket) = plan.buckets.get(&g)
+        {
+            cord_groups.entry((bucket.clone(), cord.length_mm)).or_default().push(cord);
+        }
+    }
+    for ((bucket, length), group) in cord_groups {
+        let position = table.rows.len() + 1;
+        if position > MAX_POINTS {
+            return Err(bad(c, "specification too large"));
+        }
+        let ids: Vec<_> = group.iter().map(|c| c.panel).collect::<BTreeSet<_>>().into_iter().collect();
+        let guids: Vec<_> = ids.iter().map(|&id| m.guid(id)).collect();
+        let ru = m.language.code() == "ru";
+        let name = if ru {
+            format!("Патч-корд RJ45, {} м", (f64::from(length) / 1000.).to_string().replace('.', ","))
+        } else {
+            format!("RJ45 patch cord, {} m", f64::from(length) / 1000.)
+        };
+        let unit = if ru { "шт." } else { "pcs" };
+        let note = if ru { "Уточнить категорию и артикул" } else { "Confirm category and article" };
+        items.push(json!({"position":position,"name":name,"kind":"patch_cord","cord_length_mm":length,"quantity":group.len(),"unit":unit,"elements":ids,"guids":guids,"channels":group}));
+        buckets.push(bucket);
+        table.ids.push(ids);
+        table.rows.push(vec![
+            json!(position),
+            json!(name),
+            json!(""),
+            json!(""),
+            json!(""),
+            json!(unit),
+            json!(group.len()),
+            Value::Null,
+            json!(note),
+        ]);
+    }
+    takeoff.append(m, &mut table, &mut buckets, &mut items, &mut diagnostics)?;
+    let mut sections = BTreeMap::<String, Vec<usize>>::new();
+    let mut records: Vec<_> = buckets.into_iter().zip(items).zip(table.rows.drain(..).zip(table.ids.drain(..))).enumerate().collect();
+    let mut positions = vec![0; records.len()];
+    records.sort_by(|(_, ((a, _), _)), (_, ((b, _), _))| a.cmp(b));
+    let mut items = Vec::new();
+    for (original, ((bucket, mut item), (mut row, ids))) in records {
+        let index = items.len();
+        item["section"] = json!(bucket.section);
+        item["group"] = json!(bucket.group);
+        positions[original] = index + 1;
+        item["position"] = json!(index + 1);
+        row[0] = json!(index + 1);
+        sections.entry(bucket.section).or_default().push(index);
+        items.push(item);
+        table.ids.push(ids);
+        table.rows.push(row);
+    }
+    let (causes, diagnostics) = diagnostics
+        .into_iter()
+        .map(|(cause, message)| {
+            let cause = match cause {
+                Cause::Position(n) => Cause::Position(positions[n - 1]),
+                other => other,
+            };
+            (cause, message)
+        })
+        .unzip();
+    Ok(Specification { table, items, excluded, diagnostics, causes, sections, references: plan.references })
 }
 
-fn write_specification_ods(path: &str, table: &schedule::Table, sections: &BTreeMap<String, Vec<usize>>) -> Result<(), String> {
-    let headings: Vec<_> = table.columns.iter().map(|column| column.heading.clone()).collect();
-    let rows = |indices: &[usize]| {
+pub(super) fn work_sheet(work: &[Value]) -> Option<crate::ods::ExtraSheet> {
+    use crate::xlsx::Cell;
+    if work.is_empty() {
+        return None;
+    }
+    let headings = [
+        "Поз. спецификации",
+        "Раздел сети",
+        "Система",
+        "Марка",
+        "Наименование работ",
+        "Материал",
+        "Артикул",
+        "Ед. изм.",
+        "Объём",
+        "Статус",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let rows = work
+        .iter()
+        .map(|r| {
+            ["position", "album", "network", "mark", "work", "material", "article", "unit", "quantity", "status"]
+                .iter()
+                .map(|&key| match &r[key] {
+                    Value::String(s) => Cell::Text(s.clone()),
+                    v => v.as_f64().map_or(Cell::Empty, Cell::Number),
+                })
+                .collect()
+        })
+        .collect();
+    Some(crate::ods::ExtraSheet { name: "ВОР", widths_mm: &[40, 32, 36, 24, 49, 68, 34, 20, 18, 34], headings, rows })
+}
+
+fn write_specification_ods(
+    path: &str,
+    table: &schedule::Table,
+    sections: &BTreeMap<String, Vec<usize>>,
+    display: &schedule::Table,
+    m: &Model,
+    work: &[Value],
+) -> Result<(), String> {
+    let headings: Vec<_> = table.columns.iter().map(|column| m.language.word(&column.heading).to_owned()).collect();
+    let rows = |table: &schedule::Table, indices: &[usize]| {
         std::iter::once(headings.clone())
             .chain(indices.iter().map(|&index| {
                 table.rows[index]
@@ -420,17 +866,31 @@ fn write_specification_ods(path: &str, table: &schedule::Table, sections: &BTree
             }))
             .collect::<Vec<_>>()
     };
-    let sheets: Vec<_> = std::iter::once(("Specification".to_owned(), rows(&(0..table.rows.len()).collect::<Vec<_>>())))
+    let sheets: Vec<_> = std::iter::once(("Specification".to_owned(), rows(display, &(0..display.rows.len()).collect::<Vec<_>>())))
         .chain(sections.iter().enumerate().map(|(i, (name, indices))| {
             let label: String = name.chars().filter(|c| !c.is_control() && !"[]:*?/\\'".contains(*c)).take(24).collect();
-            (format!("{} {}", i + 1, label), rows(indices))
+            (format!("{} {}", i + 1, label), rows(table, indices))
         }))
         .collect();
-    let bytes = crate::ods::write_sheets(sheets.iter().map(|(name, rows)| (name.as_str(), rows.as_slice())))?;
+    let bytes = super::catalogue::styled_sheets(
+        sheets.iter().map(|(name, rows)| (name.as_str(), rows.as_slice())),
+        m.spds_enabled().then(|| m.spds_lettering()).as_ref(),
+        work_sheet(work).as_ref(),
+    )?;
     crate::autosave::atomic_write_bytes(Path::new(path), &bytes)
 }
 
 fn export_report_table(c: &str, table: &crate::schedule::Table, path: &str, sheet: &str) -> Result<(), String> {
+    export_report_table_with_xlsx(c, table, path, sheet, schedule::to_xlsx)
+}
+
+pub(super) fn export_report_table_with_xlsx(
+    c: &str,
+    table: &crate::schedule::Table,
+    path: &str,
+    sheet: &str,
+    to_xlsx: impl FnOnce(&crate::schedule::Table, &str) -> Vec<u8>,
+) -> Result<(), String> {
     let xlsx = path.to_lowercase().ends_with(".xlsx");
     if xlsx {
         for value in table.rows.iter().flatten() {
@@ -443,7 +903,7 @@ fn export_report_table(c: &str, table: &crate::schedule::Table, path: &str, shee
             }
         }
     }
-    let bytes = if xlsx { schedule::to_xlsx(table, sheet) } else { schedule::to_csv(table).into_bytes() };
+    let bytes = if xlsx { to_xlsx(table, sheet) } else { schedule::to_csv(table).into_bytes() };
     if bytes.len() as u64 > MAX_FILE {
         return Err(bad(c, "export exceeds the file size limit"));
     }
@@ -466,8 +926,14 @@ fn catalogue_link(s: &mut Session, p: &Value) -> R {
         return Ok(json!({"path":null}));
     }
     require_catalogue_write(s)?;
-    let path = string("catalogue_link", p, "path")?.ok_or("catalogue_link: path is required")?;
-    let path = crate::ods::workbook_path(Path::new(&path))?;
+    let destination = string("catalogue_link", p, "path")?;
+    let path = match &destination {
+        Some(path) => crate::ods::workbook_path(Path::new(path))?,
+        None => s
+            .project_directory()
+            .map(|dir| crate::ods::workbook_path(&dir.join("equipment.ods")))
+            .ok_or("Open or save a project, or specify a catalogue path")??,
+    };
     if s.path.as_ref().and_then(|p| std::path::absolute(p).ok()).as_ref() == Some(&path) {
         return Err("Catalogue path must differ from the project file".into());
     }
@@ -475,6 +941,9 @@ fn catalogue_link(s: &mut Session, p: &Value) -> R {
     let current = s.catalogue_path();
     let already_linked = current == Some(path.as_path());
     let exists = crate::ods::workbook_exists(&path)?;
+    if destination.is_none() && exists {
+        return Err(format!("{} already exists. Use Link Existing to select it.", path.display()));
+    }
     // A project can retain pending edits from a legacy or unavailable approval.
     let resume_pending = current.is_none()
         && exists
@@ -493,7 +962,8 @@ fn catalogue_link(s: &mut Session, p: &Value) -> R {
         use std::io::Write;
         let mut staged =
             tempfile::NamedTempFile::new_in(path.parent().ok_or("Catalogue path needs a parent directory")?).map_err(|e| e.to_string())?;
-        staged.write_all(&crate::ods::write(&crate::ods::catalogue_rows(&model))?).map_err(|e| e.to_string())?;
+        let bytes = crate::ods::write(&crate::ods::catalogue_rows(&model))?;
+        staged.write_all(&super::assemblies::write_to_workbook(bytes, &model)?).map_err(|e| e.to_string())?;
         staged.as_file().sync_all().map_err(|e| e.to_string())?;
         staged.persist_noclobber(&path).map_err(|e| e.to_string())?;
         json!({"path":path,"updated":0})
@@ -547,6 +1017,7 @@ fn catalogue_export(s: &mut Session, p: &Value) -> R {
         return Err("Catalogue path must differ from the project file".into());
     }
     let bytes = crate::ods::write(&crate::ods::catalogue_rows(&s.model))?;
+    let bytes = super::assemblies::write_to_workbook(bytes, &s.model)?;
     crate::autosave::atomic_write_bytes(&path, &bytes)?;
     Ok(json!({"path":path}))
 }
@@ -559,17 +1030,36 @@ pub(crate) fn specification_cell(units: crate::units::Units, kind: schedule::Kin
 }
 
 pub(crate) fn specification_pages(m: &Model, t: &schedule::Table) -> Result<Vec<Drawing>, String> {
-    const WIDTHS: [f32; 9] = [12.0, 146.0, 44.0, 36.0, 44.0, 14.0, 22.0, 22.0, 50.0];
+    layout_specification(m, t, None, |_, _, _, _| {})
+}
+
+pub(super) fn layout_specification(
+    m: &Model,
+    t: &schedule::Table,
+    code: Option<&str>,
+    mut locate: impl FnMut(usize, usize, f32, f32),
+) -> Result<Vec<Drawing>, String> {
+    let framed = code.is_some();
+    let widths =
+        if framed { [15., 130., 60., 40., 40., 20., 20., 20., 50.] } else { [14.0, 144.0, 44.0, 36.0, 44.0, 14.0, 22.0, 22.0, 50.0] };
     const LEFT: f32 = 100.0;
-    const TOP: f32 = 100.0;
-    const BOTTOM: f32 = 1385.0;
+    let top = if framed { 25. } else { 100. };
+    let bottom = |first: bool| {
+        if !framed {
+            1385.
+        } else if first {
+            1185.
+        } else {
+            1385.
+        }
+    };
     if t.rows.is_empty() {
         return Err("no items match the PDF selection".into());
     }
-    if t.columns.len() != WIDTHS.len() || t.rows.len() > crate::model::MAX_POINTS {
+    if t.columns.len() != widths.len() || t.rows.len() > crate::model::MAX_POINTS {
         return Err("specification needs nine columns and at most 10000 rows".into());
     }
-    fn wrap(text: &str, width: f32) -> Result<Vec<String>, String> {
+    fn wrap(m: &Model, text: &str, width: f32) -> Result<Vec<String>, String> {
         if text.chars().count() > 1024 {
             return Err("specification PDF cell exceeds 1024 characters; export CSV or XLSX".into());
         }
@@ -577,7 +1067,7 @@ pub(crate) fn specification_pages(m: &Model, t: &schedule::Table) -> Result<Vec<
             return Err("specification PDF cell contains control characters".into());
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', " ");
-        if !font::supports(&text.replace('\n', " ")) {
+        if !m.spds_enabled() && !font::supports(&text.replace('\n', " ")) {
             return Err("specification PDF cell contains characters the lettering font cannot print; export CSV or XLSX".into());
         }
         let mut out = Vec::new();
@@ -585,7 +1075,7 @@ pub(crate) fn specification_pages(m: &Model, t: &schedule::Table) -> Result<Vec<
             let mut line = String::new();
             for c in paragraph.chars() {
                 line.push(c);
-                if font::width(&line, CELL_TEXT) > width {
+                if m.annotation_width(&line, CELL_TEXT) > width {
                     line.pop();
                     if line.is_empty() {
                         return Err("specification PDF character does not fit its column".into());
@@ -605,15 +1095,15 @@ pub(crate) fn specification_pages(m: &Model, t: &schedule::Table) -> Result<Vec<
         Ok(out)
     }
     fn height(cells: &[Vec<String>]) -> f32 {
-        cells.iter().map(Vec::len).max().unwrap_or(1) as f32 * 20.0 + 20.0
+        cells.iter().map(Vec::len).max().unwrap_or(1) as f32 * 20.0 + 14.0
     }
-    fn row(d: &mut Drawing, cells: &[Vec<String>], y: f32, height: f32) {
+    fn row(widths: [f32; 9], d: &mut Drawing, cells: &[Vec<String>], y: f32, height: f32) {
         let mut x = LEFT;
-        for (cell, width) in cells.iter().zip(WIDTHS) {
+        for (cell, width) in cells.iter().zip(widths) {
             let width = width * DENSITY as f32;
             d.stroke(vec![(x, y), (x + width, y), (x + width, y + height), (x, y + height)], Pen::FINE, INK, None, true);
             for (i, text) in cell.iter().enumerate() {
-                d.text(text, (x + PAD + font::width(text, CELL_TEXT) / 2.0, y + 20.0 + 20.0 * i as f32), CELL_TEXT, INK);
+                d.text(text, (x + PAD + d.text_width(text, CELL_TEXT) / 2.0, y + 17.0 + 20.0 * i as f32), CELL_TEXT, INK);
             }
             x += width;
         }
@@ -635,40 +1125,56 @@ pub(crate) fn specification_pages(m: &Model, t: &schedule::Table) -> Result<Vec<
         }
         Ok(())
     }
+    let titles = [
+        "Поз.",
+        "Наименование и техническая характеристика",
+        "Тип, марка, обозначение документа, опросного листа",
+        "Код продукции",
+        "Поставщик",
+        "Ед. изм.",
+        "Кол.",
+        "Масса 1 ед., кг",
+        "Примечание",
+    ];
     let headings: Vec<_> = t
         .columns
         .iter()
-        .zip(WIDTHS)
-        .map(|(c, width)| wrap(m.language.word(&c.heading), width * DENSITY as f32 - 2.0 * PAD))
+        .zip(widths)
+        .enumerate()
+        .map(|(i, (c, width))| wrap(m, if framed { titles[i] } else { m.language.word(&c.heading) }, width * DENSITY as f32 - 2.0 * PAD))
         .collect::<Result<_, _>>()?;
     let header_height = height(&headings);
     let start = || {
         let mut d = Drawing::new(page(SPECIFICATION_PAPER));
+        d.text_override = (framed || m.spds_enabled()).then(|| m.spds_lettering());
         d.weights = m.line_weights().at(m.units.default_scale());
-        d.text(m.language.word(msg!("Electrical Equipment and Material Specification")), (1050.0, 50.0), TITLE_TEXT, INK);
-        row(&mut d, &headings, TOP, header_height);
+        if !framed {
+            d.text(m.language.word(msg!("Electrical Equipment and Material Specification")), (1050.0, 50.0), TITLE_TEXT, INK);
+        }
+        row(widths, &mut d, &headings, top, header_height);
         d
     };
     let (mut primitives, mut vertices) = (0, 0);
     let mut pages = Vec::new();
     let mut d = start();
     effort(&d, 0, &mut primitives, &mut vertices)?;
-    let mut y = TOP + header_height;
+    let mut y = top + header_height;
     for cells in &t.rows {
-        if cells.len() != WIDTHS.len() {
+        if cells.len() != widths.len() {
             return Err("specification PDF row must have nine cells".into());
         }
+        let position = cells[0].as_u64();
         let cells: Vec<_> = cells
             .iter()
             .zip(&t.columns)
-            .zip(WIDTHS)
-            .map(|((value, column), width)| wrap(&specification_cell(m.units, column.kind, value), width * DENSITY as f32 - 2.0 * PAD))
+            .zip(widths)
+            .map(|((value, column), width)| wrap(m, &specification_cell(m.units, column.kind, value), width * DENSITY as f32 - 2.0 * PAD))
             .collect::<Result<_, _>>()?;
-        let h = height(&cells);
-        if TOP + header_height + h > BOTTOM {
+        let h = if framed { height(&cells).max(40.) } else { height(&cells) };
+        if top + header_height + h > bottom(pages.is_empty() && y == top + header_height) {
             return Err("specification PDF row does not fit a readable A3 page; shorten the cell or export CSV or XLSX".into());
         }
-        if y + h > BOTTOM {
+        if y + h > bottom(pages.is_empty()) {
             if pages.len() >= 63 {
                 return Err("specification PDF needs more than 64 A3 pages; filter by system".into());
             }
@@ -676,10 +1182,15 @@ pub(crate) fn specification_pages(m: &Model, t: &schedule::Table) -> Result<Vec<
             pages.push(d);
             d = start();
             effort(&d, 0, &mut primitives, &mut vertices)?;
-            y = TOP + header_height;
+            y = top + header_height;
         }
         let from = d.prims.len();
-        row(&mut d, &cells, y, h);
+        // Presentation adds unnumbered headings and cross-references. Only actual
+        // positions are navigable, after wrapping and resolving the page break.
+        if let Some(n) = position {
+            locate(pages.len(), n as usize, y / DENSITY as f32, h / DENSITY as f32);
+        }
+        row(widths, &mut d, &cells, y, h);
         effort(&d, from, &mut primitives, &mut vertices)?;
         y += h;
     }
@@ -687,7 +1198,11 @@ pub(crate) fn specification_pages(m: &Model, t: &schedule::Table) -> Result<Vec<
     let count = pages.len();
     for (i, d) in pages.iter_mut().enumerate() {
         let from = d.prims.len();
-        d.text(&format!("{}/{}", i + 1, count), (2000.0, 1425.0), CELL_TEXT, INK);
+        if let Some(code) = code {
+            super::spds::specification_frame(d, m, code, i + 1, count);
+        } else {
+            d.text(&format!("{}/{}", i + 1, count), (2000.0, 1425.0), CELL_TEXT, INK);
+        }
         effort(d, from, &mut primitives, &mut vertices)?;
         d.weigh(|_| true);
     }
@@ -704,7 +1219,7 @@ pub(crate) const CATALOGUE_LINK: Command = edit_files(
     "catalogue_link",
     "Link Catalogue",
     &[],
-    "{path:string|null} bind an ODS catalogue (import existing or create new); null unlinks without deleting the file",
+    "{path?:string|null} bind an ODS catalogue (import existing or create new); omit path to create equipment.ods beside the source IFC or saved project; null unlinks without deleting the file",
     catalogue_link,
     Files::Conditional,
 );
@@ -726,7 +1241,7 @@ pub(crate) const CATALOGUE_EXPORT: Command = other_files(
 pub(crate) const ELECTRICAL_LINE_TABLE: Command = other_files(
     "electrical_line_table",
     "Electrical Line Device Table",
-    "{id?:line id|GUID, system?:string, level?:name|id|GUID, path?:string} read device tables for matching lines, with source and standalone isolators, GUIDs, global traversal marks and explicit terminal addresses. Groups reference row indices by system, floor and line; device_count excludes sources and counts each device once. Optional CSV/XLSX export; at most 10000 rows and copied terminals, 16 MiB of JSON cells. Does not change the project",
+    "{id?:line id|GUID, system?:string, level?:name|id|GUID, path?:string} read device tables for matching lines, with source and standalone isolators, GUIDs, line locks, equipment marks or fallback traversal numbers and explicit terminal addresses. Groups reference row indices by system, floor and line; device_count excludes sources and counts each device once. Optional CSV/XLSX export; at most 10000 rows and copied terminals, 16 MiB of JSON cells. Does not change the project",
     electrical_line_table,
     Files::Conditional,
 );
@@ -745,6 +1260,7 @@ fn catalogue_import(s: &mut Session, p: &Value) -> R {
     let rows = crate::ods::read(&bytes)?;
     let rows = crate::ods::transfer_rows(&s.model, &rows, string("catalogue_import", p, "conflicts")?.as_deref())?;
     let count = crate::ods::apply_catalogue(s.model_mut(), &rows)?;
+    super::assemblies::merge_workbook(s.model_mut(), &bytes)?;
     Ok(json!({"updated":count}))
 }
 
@@ -756,3 +1272,46 @@ pub(crate) const CATALOGUE_IMPORT: Command = edit_files(
     catalogue_import,
     Files::Read,
 );
+
+/// Output primitive for script-defined tabular reports. The script supplies the headings and data.
+pub(crate) const TABLE_XLSX: Command = other_files(
+    "table_xlsx",
+    "Write XLSX Table",
+    "{path:XLSX, headings:[text,…], rows:[[text|number|null,…],…], sheet?:text} write a rectangular table; preserve numeric cells",
+    table_xlsx,
+    Files::Write,
+);
+fn table_xlsx(_: &mut Session, p: &Value) -> R {
+    const C: &str = "table_xlsx";
+    only(C, p, &["path", "headings", "rows", "sheet"])?;
+    let path = string(C, p, "path")?.filter(|p| p.to_ascii_lowercase().ends_with(".xlsx")).ok_or("give an .xlsx path")?;
+    let headings: Vec<String> = serde_json::from_value(p["headings"].clone()).map_err(|_| bad(C, "give column headings"))?;
+    if headings.is_empty() || headings.len() > 256 || headings.iter().any(|h| h.chars().count() > 200 || h.chars().any(char::is_control)) {
+        return Err(bad(C, "give 1 to 256 short printable headings"));
+    }
+    let rows = p["rows"].as_array().filter(|r| r.len() <= MAX_POINTS).ok_or("too many or missing table rows")?;
+    let mut data = Vec::with_capacity(rows.len());
+    let mut size = 0;
+    for row in rows {
+        let cells = row.as_array().filter(|r| r.len() == headings.len()).ok_or("row width differs from headings")?;
+        for cell in cells {
+            if !(cell.is_string() || cell.is_number() || cell.is_null()) {
+                return Err(bad(C, "expected text, numeric or empty cell"));
+            }
+            size += cell.as_str().map_or(32, str::len);
+        }
+        if size > 16 << 20 {
+            return Err(bad(C, "table exceeds 16 MiB"));
+        }
+        data.push(cells.clone());
+    }
+    let table = schedule::Table {
+        columns: headings.into_iter().map(|heading| schedule::Column { heading, kind: schedule::Kind::Text }).collect(),
+        rows: data,
+        ids: vec![],
+        totals: None,
+    };
+    let sheet = string(C, p, "sheet")?.unwrap_or_else(|| "Report".to_string());
+    export_report_table(C, &table, &path, &sheet)?;
+    Ok(json!({"path":path,"rows":table.rows.len()}))
+}

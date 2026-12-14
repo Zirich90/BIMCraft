@@ -42,6 +42,7 @@ pub(crate) struct EquipmentDraft {
     type_guid: Option<bimcraft_core::ids::Guid>,
     system: String,
     quantity: u32,
+    last_import: Option<(PathBuf, Result<u64, String>)>,
     import_conflicts: Option<&'static str>,
     carrier_policy: Option<(f64, bool, Profile)>,
     section_draft: Option<SectionDraft>,
@@ -56,6 +57,7 @@ impl Default for EquipmentDraft {
             type_guid: None,
             system: String::new(),
             quantity: 1,
+            last_import: None,
             import_conflicts: None,
             carrier_policy: None,
             section_draft: None,
@@ -72,8 +74,15 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 }
 
 impl BimApp {
+    pub(crate) fn inline_catalogue_error(&self) -> bool {
+        self.show_catalogue
+            && self.status.error
+            && matches!(&self.equipment_draft.last_import, Some((_, Err(message))) if message == &self.status.text)
+    }
+
     pub(crate) fn catalogue_window(&mut self, ctx: &Context) {
         if !self.show_catalogue {
+            self.equipment_draft.last_import = None;
             self.equipment_draft.carrier_policy = None;
             self.equipment_draft.section_draft = None;
             return;
@@ -98,6 +107,10 @@ impl BimApp {
         let response = egui::Modal::new(egui::Id::new("equipment-catalogue")).show(ctx, |ui| {
             ui.set_width(540.0);
             ui.heading(t("Equipment Catalogue"));
+            if self.assembly_button(ui) {
+                self.device_library = None;
+                self.show_catalogue = false;
+            }
             egui::ScrollArea::vertical()
                 .id_salt("equipment-catalogue-content")
                 .auto_shrink([false, false])
@@ -158,6 +171,11 @@ impl BimApp {
                         for (label, save) in [(bimcraft_i18n::msg!("Link Existing..."), false), (bimcraft_i18n::msg!("Create..."), true)] {
                             if ui.add_enabled(writable, egui::Button::new(t(label))).clicked() {
                                 let dialog = rfd::AsyncFileDialog::new().add_filter(t("OpenDocument Spreadsheet"), &["ods"]);
+                                let dialog = if let Some(directory) = self.session.project_directory() {
+                                    dialog.set_directory(directory)
+                                } else {
+                                    dialog
+                                };
                                 let dialog = if save { dialog.set_file_name("equipment.ods") } else { dialog };
                                 self.ask_file(ctx, dialog, save, |app, path| {
                                     app.run("catalogue_link", json!({"path":path.to_string_lossy()}));
@@ -167,7 +185,7 @@ impl BimApp {
                     });
                     ui.separator();
                     ui.label(t("Conflicting imported products"));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.radio_value(&mut self.equipment_draft.import_conflicts, None, t("Report conflict"));
                         ui.radio_value(&mut self.equipment_draft.import_conflicts, Some("update"), t("Update product"));
                         ui.radio_value(&mut self.equipment_draft.import_conflicts, Some("copy"), t("Create separate product"));
@@ -178,8 +196,34 @@ impl BimApp {
                         self.ask_file(ctx, dialog, false, move |app, path| {
                             let mut params = json!({"path":path.to_string_lossy()});
                             params["conflicts"] = json!(conflicts.unwrap_or("error"));
-                            app.run("catalogue_import", params);
+                            let result = app
+                                .run("catalogue_import", params)
+                                .and_then(|r| r["updated"].as_u64())
+                                .ok_or_else(|| app.status.text.clone());
+                            app.equipment_draft.last_import = Some((path, result));
                         });
+                    }
+                    if let Some((path, result)) = &self.equipment_draft.last_import {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        match result {
+                            Ok(count) => {
+                                ui.label(tf("{} · Imported rows: {}", &[&name, &count.to_string()]))
+                                    .on_hover_text(path.display().to_string());
+                            }
+                            Err(error) => {
+                                ui.colored_label(ui.visuals().error_fg_color, tf("{} · Import failed", &[&name]))
+                                    .on_hover_text(path.display().to_string());
+                                if let Some(product) = error
+                                    .strip_prefix("ODS product `")
+                                    .and_then(|s| s.strip_suffix("` conflicts with this project; choose conflicts: update or copy"))
+                                {
+                                    ui.label(tf("{} already exists. Choose how to resolve the conflict and import again.", &[product]))
+                                        .on_hover_text(error);
+                                } else {
+                                    ui.label(error);
+                                }
+                            }
+                        }
                     }
                     ui.separator();
                     ui.strong(t("Equipment without placement"));
@@ -240,6 +284,9 @@ impl BimApp {
             ctx.request_repaint();
         }
         if close || response.should_close() {
+            if self.inline_catalogue_error() {
+                self.status = Status::default();
+            }
             self.show_catalogue = false;
         }
     }
@@ -488,6 +535,18 @@ impl BimApp {
     }
 
     pub(crate) fn poll_catalogue(&mut self, ctx: &Context) {
+        if self.session.catalogue_path().is_none()
+            && let Some(project) = self.session.path.clone()
+        {
+            ctx.request_repaint_after(Duration::from_secs(2));
+            let now = ctx.input(|i| i.time);
+            if now >= self.catalogue.next_check {
+                self.session.discover_project_catalogue(&project);
+                if self.session.catalogue_path().is_none() {
+                    self.catalogue.next_check = now + 2.0;
+                }
+            }
+        }
         self.sync_catalogue(ctx, false);
     }
 

@@ -246,7 +246,8 @@ fn type_row(ed: &mut FamilyEditor, ui: &mut Ui) {
                 d.said = Some(t("The last type can't be deleted: a family needs a type to place.").to_string());
             } else {
                 d.said = None;
-                ed.types.remove(ed.picked);
+                let (gone, _) = ed.types.remove(ed.picked);
+                ed.device_passports.remove(&gone);
                 ed.picked = ed.picked.min(ed.types.len() - 1);
             }
         }
@@ -506,11 +507,17 @@ fn naming(ctx: &Context, ed: &mut FamilyEditor) {
         } else {
             if n.rename {
                 if let Some((was, _)) = ed.types.get_mut(ed.picked) {
+                    if let Some(passport) = ed.device_passports.remove(was) {
+                        ed.device_passports.insert(name.clone(), passport);
+                    }
                     *was = name;
                 }
             } else {
                 // Revit's New Type starts from the type shown: its values copied.
                 let set = ed.types.get(ed.picked).map(|(_, s)| s.clone()).unwrap_or_default();
+                if let Some(passport) = ed.types.get(ed.picked).and_then(|(ty, _)| ed.device_passports.get(ty)).cloned() {
+                    ed.device_passports.insert(name.clone(), passport);
+                }
                 ed.types.push((name, set));
                 ed.picked = ed.types.len() - 1;
             }

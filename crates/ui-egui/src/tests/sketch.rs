@@ -3,6 +3,7 @@
 
 use super::*;
 use bimcraft_core::sketch::SketchLine;
+use egui_kittest::kittest::NodeT;
 
 /// The plan with the box of walls floored, the floor selected.
 fn floored() -> (Harness<'static, BimApp>, Id) {
@@ -36,6 +37,81 @@ fn low_voltage_ribbon_sketches_a_fire_zone() {
     let Some(Element::FireZone(zone)) = h.state().session.model.elements.get(zones[0]) else { panic!("missing zone") };
     assert_eq!(zone.kind, bimcraft_core::model::FireZoneKind::Detection);
     assert_eq!(zone.boundary.len(), 4);
+}
+
+#[test]
+fn focus_fire_zone_applies_one_draft_and_rejects_an_open_boundary() {
+    let mut h = bimcraft(&format!(
+        r#"{BOX}
+room {{"point":[3000,3000],"name":"Office","number":"01"}}
+level {{"name":"Upper","elevation":4000}}"#
+    ));
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    h.run();
+    let level = h.state().plan_level().unwrap();
+    let guid = h.state().session.model.guid(level);
+    let room = ids(&h, "room")[0];
+    let room_guid = h.state().session.model.guid(room);
+    let steps = h.state().session.history().len();
+    press(&mut h, "Detection Zone");
+    press(&mut h, "Apply");
+    assert!(h.state().status.error);
+    press(&mut h, "Rectangle");
+    click(&mut h, P2(1000.0, 1000.0));
+    click(&mut h, P2(5500.0, 4500.0));
+    assert_eq!(sketched(&h), 4);
+    h.get_by_value("Main Space").click();
+    h.run();
+    press(&mut h, "Above Suspended Ceiling");
+    type_into(&mut h, "Base Offset", "2700");
+    type_into(&mut h, "Height", "-600");
+    press(&mut h, "Apply");
+    assert!(h.state().status.error && h.state().status.text.contains("positive height"));
+    assert!(ids(&h, "fire_zone").is_empty());
+    type_into(&mut h, "Height", "600");
+    h.get_by_value("By Boundary").click();
+    h.run();
+    press(&mut h, "Include");
+    assert_eq!(h.state().session.history().len(), steps);
+    assert!(ids(&h, "fire_zone").is_empty());
+    press(&mut h, "Apply");
+    assert!(h.state().sketch.is_none(), "{}", h.state().status.text);
+    let id = ids(&h, "fire_zone")[0];
+    let get = |h: &Harness<BimApp>| match h.state().session.model.elements.get(id) {
+        Some(Element::FireZone(zone)) => zone.clone(),
+        _ => panic!("zone missing"),
+    };
+    let before = get(&h);
+    assert_eq!(before.level, guid);
+    assert_eq!((before.base_offset, before.height), (2700., 600.));
+    assert_eq!(before.space, Some(bimcraft_core::model::DetectorSpace::Plenum));
+    assert_eq!(before.include_rooms, vec![room_guid]);
+    assert_eq!(h.state().session.history().len(), steps + 1);
+
+    press(&mut h, "Edit Boundary");
+    click(&mut h, P2(3000., 1000.));
+    key(&mut h, Key::Delete);
+    press(&mut h, "Apply");
+    assert!(h.state().status.error && h.state().status.text.contains("loop is open"));
+    key(&mut h, Key::Escape);
+    assert!(h.state().sketch.is_none());
+    assert_eq!(get(&h), before);
+
+    press(&mut h, "Edit Boundary");
+    h.get_by_value("Include").click();
+    h.run();
+    press(&mut h, "Exclude");
+    click(&mut h, P2(3000., 1000.));
+    drag(&mut h, P2(1000., 1000.), P2(1200., 1300.));
+    assert_eq!(get(&h), before);
+    press(&mut h, "Apply");
+    let after = get(&h);
+    assert_ne!(after.boundary, before.boundary);
+    assert!(after.include_rooms.is_empty());
+    assert_eq!(after.exclude_rooms, vec![room_guid]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(get(&h), before);
 }
 
 #[test]
@@ -414,4 +490,131 @@ fn a_picked_line_of_a_roofs_sketch_shows_its_slope_in_properties_and_sets_it_in_
         click(&mut f, P2(4000.0, 6000.0));
         assert!(f.query_by_role_and_label(Role::TextInput, "Slope").is_none(), "rev {rev}");
     }
+}
+
+#[test]
+fn focus_notification_zone_uses_the_shared_editor_and_shows_its_composition() {
+    let mut h = bimcraft(BOX);
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    h.run();
+    press(&mut h, "Notification Zone");
+    press(&mut h, "Rectangle");
+    click(&mut h, P2(2000., 1000.));
+    click(&mut h, P2(6000., 4000.));
+    type_into(&mut h, "Height", "2700");
+    press(&mut h, "Apply");
+    let id = ids(&h, "fire_zone")[0];
+    let Some(Element::FireZone(zone)) = h.state().session.model.elements.get(id) else { panic!("missing zone") };
+    assert_eq!(zone.kind, bimcraft_core::model::FireZoneKind::Notification);
+    assert_eq!(zone.height, 2700.);
+    assert!(zone.notify.is_empty() && zone.space.is_none());
+    press(&mut h, "Edit Boundary");
+    type_into(&mut h, "Height", "1800");
+    press(&mut h, "Apply");
+    h.state_mut().run("undo", serde_json::json!({}));
+    h.run();
+    let Some(Element::FireZone(zone)) = h.state().session.model.elements.get(id) else { panic!("missing zone") };
+    assert_eq!(zone.height, 2700.);
+    h.state_mut().selection = vec![id];
+    h.run();
+    h.get_all_by_label("Zone composition").min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click_accesskit();
+    h.run();
+    h.get_by_label("No notification devices in this zone.");
+}
+
+#[test]
+fn focus_notification_matrix_edits_existing_links_and_undo_restores_them() {
+    let mut h = bimcraft(BOX);
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    let level = h.state().session.model.levels()[0].0;
+    for (name, kind) in [("S", "notification"), ("D", "detection")] {
+        let notify = ids(&h, "fire_zone");
+        h.state_mut().run(
+            "fire_zone",
+            serde_json::json!({"zone":{"name":name,"kind":kind,"level":level,"height":3000,
+            "boundary":[[0,0],[3000,0],[3000,3000],[0,3000]],"notify":notify}}),
+        );
+    }
+    h.run();
+    let zones = ids(&h, "fire_zone");
+    let (target, source) = (zones[0], zones[1]);
+    let links = |app: &BimApp| {
+        let Some(Element::FireZone(z)) = app.session.model.elements.get(source) else { panic!("missing source") };
+        z.notify.clone()
+    };
+    let original = vec![h.state().session.model.guid(target)];
+    assert_eq!(links(h.state()), original);
+    press(&mut h, "Notification matrix");
+    let cell = format!("D ({source}) → S ({target})");
+    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
+    h.run();
+    assert!(links(h.state()).is_empty());
+    h.state_mut().run("undo", serde_json::json!({}));
+    h.run();
+    assert_eq!(links(h.state()), original);
+    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
+    h.run();
+    assert!(links(h.state()).is_empty());
+    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
+    h.run();
+    assert_eq!(links(h.state()), original);
+}
+
+#[test]
+fn focus_soue_acoustics_opens_empty_zone() {
+    let mut h = bimcraft(BOX);
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    let level = h.state().session.model.levels()[0].0;
+    h.state_mut().run(
+        "fire_zone",
+        serde_json::json!({"zone":{"name":"S","kind":"notification","level":level,"height":3000,
+        "boundary":[[0,0],[3000,0],[3000,3000],[0,3000]]}}),
+    );
+    h.run();
+    press(&mut h, "Sound coverage");
+    h.get_by_label("No sound sources in this zone.");
+    h.state_mut().run("component", serde_json::json!({"family":"Sounder","at":[1200,1100]}));
+    h.run();
+    h.get_by_label("Background noise");
+    let id = *ids(&h, "component").last().unwrap();
+    h.state_mut().run("move", serde_json::json!({"ids":[id],"by":[4000,0]}));
+    h.run();
+    h.get_by_label("No sound sources in this zone.");
+    h.state_mut().run("undo", serde_json::json!({}));
+    h.run();
+    h.get_by_label("Background noise");
+}
+
+#[test]
+fn focus_fire_report_tracks_matrix_and_empty_zone_after_undo() {
+    let mut h = bimcraft(BOX);
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    h.set_size(egui::vec2(1390., 910.));
+    let level = h.state().session.model.levels()[0].0;
+    for (name, kind) in [("S", "notification"), ("D", "detection")] {
+        h.state_mut().run(
+            "fire_zone",
+            serde_json::json!({"zone":{"name":name,"kind":kind,"level":level,"height":3000,
+            "boundary":[[0,0],[3000,0],[3000,3000],[0,3000]]}}),
+        );
+    }
+    h.run();
+    let zones = ids(&h, "fire_zone");
+    let (target, source) = (zones[0], zones[1]);
+    press(&mut h, "Systems");
+    press(&mut h, "Network issues");
+    let missing = "No notification target · D";
+    assert_eq!(h.query_all_by_label(missing).count(), 1);
+    assert_eq!(h.query_all_by_label("No sound sources in this zone. · S").count(), 1);
+    assert!(h.query_by_label("Uncovered points: 144 of 144 · D").is_some());
+    h.query_all_by_label("Notification matrix").find(|n| n.accesskit_node().role() == Role::Button).unwrap().click_accesskit();
+    h.run();
+    assert!(h.state().notification_matrix);
+    let cell = format!("D ({source}) → S ({target})");
+    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
+    h.run();
+    assert!(h.query_by_label(missing).is_none());
+    h.state_mut().run("undo", serde_json::json!({}));
+    h.run();
+    assert_eq!(h.query_all_by_label(missing).count(), 1);
 }

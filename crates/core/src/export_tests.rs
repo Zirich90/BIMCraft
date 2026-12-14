@@ -454,3 +454,74 @@ fn a_print_set_holds_views_and_sheets_by_guid_and_exports_as_one_pdf() {
     assert!(!s.model.print_sets.contains_key("Issue A"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn ios5_sheet_order_persists_and_drives_numbers_after_rearranging_and_deleting() {
+    let mut s = project();
+    let a = s.model.sheets()[0];
+    let level = s.model.levels()[0].0;
+    run(&mut s, "sheet", json!({"number":"67","name":"Схема","fields":{"SHEET_NUMBER":"65"}}));
+    let b = s.model.sheet_numbered("67").unwrap();
+    run(&mut s, "print_set", json!({"name":"ИОС5","views":[b,level,a],"first_sheet":"СКС-009"}));
+    assert_eq!(s.model.sheet(a).unwrap().number, "СКС-010");
+    assert_eq!(crate::sheet::title_values(&s.model, b)["SHEET_NUMBER"], "СКС-009");
+    let old = s.model.clone();
+    assert!(s.execute("print_set", &json!({"name":"ИОС5","first_sheet":"X"})).is_err());
+    assert!(s.execute("print_set", &json!({"name":"Дубль","views":[b],"first_sheet":"1"})).is_err());
+    assert!(s.execute("modify", &json!({"id":a,"number":"42"})).is_err());
+    assert_eq!(s.model, old);
+    run(&mut s, "print_set", json!({"name":"ИОС5","views":[a,level,b]}));
+    assert_eq!(s.model.sheet(b).unwrap().number, "СКС-010");
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.model, old);
+    run(&mut s, "print_set", json!({"name":"ИОС5","remove":[b]}));
+    assert_eq!(s.model.sheet(a).unwrap().number, "СКС-009");
+    assert_eq!(s.model.sheet(b).unwrap().number, "СКС-010");
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.model, old);
+    let dir = folder("ios5-order");
+    run(&mut s, "export", json!({"format":"pdf","print_set":"ИОС5","path":dir.join("order.pdf")}));
+    let file = dir.join("order.bimcraft");
+    run(&mut s, "save", json!({"path":file}));
+    let mut t = Session::new();
+    run(&mut t, "open", json!({"path":file}));
+    assert_eq!(t.model.print_sets, old.print_sets);
+    run(&mut t, "delete", json!({"ids":[b]}));
+    assert_eq!(t.model.sheet(a).unwrap().number, "СКС-009");
+    run(&mut s, "print_set", json!({"name":"ИОС5","first_sheet":null}));
+    assert_eq!(crate::sheet::title_values(&s.model, b)["SHEET_NUMBER"], "65");
+}
+
+#[test]
+fn ios5_form3_counts_only_numbered_sheets_in_print_order() {
+    let mut s = project();
+    let mut params = json!(crate::titleblock::form3::template());
+    params["name"] = json!("СПДС");
+    run(&mut s, "title_block", params);
+    let level = s.model.levels()[0].0;
+    for n in ["1", "2"] {
+        run(&mut s, "sheet", json!({"number":n,"name":"План","title_block":"СПДС"}));
+    }
+    let a = s.model.sheet_numbered("1").unwrap();
+    let b = s.model.sheet_numbered("2").unwrap();
+    let values = |s: &Session, id: crate::model::Id| {
+        let v = crate::sheet::title_values(&s.model, id);
+        (v["SHEET_NUMBER"].clone(), v["SHEET_COUNT"].clone())
+    };
+    let pair = |n: &str, c: &str| (n.to_string(), c.to_string());
+    assert_eq!(values(&s, a), pair("1", ""));
+    run(&mut s, "print_set", json!({"name":"ИОС5","views":[level,b,a],"first_sheet":"66"}));
+    assert_eq!(values(&s, b), pair("66", "2"));
+    assert_eq!(values(&s, a), pair("67", ""));
+    run(&mut s, "print_set", json!({"name":"ИОС5","views":[a,b]}));
+    assert_eq!(values(&s, a), pair("66", "2"));
+    assert_eq!(values(&s, b), pair("67", ""));
+    run(&mut s, "print_set", json!({"name":"ИОС5","remove":[b]}));
+    assert_eq!(values(&s, a), pair("", "1"));
+    assert_eq!(s.model.sheet(a).unwrap().number, "66");
+    run(&mut s, "undo", json!({}));
+    assert_eq!(values(&s, a), pair("66", "2"));
+    let to = folder("ios5-form3").join("issue.pdf");
+    run(&mut s, "export", json!({"format":"pdf","print_set":"ИОС5","path":to}));
+    assert_eq!(String::from_utf8_lossy(&std::fs::read(&to).unwrap()).matches("/Type/Page/").count(), 2);
+}

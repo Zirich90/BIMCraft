@@ -1,7 +1,7 @@
 //! Detector bays and mounting surfaces under ceiling beams (SP 484 Amendment 1, 6.6.36 and 6.6.38).
 
+use super::{Beam, TOL};
 use crate::geom::{self, P2, Region};
-use crate::model::{Element, Model, TOL};
 
 struct Band {
     lo: f64,
@@ -365,27 +365,29 @@ fn row(lo: f64, hi: f64, reach: f64, across: f64, clearance: f64, remaining: usi
     Ok((0..count as usize).map(|i| (lo + pitch * (i as f64 + 0.5)).clamp(lo + clearance, hi - clearance)).collect())
 }
 
-pub(crate) fn layout(model: &Model, room: &Region, elevations: (f64, f64), reach: f64, heat: bool) -> Result<Option<Layout>, &'static str> {
+pub(crate) fn layout(
+    beams: &[Beam],
+    room: &Region,
+    elevations: (f64, f64),
+    reach: f64,
+    heat: bool,
+) -> Result<Option<Layout>, &'static str> {
     let (floor, ceiling) = elevations;
     let height = ceiling - floor;
     let mut layout =
         Layout { axis: P2(0.0, 0.0), stretch: 1.0, bands: Vec::new(), oblique: Vec::new(), bays: Vec::new(), reach, crossed: false };
     let mut transverse = reach;
-    for element in model.elements.values().filter(|element| matches!(element, Element::Beam(_))) {
-        let Some(beam) = model.run_geom(element) else { continue };
-        let (bottom, top) = beam.z_span();
-        if bottom >= ceiling - TOL || top < ceiling - TOL {
-            continue;
-        }
-        let footprint = beam.footprint();
+    for beam in beams {
+        let bottom = beam.bottom;
+        let footprint = beam.footprint.clone();
         if !intersects(room, &footprint) {
             continue;
         }
         if bottom <= floor + TOL {
             return Err("a ceiling beam reaches the floor of the detector compartment");
         }
-        let direction = P2(beam.b[0] - beam.a[0], beam.b[1] - beam.a[1]).unit();
-        if beam.round || beam.roll.abs() > 1e-9 || (beam.a[2] - beam.b[2]).abs() > TOL || direction.length() < 0.5 {
+        let direction = beam.direction;
+        if !beam.horizontal || direction.length() < 0.5 {
             return Err("automatic detector placement requires horizontal rectangular ceiling beams");
         }
         if layout.bands.is_empty() {

@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bimcraft_assistant::net::Net;
-use bimcraft_assistant::{Chat, Line, Provider, Status, Todo, Usage, clip, key_ok, model_ok, seal};
+use bimcraft_assistant::{Chat, Line, Provider, Status, Todo, Usage, key_ok, model_ok, seal};
 use bimcraft_core::bridge::Access;
 use bimcraft_i18n::msg;
 use egui::{Color32, Context, Frame, Key, RichText, ScrollArea, Shape, Stroke, TextEdit, Ui, Vec2};
@@ -79,6 +79,8 @@ pub struct State {
     /// reads that project's saved chat), and the revision of the chat that file holds.
     chat_for: Option<Option<std::path::PathBuf>>,
     saved_rev: usize,
+    edited: std::sync::Weak<bimcraft_core::model::Model>,
+    targets: BTreeSet<bimcraft_core::ids::Guid>,
 }
 
 impl Default for State {
@@ -102,6 +104,8 @@ impl Default for State {
             over_at: None,
             chat_for: None,
             saved_rev: 0,
+            edited: Default::default(),
+            targets: Default::default(),
         }
     }
 }
@@ -114,11 +118,17 @@ impl State {
 
     /// The key from the provider's environment variable, when it is one.
     fn env_key(&self) -> Option<String> {
+        if self.provider == Provider::Codex {
+            return None;
+        }
         (self.env)(self.provider.env()).map(|k| k.trim().to_string()).filter(|k| key_ok(k))
     }
 
     /// The key a send uses: the environment's, else the typed one.
     pub(crate) fn key(&self) -> String {
+        if self.provider == Provider::Codex {
+            return String::new();
+        }
         self.env_key().unwrap_or_else(|| self.key.0.trim().to_string())
     }
 
@@ -128,6 +138,8 @@ impl State {
         if let Some(chat) = self.chat.as_mut() {
             chat.reset();
         }
+        self.edited = Default::default();
+        self.targets.clear();
         self.chat_for = None;
         self.input.clear();
     }
@@ -325,7 +337,24 @@ impl BimApp {
         // The assistant is an agent as the control port's are: a window that lets agents only read lets it only read.
         let access = if self.agents.edit && !self.cowork_ai.reads_only { Access::Edit } else { Access::Read };
         let Some(chat) = self.assistant.chat.as_mut() else { return };
+        let before = Arc::downgrade(&self.session.model);
         let changed = chat.poll(&mut self.session, access);
+        if changed && !before.ptr_eq(&Arc::downgrade(&self.session.model)) {
+            self.assistant.edited = Arc::downgrade(&self.session.model);
+            // Only use results actually returned by the running tools in this turn.
+            for line in chat.log.iter().rev().take_while(|l| !matches!(l, Line::You(_))) {
+                if let Line::Used { name, result, error: false, .. } = line
+                    && name == "execute"
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(result)
+                {
+                    for id in std::iter::once(&v["id"]).chain(v["ids"].as_array().into_iter().flatten()).filter_map(|v| v.as_u64()) {
+                        if let Some(guid) = self.session.model.elements.guid(id) {
+                            self.assistant.targets.insert(guid);
+                        }
+                    }
+                }
+            }
+        }
         let used = chat.take_usage();
         if used != Usage::default() {
             let project = self.session.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -403,7 +432,7 @@ impl BimApp {
             on if session && !on.is_empty() => on.clone(),
             _ => format!("{} · {}", a.provider.name(), a.model),
         };
-        let no_key = (!session && a.env_key().is_none() && !key_ok(a.key.0.trim()))
+        let no_key = (!session && a.provider != Provider::Codex && a.env_key().is_none() && !key_ok(a.key.0.trim()))
             .then(|| if a.locked() { t(LOCKED) } else { t("No API key yet. Add one in the Assistant settings.") }.to_string());
         // Sticking to the bottom is for a conversation under way: before it, the palette shows its top.
         let talking = !shown.map_or(a.log(), |s| s.log.as_slice()).is_empty();
@@ -421,6 +450,8 @@ impl BimApp {
                         && let Some(chat) = self.assistant.chat.as_mut()
                     {
                         chat.clear();
+                        self.assistant.edited = Default::default();
+                        self.assistant.targets.clear();
                     }
                 });
                 if let Some(note) = no_key {
@@ -435,6 +466,25 @@ impl BimApp {
                     (Some(s), _) => checklist(ui, &s.todos),
                     (None, Some(chat)) => checklist(ui, &chat.todos),
                     (None, None) => {}
+                }
+                if !busy
+                    && !session
+                    && self.assistant.edited.ptr_eq(&Arc::downgrade(&self.session.model))
+                    && self.session.history().last().is_some_and(|label| step_label(label).is_some())
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.assistant.targets.is_empty() && ui.small_button(t(msg!("Show on plan"))).clicked() {
+                            let ids = self.assistant.targets.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+                            self.select_named(&ids, false, true);
+                            if self.interface == crate::settings::Interface::Engineer && ui.ctx().content_rect().width() < 930.0 {
+                                self.toggle_assistant();
+                            }
+                        }
+                        if ui.small_button(t(msg!("Undo assistant edit"))).clicked() {
+                            self.run("undo", serde_json::json!({}));
+                            self.assistant.edited = Default::default();
+                        }
+                    });
                 }
                 if busy {
                     // Not a spinner: the reply wakes the window, so nothing needs a frame after frame meanwhile.
@@ -467,29 +517,38 @@ impl BimApp {
                 a.model = a.provider.default_model().into();
             }
         });
-        // The model's id is typed (any the provider has), with a drop-down of the ones worth suggesting. Laid out from the right, so the
-        // field takes exactly what the drop-down leaves: a row wider than its page would widen the window, frame after frame.
-        ui.horizontal(|ui| {
-            let l = ui.label(t("Model"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("assistant-models").selected_text("").width(0.0).show_ui(ui, |ui| {
-                    for m in a.provider.models() {
-                        if ui.selectable_label(a.model == *m, *m).clicked() {
-                            a.model = (*m).into();
-                        }
-                    }
-                });
-                let width = ui.available_width().max(40.0);
-                ui.add_sized([width, 20.0], TextEdit::singleline(&mut a.model).hint_text(a.provider.default_model())).labelled_by(l.id);
+        if a.provider == Provider::Codex {
+            egui::ComboBox::from_label(t("Model")).selected_text(&a.model).show_ui(ui, |ui| {
+                for model in a.provider.models() {
+                    ui.selectable_value(&mut a.model, (*model).to_string(), *model);
+                }
             });
-        });
-        heading(ui, msg!("API key"));
-        if let Some(var) = a.env_key().map(|_| a.provider.env()) {
-            ui.label(RichText::new(tf("Using the key in {}", &[var])).color(pal().muted));
-        } else if a.locked() {
-            a.unlock_ui(ui);
+            ui.label(t("Uses your Codex login. To sign in, run codex login."));
         } else {
-            a.key_ui(ui);
+            // The model's id is typed (any the provider has), with a drop-down of the ones worth suggesting. Laid out from the right, so the
+            // field takes exactly what the drop-down leaves: a row wider than its page would widen the window, frame after frame.
+            ui.horizontal(|ui| {
+                let l = ui.label(t("Model"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("assistant-models").selected_text("").width(0.0).show_ui(ui, |ui| {
+                        for m in a.provider.models() {
+                            if ui.selectable_label(a.model == *m, *m).clicked() {
+                                a.model = (*m).into();
+                            }
+                        }
+                    });
+                    let width = ui.available_width().max(40.0);
+                    ui.add_sized([width, 20.0], TextEdit::singleline(&mut a.model).hint_text(a.provider.default_model())).labelled_by(l.id);
+                });
+            });
+            heading(ui, msg!("API key"));
+            if let Some(var) = a.env_key().map(|_| a.provider.env()) {
+                ui.label(RichText::new(tf("Using the key in {}", &[var])).color(pal().muted));
+            } else if a.locked() {
+                a.unlock_ui(ui);
+            } else {
+                a.key_ui(ui);
+            }
         }
         heading(ui, msg!("Tokens used"));
         a.usage_ui(ui, self.session.path.as_deref());
@@ -635,7 +694,7 @@ impl BimApp {
             a.input = text;
             return;
         }
-        if !key_ok(&key) {
+        if a.provider != Provider::Codex && !key_ok(&key) {
             let note = if locked {
                 t(LOCKED).to_string()
             } else {
@@ -650,7 +709,10 @@ impl BimApp {
         let ctx = ctx.clone();
         chat.wake = Arc::new(move || ctx.request_repaint());
         chat.send(&text, &key);
-        if !chat.busy() {
+        if chat.busy() {
+            a.targets.clear();
+            a.edited = Default::default();
+        } else {
             // Refused (the conversation is too long, say): the message is still there to send, and the note says why.
             a.input = text;
         }
@@ -752,17 +814,30 @@ fn log_line(ui: &mut Ui, i: usize, line: &Line) {
         Line::Says(text) => {
             ui.horizontal_top(|ui| {
                 marker(ui, Marker::Dot(pal().text));
-                wrap(ui, RichText::new(text));
+                let mut job = egui::text::LayoutJob::default();
+                let mut rest = text.as_str();
+                while let Some((plain, after)) = rest.split_once("**") {
+                    let Some((bold, tail)) = after.split_once("**") else { break };
+                    RichText::new(plain).append_to(&mut job, ui.style(), Default::default(), egui::Align::Center);
+                    RichText::new(bold).strong().append_to(&mut job, ui.style(), Default::default(), egui::Align::Center);
+                    rest = tail;
+                }
+                RichText::new(rest).append_to(&mut job, ui.style(), Default::default(), egui::Align::Center);
+                ui.add(egui::Label::new(job).wrap());
             });
         }
         Line::Used { name, args, result, error } => {
-            let (dot, ink) = if *error { (pal().error, pal().error) } else { (pal().context, pal().muted) };
-            ui.horizontal_top(|ui| {
-                marker(ui, Marker::Dot(dot));
-                ui.add(egui::Label::new(RichText::new(name).strong()).wrap());
-                wrap(ui, RichText::new(clip(args, 120)).small().monospace().color(pal().muted));
+            let label = match name.as_str() {
+                "execute" => msg!("Model command"),
+                "inspect_model" => msg!("Model overview"),
+                "query_elements" => msg!("Element search"),
+                "list_commands" => msg!("Command search"),
+                other => other,
+            };
+            egui::CollapsingHeader::new(t(label)).id_salt(("assistant-result", i)).default_open(*error).show(ui, |ui| {
+                wrap(ui, RichText::new(args).small().monospace());
+                wrap(ui, RichText::new(result).small().monospace().color(if *error { pal().error } else { pal().muted }));
             });
-            ui.indent(("assistant-result", i), |ui| wrap(ui, RichText::new(result).small().monospace().color(ink)));
         }
         Line::Note(text) => wrap(ui, RichText::new(text).color(pal().error)),
     }

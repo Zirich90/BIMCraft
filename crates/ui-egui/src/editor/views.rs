@@ -40,6 +40,11 @@ pub(crate) struct Views {
     pub(crate) detail: bimcraft_core::graphics::Detail,
     /// The Reference Plane tool, on, with its first click once made.
     pub(crate) drawing: Option<Option<P2>>,
+    pub(super) paper_drawing: Option<super::paper_symbols::Drawing>,
+    pub(super) paper_drag: Option<super::paper_symbols::Drag>,
+    pub(super) paper_selection: std::collections::BTreeSet<usize>,
+    pub(super) paper_box: Option<egui::Pos2>,
+    pub(super) paper_copy: Option<Option<P2>>,
     /// The plane selected, by GUID.
     pub(crate) plane: Option<Guid>,
     /// The plane being dragged: where the pointer was, in the view's millimetres.
@@ -185,6 +190,10 @@ impl Views {
         if self.shown != which {
             self.shown = which;
             self.drawing = None;
+            self.paper_drawing = None;
+            self.paper_drag = None;
+            self.paper_box = None;
+            self.paper_copy = None;
             self.picking = None;
             self.drag = None;
             self.dimensioning = None;
@@ -312,6 +321,18 @@ impl FamilyEditor {
         let values = self.values();
         let shown = temp_hide::without(&f, |i| self.temp_hidden_form(i)).unwrap_or_else(|| f.clone());
         let mut model = self.scratch(base, &shown)?;
+        if f.is_annotation() {
+            let bounds = bimcraft_core::family::annotation::bounds(&f, &values)?;
+            let mut st = fv::stage(model, &f, &values, &|_| false);
+            let [lo, hi] = bounds.unwrap_or([P2(-4.0, -4.0), P2(4.0, 4.0)]);
+            st.room = ([lo.0.min(-4.0), lo.1.min(-4.0), 0.0], [hi.0.max(4.0), hi.1.max(4.0), 0.0]);
+            if self.views.paper_drag.is_some()
+                && let Some(c) = &self.views.cache
+            {
+                st.room = c.staged.room;
+            }
+            return Ok(st);
+        }
         let mut ghost_id = None;
         // F8: what the view's Visibility Settings leave out, at the document's Detail Level, drawn halftone too.
         let cut = model.levels().first().map_or(bimcraft_core::model::CUT_HEIGHT, |(_, l)| l.view_range.cut);
@@ -436,6 +457,13 @@ impl FamilyEditor {
             painter.image(t.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
         crate::canvas::paint(&painter, crate::canvas::Place::at(pane.min), &c.drawing, &[], None, false, &[]);
+        if self.category.is_annotation() {
+            let outcome = self.paper_symbols(&response, &painter, view, pane.min);
+            if self.views.paper_drag.is_none() {
+                self.zoom_and_pan(ui, &response, which, view.scale);
+            }
+            return outcome;
+        }
         let screen = |q: P2| {
             let (x, y) = view.px(q);
             pane.min + vec2(x, y)

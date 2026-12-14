@@ -1,4 +1,5 @@
 //! Spatial membership and fire-to-notification links for low-voltage systems.
+pub mod acoustics;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -296,7 +297,7 @@ fn assessment(model: &Model, rooms: &Rooms<'_>, zone: &FireZone, projection: &Pr
     report
 }
 
-fn zone_levels(model: &Model, zone: &FireZone) -> BTreeSet<Guid> {
+pub fn zone_levels(model: &Model, zone: &FireZone) -> BTreeSet<Guid> {
     if zone.unit.is_none() {
         return BTreeSet::from([zone.level]);
     }
@@ -306,6 +307,14 @@ fn zone_levels(model: &Model, zone: &FireZone) -> BTreeSet<Guid> {
             Some(room.level)
         }))
         .collect()
+}
+
+fn notification_face(category: Category) -> Option<&'static str> {
+    match category {
+        Category::Speaker => Some("bottom"),
+        Category::Sounder | Category::ExitSign => Some("interior"),
+        _ => None,
+    }
 }
 
 fn members(model: &Model, zone: &FireZone, level: Guid, projection: &Projection<'_>, candidates: impl Iterator<Item = Id>) -> Vec<Id> {
@@ -318,17 +327,13 @@ fn members(model: &Model, zone: &FireZone, level: Guid, projection: &Projection<
             let Some(family) = model.families.get(&device.family) else { return false };
             let eligible = match zone.kind {
                 FireZoneKind::Detection => matches!(family.category, Category::SmokeDetector | Category::HeatDetector),
-                FireZoneKind::Notification => matches!(family.category, Category::Sounder | Category::ExitSign | Category::Speaker),
+                FireZoneKind::Notification => notification_face(family.category).is_some(),
             };
             if !eligible {
                 return false;
             }
-            let face = match family.category {
-                Category::SmokeDetector | Category::HeatDetector | Category::Speaker => "bottom",
-                _ => "interior",
-            };
-            let contact = model.component_contact_height(device, face);
-            let z = device.offset + contact;
+            let face = notification_face(family.category).unwrap_or("bottom");
+            let z = device.offset + model.component_contact_height(device, face);
             (zone.base_offset - TOL..=zone.base_offset + zone.height + TOL).contains(&z) && projection.contains(device.at)
         })
         .collect::<BTreeSet<_>>()
@@ -568,3 +573,6 @@ pub(crate) fn report(
     }
     Ok(report)
 }
+
+mod review;
+pub use review::{Assignment, DeviceReview, Review, review};

@@ -78,6 +78,28 @@ fn a_circuit_assigns_devices_to_a_board_and_carries_a_number_a_breaker_poles_and
 }
 
 #[test]
+fn circuit_lookup_tracks_edits_rejections_and_undo() {
+    let mut s = Session::new();
+    let panel = board(&mut s);
+    let devices = lamps(&mut s, 2);
+    let assert_lookup = |s: &Session| {
+        assert_eq!(s.model.lookup().rare("circuit").collect::<Vec<_>>(), circuits(s));
+        assert_eq!(s.model.check(), Ok(()));
+    };
+    assert_lookup(&s);
+    let first = make(&mut s, json!({"panel": panel, "devices": [devices[0]]}));
+    let second = make(&mut s, json!({"panel": panel, "devices": [devices[1]]}));
+    assert_lookup(&s);
+    fails(&mut s, "circuit", json!({"id": second, "add": [devices[0]]}));
+    assert_lookup(&s);
+    run(&mut s, "delete", json!({"ids": [first]}));
+    assert_lookup(&s);
+    run(&mut s, "undo", json!({}));
+    assert_lookup(&s);
+    assert_eq!(circuits(&s), vec![first, second]);
+}
+
+#[test]
 fn a_breaker_is_chosen_from_the_load_when_none_is_given() {
     let mut s = Session::new();
     let b = board(&mut s);

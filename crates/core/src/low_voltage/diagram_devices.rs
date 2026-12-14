@@ -19,6 +19,7 @@ pub(crate) struct Segment {
     pub(crate) from: Option<Id>,
     pub(crate) from_guid: Option<Guid>,
     pub(crate) from_mark: Option<String>,
+    pub(crate) branch: bool,
     pub(crate) items: Vec<Item>,
 }
 
@@ -70,6 +71,7 @@ fn device(m: &Model, guid: Guid, mark: Option<String>) -> Result<Device<'_>, Str
     if !level.elevation.is_finite() {
         return Err(format!("Electrical diagram floor {} has an invalid elevation", component.level));
     }
+    let mark = mark.or_else(|| super::marking::document_mark(m, component));
     Ok(Device { id, component, mark, elevation: level.elevation })
 }
 
@@ -131,7 +133,7 @@ pub(crate) fn segments(
     for (&id, element) in m.elements.iter() {
         let Element::ElectricalLine(line) = element else { continue };
         if selected.is_some_and(|selected| selected != id)
-            || system.is_some_and(|system| system != line.system)
+            || system.is_some_and(|system| !line.matches_system(system))
             || section.is_some_and(|section| section != line.section())
         {
             continue;
@@ -156,7 +158,7 @@ pub(crate) fn segments(
         let line_guid = m.elements.guid(id).ok_or_else(|| format!("Electrical diagram line {id} has no GUID"))?;
         let label = if line.mark_prefix.is_empty() { id.to_string() } else { line.mark_prefix.clone() };
         let order = line.order(m);
-        let marks = line.marks(m);
+        let marks = line.document_marks(m, &order);
         if order.len() != line.members().count() || marks.len() != order.len() {
             return Err(format!("Electrical diagram line {id} has unreachable or inconsistent members"));
         }
@@ -164,7 +166,7 @@ pub(crate) fn segments(
         for (&guid, mark) in order.iter().zip(marks) {
             devices.insert(guid, device(m, guid, Some(mark))?);
         }
-        let locked: BTreeSet<_> = line.locked_marks.iter().map(|mark| mark.device).collect();
+        let locked: BTreeSet<_> = line.locked_marks.iter().map(|mark| mark.device).chain(line.ring_to).collect();
         let branch_starts: BTreeSet<_> = line.branches.iter().filter_map(|branch| branch.devices.first().copied()).collect();
         let mut parents = BTreeMap::new();
         let mut children = BTreeMap::<Guid, Vec<Guid>>::new();
@@ -220,6 +222,7 @@ pub(crate) fn segments(
                     from: Some(parent.id),
                     from_guid: Some(parent_guid),
                     from_mark: parent.mark.clone(),
+                    branch: branch_starts.contains(&guid),
                     items: chain_items(&chain, &locked, simplified),
                 },
             ));
@@ -244,6 +247,7 @@ pub(crate) fn segments(
                     from: None,
                     from_guid: None,
                     from_mark: None,
+                    branch: false,
                     items: vec![isolator.item(guid, "isolator")],
                 },
             ));

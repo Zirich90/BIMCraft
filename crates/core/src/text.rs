@@ -40,6 +40,8 @@ const TAB: usize = 4;
 
 /// The font a new text type has: on Windows and macOS, Arial itself; elsewhere, what stands in for it.
 pub const ARIAL: &str = "Arial";
+pub const ISOCPEUR: &str = "ISOCPEUR";
+pub const SPDS_TYPE: &str = "СПДС";
 /// Our single-stroke lettering.
 pub const LETTERING: &str = "BIMCraft Lettering";
 pub const SANS: &str = "IBM Plex Sans";
@@ -121,7 +123,10 @@ pub fn resolve_in(index: &system::Index, font: &str, bold: bool, italic: bool) -
         .chain(system::substitutes(name).iter().copied())
         .find_map(|n| index.family(n))
         .and_then(|faces| pick(faces, bold, italic))
-        .unwrap_or_else(|| Face::bundled(Source::Sans, bold, italic))
+        .unwrap_or_else(|| {
+            let fallback = if name.eq_ignore_ascii_case(ISOCPEUR) { Source::Lettering } else { Source::Sans };
+            Face::bundled(fallback, bold, italic)
+        })
 }
 
 /// Of a family's faces, the one nearest bold or italic as asked, and what it is made to be the rest.
@@ -150,7 +155,7 @@ pub fn known(name: &str) -> Option<String> {
 
 pub fn known_in(index: &system::Index, name: &str) -> Option<String> {
     let name = name.trim();
-    if let Some(b) = BUNDLED.iter().find(|b| b.eq_ignore_ascii_case(name)) {
+    if let Some(b) = BUNDLED.iter().chain([&ISOCPEUR]).find(|b| b.eq_ignore_ascii_case(name)) {
         return Some(b.to_string());
     }
     if let Some(f) = index.family(name).and_then(|f| f.first()) {
@@ -159,10 +164,9 @@ pub fn known_in(index: &system::Index, name: &str) -> Option<String> {
     system::substitutes(name).iter().find(|s| s.eq_ignore_ascii_case(name)).map(|s| s.to_string())
 }
 
-/// Every font a text type can name here, by name: Arial, ours and the system's.
+/// The font menu includes families that have a bundled stand-in.
 pub fn families() -> Vec<String> {
-    let mut out: Vec<String> =
-        std::iter::once(ARIAL.to_string()).chain(BUNDLED.iter().map(|b| b.to_string())).chain(system::index().names()).collect();
+    let mut out: Vec<String> = [ARIAL, ISOCPEUR].into_iter().chain(BUNDLED).map(str::to_owned).chain(system::index().names()).collect();
     out.sort_by_key(|n| n.to_lowercase());
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     out
@@ -259,12 +263,22 @@ impl TextType {
     }
 }
 
-/// The text types a project starts with: 2.5, 3.5 and 5 mm in Arial.
-pub fn types(_language: Language) -> BTreeMap<String, TextType> {
-    [(DEFAULT_SIZE, "2.5mm"), (3.5, "3.5mm"), (5.0, "5mm")]
+/// SPDS lettering unless the project supplies its own named SPDS text type.
+pub fn spds_type() -> TextType {
+    TextType { font: ISOCPEUR.into(), width_factor: 0.85, ..TextType::default() }
+}
+
+/// The text types a project starts with: 2.5, 3.5 and 5 mm.
+pub fn types(language: Language) -> BTreeMap<String, TextType> {
+    let defaults = if language == Language::Russian { spds_type() } else { TextType::default() };
+    let mut types: BTreeMap<_, _> = [(DEFAULT_SIZE, "2.5mm"), (3.5, "3.5mm"), (5.0, "5mm")]
         .into_iter()
-        .map(|(size, name)| (name.to_string(), TextType { size, ..TextType::default() }))
-        .collect()
+        .map(|(size, name)| (name.to_string(), TextType { size, ..defaults.clone() }))
+        .collect();
+    if language == Language::Russian {
+        types.insert(SPDS_TYPE.into(), defaults);
+    }
+    types
 }
 
 /// [`types`] in English: what a file from before text types has.
@@ -839,6 +853,13 @@ mod tests {
         assert_eq!(known_in(&index, "arial").as_deref(), Some("Arial"));
         assert_eq!(known_in(&index, "liberation SANS").as_deref(), Some("Liberation Sans"));
         assert_eq!(known_in(&system::Index::default(), "Futura"), None);
+    }
+
+    #[test]
+    fn isocpeur_can_be_selected_without_a_system_font() {
+        let index = system::Index::default();
+        assert_eq!(known_in(&index, "isocpeur").as_deref(), Some(ISOCPEUR));
+        assert_eq!(resolve_in(&index, ISOCPEUR, false, false).source, Source::Lettering);
     }
 
     #[test]

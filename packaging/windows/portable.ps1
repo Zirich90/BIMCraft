@@ -39,6 +39,11 @@ $inside = Join-Path $opened $name
 foreach ($file in @('bimcraft.exe', 'bimcraft-cli.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'README.md') + $licences) {
   if (-not (Test-Path (Join-Path $inside $file))) { throw "expected $file in $name.zip" }
 }
+# Reject automation even if a previous build left modules in the staging area.
+$extras = Get-ChildItem -LiteralPath $opened -Recurse -Force | Where-Object {
+  $_.Name -in 'smp', 'Install-SMP.cmd', 'plugin.json' -or $_.Extension -eq '.wasm'
+}
+if ($extras) { throw "Unexpected plugin payload: $($extras.FullName -join ', ')" }
 $said = & "$inside\bimcraft-cli.exe" --version
 if ($said -ne "bimcraft-cli $Version") { throw "expected 'bimcraft-cli $Version' from the unzipped CLI, got '$said'" }
 # The window's program has no console, so what it prints goes nowhere: its exit code is what says it ran.

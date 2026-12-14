@@ -4,7 +4,7 @@ use egui::{ViewportCommand, ViewportId, vec2};
 
 use super::*;
 use crate::settings::{Window, window_in};
-use crate::window::{MIN_SIZE, fitted};
+use crate::window::MIN_SIZE;
 
 const ROOT: ViewportId = ViewportId::ROOT;
 
@@ -14,6 +14,7 @@ fn near(a: egui::Vec2, b: egui::Vec2) -> bool {
 
 #[test]
 fn a_size_is_brought_within_its_screen_and_never_below_the_least_a_window_can_be() {
+    let fitted = |size, monitor| crate::window::fitted(size, monitor, MIN_SIZE.into());
     let size = vec2(1440.0, 900.0);
     assert_eq!(fitted(size, vec2(1920.0, 1080.0)), None, "it fits");
     assert!(near(fitted(size, vec2(1366.0, 768.0)).unwrap(), vec2(1366.0 * 0.96, 768.0 * 0.9)), "a laptop's screen");
@@ -94,4 +95,49 @@ fn a_hostile_window_in_the_settings_file_reads_as_sense() {
     }
     assert_eq!(window_in(&dir.join("nothing.json")), None, "no file, no window");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn focus_monitor_change_refits_only_once_and_keeps_incomplete_input() {
+    let mut h = app(BOX);
+    h.state_mut().use_desktop_settings(None);
+    h.state_mut().lang = crate::lang::Lang::Russian;
+    h.input_mut().viewports.get_mut(&ROOT).unwrap().monitor_size = Some(vec2(2560., 1440.));
+    h.run();
+    press(&mut h, "Прибор");
+    press(&mut h, "Камера");
+    type_into(&mut h, "Высота от этажа", "2,");
+    let before = h.state().session.model.clone();
+    let commands = |h: &Harness<BimApp>| {
+        h.output().viewport_output[&ROOT]
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                ViewportCommand::MinInnerSize(v) => Some(("min", *v)),
+                ViewportCommand::InnerSize(v) => Some(("size", *v)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let viewport = h.input_mut().viewports.get_mut(&ROOT).unwrap();
+    viewport.maximized = Some(true);
+    viewport.monitor_size = Some(vec2(602., 600.));
+    h.step();
+    assert!(commands(&h).is_empty());
+    h.input_mut().viewports.get_mut(&ROOT).unwrap().maximized = Some(false);
+    h.step();
+    assert_eq!(commands(&h), vec![("min", vec2(602., 560.)), ("size", vec2(602., 560.))]);
+    h.set_size(vec2(602., 560.));
+    h.step();
+    assert!(commands(&h).is_empty());
+    h.run();
+    let value = |h: &Harness<BimApp>| h.get_by_role_and_label(Role::TextInput, "Высота от этажа").value();
+    assert_eq!(value(&h).as_deref(), Some("2,"));
+    h.event(Event::Text("8 м".into()));
+    h.run();
+    assert_eq!(value(&h).as_deref(), Some("2,8 м"));
+    h.input_mut().viewports.get_mut(&ROOT).unwrap().monitor_size = Some(vec2(1920., 1080.));
+    h.step();
+    assert_eq!(commands(&h), vec![("min", MIN_SIZE.into())]);
+    assert_eq!(h.state().session.model, before);
 }

@@ -1433,7 +1433,7 @@ pub fn to_ods(t: &Table, name: &str) -> Vec<u8> {
 }
 
 /// The table's headings, and its rows and totals as a spreadsheet's cells: numbers as numbers, in millimetres.
-fn cells(t: &Table) -> (Vec<String>, Vec<Vec<crate::xlsx::Cell>>) {
+pub(crate) fn cells(t: &Table) -> (Vec<String>, Vec<Vec<crate::xlsx::Cell>>) {
     use crate::xlsx::Cell;
     let headings: Vec<String> = t.columns.iter().map(|c| heading(Units::Millimetres, c)).collect();
     let rows: Vec<Vec<Cell>> = t

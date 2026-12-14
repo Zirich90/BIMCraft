@@ -48,7 +48,7 @@ sheet {"name": "Ground Floor"}
 place {"sheet": "A101", "view": "Level 1"}
 sheet {"name": "Section and Elevations"}
 place {"sheet": "A102", "view": "Section 1", "at": [120, 215]}
-place {"sheet": "A102", "view": "South", "at": [120, 110]}
+place {"sheet": "A102", "view": "South", "at": [120, 85]}
 place {"sheet": "A102", "view": "East", "at": [300, 160]}
 # A note and a spot elevation on the ground floor, the room schedule beside its plan, and the 3D view on a sheet of its own.
 text {"text": "Oak floor", "at": [6300, 900]}

@@ -745,6 +745,12 @@ pub fn prepare_for(project: &Arc<Model>, m: &Arc<Model>, id: Option<Id>, format:
     let takes = format.takes().iter().find(|t| kind.gives().contains(t)).ok_or_else(|| {
         format!("{} can't be written as {}: it takes {}", kind.name().to_lowercase(), format.label(), describe(format.takes()))
     })?;
+    if format.id() == "pdf"
+        && kind == Kind::Sheet
+        && let Some(id) = id
+    {
+        crate::sheet::check_layout(m, id)?;
+    }
     prepare(project, m, id, *takes)
 }
 

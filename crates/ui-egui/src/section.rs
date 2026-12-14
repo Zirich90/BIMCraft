@@ -216,6 +216,18 @@ impl Cut {
 }
 
 impl BimApp {
+    fn section_waiting(&self, ui: &Ui, rect: Rect) {
+        if self.interface == crate::settings::Interface::Engineer && self.cut.worker.as_ref().is_some_and(Latest::busy) {
+            ui.painter_at(rect).text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::lang::t(bimcraft_i18n::msg!("Preparing view…")),
+                egui::TextStyle::Body.resolve(ui.style()),
+                canvas_pal().text,
+            );
+        }
+    }
+
     /// Section or elevation `id`, filling `ui`.
     pub(crate) fn section_view(&mut self, ui: &mut Ui, id: Id) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::CLICK | Sense::DRAG);
@@ -242,6 +254,7 @@ impl BimApp {
                         self.status = Status { text: error, error: true };
                     }
                     ui.painter_at(rect).rect_filled(rect, 0.0, color(render::PAPER));
+                    self.section_waiting(ui, rect);
                     self.nav_bar(ui, rect, id);
                     return;
                 }
@@ -343,6 +356,9 @@ impl BimApp {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, color(render::PAPER));
         self.paint_background_grid(&p, rect, view);
+        if !displaying {
+            self.section_waiting(ui, rect);
+        }
         if let Some(t) = self.cut.texture.as_ref().filter(|_| displaying) {
             let image_rect = Rect::from_min_size(place.origin, egui::vec2(source.width as f32, source.height as f32) * k);
             p.image(t.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -415,6 +431,9 @@ impl BimApp {
                 }
             }
             (Some(q), Tool::Text) => self.write_note(id, at(q)),
+            (Some(q), Tool::Component) if self.placing_annotation().is_some() => {
+                self.place_annotation(id, at(q));
+            }
             (Some(q), Tool::Spot) => {
                 self.run("spot", json!({"at": [at(q).0, at(q).1], "view": id}));
             }
@@ -473,6 +492,70 @@ mod worker_tests {
         harness.state_mut().open_sheet(Sheet::Plan(100000));
         assert!(harness.state().cut.worker.is_none(), "closing a section must cancel its worker");
     }
+    #[test]
+    fn focus_p2_switch_tab_while_previous_section_is_rendering() {
+        let (mut h, first) = harness();
+        let app = h.state_mut();
+        app.use_desktop_settings(None);
+        app.lang = crate::lang::Lang::Russian;
+        let second = app.session.execute("section", &json!({"start":[4000,-1000],"end":[4000,7000]})).unwrap()["id"].as_u64().unwrap();
+        app.open_sheet(Sheet::Section(second));
+        app.open_sheet(Sheet::Section(first));
+        settle(&mut h, first);
+        let model = h.state().session.model.clone();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut renderer = Renderer::default();
+        let mut hold = true;
+        // Finish the old calculation but withhold delivery until the other tab is active.
+        h.state_mut().cut.worker = Some(Latest::new(
+            move |request, token| {
+                let result = renderer.render(request, token);
+                if hold {
+                    hold = false;
+                    entered.send(token.clone()).ok()?;
+                    wait.recv().ok()?;
+                }
+                result
+            },
+            || {},
+        ));
+        h.state_mut().cut.requested = None;
+        h.state_mut().canvas.zoom(first, 1.5);
+        h.step();
+        let old = started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let tab = |h: &mut egui_kittest::Harness<BimApp>, id| {
+            let at = h.state().tab_rects.iter().find(|(s, _)| *s == Sheet::Section(id)).unwrap().1.center();
+            h.hover_at(at);
+            h.step();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.step();
+            }
+            h.step();
+            assert_eq!(h.state().sheet, Sheet::Section(id));
+        };
+        tab(&mut h, second);
+        assert!(old.cancelled());
+        let waiting = |h: &egui_kittest::Harness<BimApp>| crate::tests::painted_text(h).iter().any(|s| s == "Подготовка вида…");
+        assert!(waiting(&h));
+        let generation = h.state().cut.generation;
+        release.send(()).unwrap();
+        settle(&mut h, second);
+        assert_eq!(h.state().cut.generation, generation + 1);
+        assert_eq!(h.state().cut.drawn.as_ref().unwrap().2, second);
+        assert!(!waiting(&h));
+        tab(&mut h, first);
+        settle(&mut h, first);
+        assert_eq!(h.state().cut.drawn.as_ref().unwrap().2, first);
+        assert_eq!(h.state().session.model, model);
+    }
+
     #[test]
     fn navigation_reprojects_the_displayed_picture_and_picks_that_same_generation() {
         let (mut harness, id) = harness();

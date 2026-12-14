@@ -57,7 +57,7 @@ pub(super) fn spot_coordinate(d: &mut Drawing, m: &Model, sp: &Spot) {
         }
     }
     let text = m.spot_coordinate_text(sp).join("\n");
-    let tt = t.lettering();
+    let tt = d.annotation_type(t.lettering());
     let layout = crate::text::layout(&tt, &text, &crate::text::styles(&tt, &text, false, &[]));
     let [l, top, r, b] = layout.frame(0.0);
     let (w, h) = ((r - l) * mm, (b - top) * mm);
@@ -122,7 +122,7 @@ fn letter(d: &mut Drawing, t: &SpotCoordinateType, text: &str, corner: P2, angle
     if text.is_empty() {
         return;
     }
-    let tt = t.lettering();
+    let tt = d.annotation_type(t.lettering());
     let color = Rgb(t.text_color[0], t.text_color[1], t.text_color[2]);
     let layout = crate::text::layout(&tt, text, &crate::text::styles(&tt, text, false, &[]));
     let k = d.px(sheet::DENSITY as f32);

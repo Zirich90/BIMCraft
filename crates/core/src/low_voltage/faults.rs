@@ -11,26 +11,6 @@ const MAX_CABLES: usize = 512;
 pub(crate) const MAX_PLACEMENT_CABLES: usize = 128;
 const MAX_PAIR_CANDIDATES: usize = 24;
 
-/// Voltage at each load on a radial DC line, from round-trip resistance and local current.
-pub(crate) fn radial_voltage(source_v: f64, segments: &[(f64, f64)]) -> Vec<f64> {
-    let mut current = 0.0;
-    let mut voltages: Vec<_> = segments
-        .iter()
-        .rev()
-        .map(|&(resistance, load)| {
-            current += load;
-            resistance * current
-        })
-        .collect();
-    voltages.reverse();
-    let mut voltage = source_v;
-    for drop in &mut voltages {
-        voltage -= *drop;
-        *drop = voltage;
-    }
-    voltages
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Node {
     device: Guid,
@@ -193,6 +173,35 @@ fn insufficient(reason: &str) -> Value {
     json!({"clause":"6.3.5", "scope":"communication", "status":"insufficient_data", "reason":reason})
 }
 
+fn checked_network(
+    model: &Model,
+    line: &ElectricalLine,
+    isolators: &BTreeSet<Guid>,
+    independent_ports: bool,
+) -> Result<Network, &'static str> {
+    if !matches!(model.elements.get(line.source),Some(Element::Component(c)) if model.families.get(&c.family).is_some_and(|f|f.category==Category::AlarmPanel))
+    {
+        return Err("select a line with a fire alarm panel as its source");
+    }
+    let net = Network::read(model, line, independent_ports)?;
+    if isolators
+        .iter()
+        .any(|&device| device == line.source || net.incident.get(&Node { device, port: None }).is_none_or(|cables| cables.len() != 2))
+    {
+        return Err("each declared bidirectional isolator needs exactly two connected cables on the line");
+    }
+    Ok(net)
+}
+
+pub(super) fn check_installation(model: &Model, line: &ElectricalLine) -> Result<(), &'static str> {
+    checked_network(model, line, &line.isolators.iter().copied().collect(), false).map(|_| ())
+}
+
+/// Communication faults with installed isolators and shared source ports.
+pub fn line_faults(model: &Model, line: &ElectricalLine) -> Value {
+    report(model, line, &line.isolators.iter().copied().collect(), false, None, 1, None)
+}
+
 pub(crate) fn report(
     model: &Model,
     line: &ElectricalLine,
@@ -206,19 +215,10 @@ pub(crate) fn report(
         let Element::Component(component) = model.elements.get(device)? else { return None };
         model.families.get(&component.family).map(|family| (family.category, component.level))
     };
-    if !matches!(category(line.source), Some((Category::AlarmPanel, _))) {
-        return insufficient("select a line with a fire alarm panel as its source");
-    }
-    let net = match Network::read(model, line, independent_ports) {
+    let net = match checked_network(model, line, isolators, independent_ports) {
         Ok(net) => net,
         Err(reason) => return insufficient(reason),
     };
-    if isolators
-        .iter()
-        .any(|&device| device == line.source || net.incident.get(&Node { device, port: None }).is_none_or(|cables| cables.len() != 2))
-    {
-        return insufficient("each declared bidirectional isolator needs exactly two connected cables on the line");
-    }
     let detectors: Vec<_> = line
         .members()
         .filter_map(|guid| {
@@ -235,15 +235,8 @@ pub(crate) fn report(
     let automatic_ids: Vec<_> = detectors.iter().filter_map(|(_, id, automatic, _)| automatic.then_some(*id)).collect();
     let memberships = crate::low_voltage::zone_geometry::detection_memberships(model, &levels, &automatic_ids);
     let audit = |net: &Network, isolators: &BTreeSet<Guid>, details| {
-        assess(net, isolators, &detectors, memberships.as_ref(), details, |blocked, contaminated, short| {
-            let mut live = net.energized(blocked, contaminated, |_| true);
-            if short {
-                // The sensing head of a built-in isolator may lose power on its shorted side.
-                live.retain(|node| {
-                    !isolators.contains(&node.device) || !net.incident.get(node).is_some_and(|cables| cables.iter().any(|&i| blocked[i]))
-                });
-            }
-            live
+        assess(net, isolators, &detectors, memberships.as_ref(), details, details.then_some(model), |blocked, contaminated, _| {
+            net.energized(blocked, contaminated, |_| true)
         })
     };
     let (before, faults) = audit(&net, isolators, true);
@@ -336,7 +329,7 @@ pub(crate) fn report(
                 let mut status = "pass";
                 for (index, (_, supply)) in supplies.iter().enumerate() {
                     let (score, cases) =
-                        assess(supply, &BTreeSet::new(), &detectors, memberships.as_ref(), true, |blocked, contaminated, _| {
+                        assess(supply, &BTreeSet::new(), &detectors, memberships.as_ref(), true, None, |blocked, contaminated, _| {
                             let affected = devices(supply, blocked, contaminated);
                             let supplied = powered(&supplies, &healthy, &roots, Some((index, &affected)));
                             net.energized(&[], &empty, |device| power.independent.contains(&device) || supplied.contains(&device))
@@ -449,6 +442,7 @@ fn assess(
     detectors: &[(Guid, Id, bool, Guid)],
     memberships: Option<&BTreeMap<Id, Vec<Id>>>,
     details: bool,
+    communication: Option<&Model>,
     reachable: impl Fn(&[bool], &BTreeSet<Node>, bool) -> BTreeSet<Node>,
 ) -> (Score, Vec<Value>) {
     let mut score = Score::default();
@@ -458,7 +452,20 @@ fn assess(
         open[i] = true;
         let (short, contaminated) = net.shorted(i, isolators);
         for (kind, blocked, contaminated) in [("open", open, BTreeSet::new()), ("short", short, contaminated)] {
-            let live = reachable(&blocked, &contaminated, kind == "short");
+            let mut live = reachable(&blocked, &contaminated, kind == "short");
+            let cables = communication.map(|_| {
+                net.cables
+                    .iter()
+                    .zip(&blocked)
+                    .map(|(wire, &blocked)| (wire.id, !blocked && wire.ends.iter().any(|node| live.contains(node))))
+                    .collect::<Vec<_>>()
+            });
+            if kind == "short" && !isolators.is_empty() {
+                // The sensing head of a built-in isolator may lose power on its shorted side.
+                live.retain(|node| {
+                    !isolators.contains(&node.device) || !net.incident.get(node).is_some_and(|cables| cables.iter().any(|&i| blocked[i]))
+                });
+            }
             let mut automatic_lost = 0;
             let mut manual_lost = 0;
             let mut unassigned_automatic = 0;
@@ -497,8 +504,26 @@ fn assess(
                 "pass"
             };
             if details {
-                faults.push(json!({"wire":cable.id,"kind":kind,"status":status,"lost_sample":lost,"automatic_lost":automatic_lost,
-                    "manual_lost":manual_lost,"zones_lost":zones,"unassigned_automatic":unassigned_automatic}));
+                let mut case = json!({"wire":cable.id,"kind":kind,"status":status,"lost_sample":lost,"automatic_lost":automatic_lost,
+                    "manual_lost":manual_lost,"zones_lost":zones,"unassigned_automatic":unassigned_automatic});
+                if let Some((model, cables)) = communication.zip(cables) {
+                    let available_devices: BTreeSet<_> = live.iter().map(|node| node.device).collect();
+                    let all_devices: BTreeSet<_> = net.incident.keys().map(|node| node.device).collect();
+                    let mut available = BTreeSet::new();
+                    let mut unavailable = BTreeSet::new();
+                    let devices =
+                        all_devices.into_iter().filter_map(|guid| Some((model.elements.id(guid)?, available_devices.contains(&guid))));
+                    for (id, live) in cables.into_iter().chain(devices) {
+                        if live {
+                            available.insert(id);
+                        } else {
+                            unavailable.insert(id);
+                        }
+                    }
+                    case["available"] = json!(available);
+                    case["unavailable"] = json!(unavailable);
+                }
+                faults.push(case);
             }
         }
     }

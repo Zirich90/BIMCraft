@@ -172,7 +172,7 @@ fn a_walls_top_offset_is_a_row_under_its_top_constraint_in_both_profiles() {
 }
 
 /// The 900 mm Single Door family draws its open leaf between the two jambs' inner faces (800 mm).
-fn preview_leaf(h: &Harness<BimApp>, hinge: P2, tip: P2) -> bool {
+pub(super) fn preview_leaf(h: &Harness<BimApp>, hinge: P2, tip: P2) -> bool {
     let (a, b) = (h.state().screen(hinge), h.state().screen(tip));
     h.output().shapes.iter().any(|s| {
         matches!(&s.shape, egui::Shape::Path(p)
@@ -297,4 +297,34 @@ fn door_space_placement_uses_the_physical_wall_centre_and_escape_discards_the_pe
         })
         .collect();
     assert_eq!(states, [(false, false), (false, true)]);
+}
+
+#[test]
+fn focus_door_from_selected_wall_previews_hand_and_undo_restores_the_wall() {
+    let mut h = app(BOX);
+    h.state_mut().interface = crate::settings::Interface::Engineer;
+    h.state_mut().lang = crate::lang::Lang::Russian;
+    h.set_size(egui::vec2(1280., 800.));
+    h.run();
+    let wall = find(&h, |e| matches!(e, Element::Wall(w) if w.start == P2(0.,0.) && w.end == P2(8000.,0.)));
+    let before = h.state().session.model.clone();
+    h.state_mut().selection = vec![wall];
+    h.run();
+    let door = h.get_by_role_and_label(Role::Button, "Дверь").rect();
+    assert!(door.left() >= h.state().view_rect.right() && door.bottom() < h.state().options_rect.top());
+    press(&mut h, "Дверь");
+    let at = P2(3000., 60.);
+    h.hover_at(h.state().screen(at));
+    h.run();
+    assert!(preview_leaf(&h, P2(2600., 100.), P2(2600., 900.)));
+    key(&mut h, Key::Space);
+    assert!(preview_leaf(&h, P2(3400., 100.), P2(3400., 900.)));
+    assert_eq!(h.state().session.model, before);
+    click(&mut h, at);
+    let id = ids(&h, "door")[0];
+    assert!(
+        matches!(h.state().session.model.elements.get(id),Some(Element::Door(o)) if o.host==before.guid(wall) && o.flip_hand && (o.offset-3000.).abs()<10.)
+    );
+    h.state_mut().run("undo", json!({})).unwrap();
+    assert_eq!(h.state().session.model, before);
 }

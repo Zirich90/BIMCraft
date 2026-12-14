@@ -15,6 +15,7 @@ use serde_json::Value;
 pub mod anthropic;
 pub mod attach;
 pub mod chat;
+mod codex;
 pub mod gemini;
 pub mod net;
 pub mod openai;
@@ -80,10 +81,11 @@ pub enum Provider {
     Anthropic,
     OpenAi,
     Gemini,
+    Codex,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::Anthropic, Provider::OpenAi, Provider::Gemini];
+    pub const ALL: [Provider; 4] = [Provider::Anthropic, Provider::OpenAi, Provider::Gemini, Provider::Codex];
 
     /// What the palette calls it.
     pub fn name(self) -> &'static str {
@@ -91,6 +93,7 @@ impl Provider {
             Provider::Anthropic => "Anthropic Claude",
             Provider::OpenAi => "OpenAI",
             Provider::Gemini => "Google Gemini",
+            Provider::Codex => "Codex (ChatGPT)",
         }
     }
 
@@ -100,6 +103,7 @@ impl Provider {
             Provider::Anthropic => "anthropic",
             Provider::OpenAi => "openai",
             Provider::Gemini => "gemini",
+            Provider::Codex => "codex",
         }
     }
 
@@ -113,6 +117,7 @@ impl Provider {
             Provider::Anthropic => "ANTHROPIC_API_KEY",
             Provider::OpenAi => "OPENAI_API_KEY",
             Provider::Gemini => "GEMINI_API_KEY",
+            Provider::Codex => "",
         }
     }
 
@@ -122,6 +127,7 @@ impl Provider {
             Provider::Anthropic => &["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-haiku-5-5"],
             Provider::OpenAi => &["gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.5"],
             Provider::Gemini => &["gemini-3.8-flash", "gemini-3.5-flash"],
+            Provider::Codex => &["gpt-6.2-sol", "gpt-6.2-astra"],
         }
     }
 
@@ -285,12 +291,14 @@ pub fn complete(provider: Provider, net: &dyn net::Net, model: &str, key: &str, 
     let request = match provider {
         Provider::Anthropic => anthropic::request(model, key, history),
         Provider::OpenAi => openai::request(model, key, history),
+        Provider::Codex => return Err("Codex uses the local ChatGPT session.".into()),
         Provider::Gemini => gemini::request(model, key, history),
     };
     let (status, body) = net.post(&request)?;
     match provider {
         Provider::Anthropic => anthropic::parse(status, &body),
         Provider::OpenAi => openai::parse(status, &body),
+        Provider::Codex => Err("Codex uses the local ChatGPT session.".into()),
         Provider::Gemini => gemini::parse(status, &body),
     }
 }

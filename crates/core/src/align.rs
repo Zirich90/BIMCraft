@@ -115,9 +115,11 @@ fn element_lines(m: &Model, e: &Element) -> Vec<Line> {
         | Element::ProjectInfo(_)
         | Element::View3D(_)
         | Element::PlanView(_)
+        | Element::ElectricalNode(_)
         | Element::ElectricalLine(_)
         | Element::FireZone(_)
-        | Element::ElectricalTerminal(_) => Vec::new(),
+        | Element::ElectricalTerminal(_)
+        | Element::Annotation(_) => Vec::new(),
         Element::Room(_) | Element::Spot(_) | Element::Tag(_) | Element::Rebar(_) | Element::Circuit(_) => Vec::new(),
     }
 }

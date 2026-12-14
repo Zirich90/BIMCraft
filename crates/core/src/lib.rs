@@ -41,7 +41,11 @@ mod csg;
 pub mod curves;
 pub mod demand;
 pub mod derived;
-mod detector_beams;
+#[cfg(any(test, feature = "detector-test-reference"))]
+#[path = "../../../shared/detector-grid/mod.rs"]
+mod detector_grid;
+#[path = "../../../shared/detector-grid/input.rs"]
+mod detector_input;
 pub mod dims;
 pub mod dims3d;
 mod doors;

@@ -91,6 +91,14 @@ icon_names! {
     VoiceOutlet,
     Rack,
     PatchPanel,
+    Cctv,
+    Recorder,
+    CardReader,
+    SmokeDetector,
+    FirePanel,
+    NetworkSwitch,
+    Clock,
+    DinModule,
     Cabling,
     Stair,
     Roof,
@@ -208,6 +216,17 @@ icon_names! {
     LoadIntoProject,
     LoadIntoProjectClose,
     Cowork,
+    DetectionZone,
+    NotificationZone,
+    LineFault,
+    NotificationMatrix,
+    SoundCoverage,
+    ZoneCoverage,
+    ZoneComposition,
+    ProjectCube,
+    SystemTree,
+    RunScript,
+    ExportFile,
 }
 
 /// A single unfilled contour in grid coordinates, shared by egui and the catalog.
@@ -843,6 +862,52 @@ pub fn outlines(icon: Icon, compact: bool) -> Vec<Outline> {
                 g.line(&[(8.0, 18.0), (10.0, 18.0)]);
             }
         }
+        Icon::Cctv => {
+            g.closed(&[(3., 10.), (17., 3.), (21., 10.), (7., 17.)]);
+            g.line(&[(14., 5.), (17., 12.)]);
+            g.line(&[(12., 15.), (12., 20.), (4., 20.)]);
+        }
+        Icon::Recorder => {
+            g.closed(&[(3., 6.), (21., 6.), (21., 18.), (3., 18.)]);
+            g.circle((16., 12.), 2.);
+            g.line(&[(6., 12.), (10., 12.)]);
+        }
+        Icon::CardReader => {
+            g.closed(&[(3., 9.), (16., 9.), (16., 20.), (3., 20.)]);
+            g.line(&[(3., 13.), (16., 13.)]);
+            g.line(&[(9., 9.), (9., 3.), (21., 3.), (21., 16.), (16., 16.)]);
+        }
+        Icon::SmokeDetector => {
+            g.closed(&[(3., 7.), (21., 7.), (21., 11.), (3., 11.)]);
+            g.line(&[(5., 11.), (8., 17.), (16., 17.), (19., 11.)]);
+            if !compact {
+                g.line(&[(11., 14.), (13., 14.)]);
+            }
+        }
+        Icon::FirePanel => {
+            g.closed(&[(3., 4.), (21., 4.), (21., 20.), (3., 20.)]);
+            g.closed(&[(6., 15.), (10., 8.), (14., 15.)]);
+            g.line(&[(17., 8.), (17., 10.)]);
+            g.line(&[(17., 14.), (17., 16.)]);
+        }
+        Icon::NetworkSwitch => {
+            g.line(&[(3., 8.), (20., 8.)]);
+            g.line(&[(16., 4.), (20., 8.), (16., 12.)]);
+            g.line(&[(21., 16.), (4., 16.)]);
+            g.line(&[(8., 12.), (4., 16.), (8., 20.)]);
+        }
+        Icon::Clock => {
+            g.circle((12., 12.), 9.);
+            g.line(&[(12., 6.), (12., 12.), (16., 14.)]);
+        }
+        Icon::DinModule => {
+            g.closed(&[(7., 3.), (17., 3.), (17., 21.), (7., 21.)]);
+            g.closed(&[(10., 8.), (14., 8.), (14., 14.), (10., 14.)]);
+            for x in [3., 17.] {
+                g.line(&[(x, 11.), (x + 4., 11.)]);
+                g.line(&[(x, 15.), (x + 4., 15.)]);
+            }
+        }
         Icon::PatchPanel => {
             // A port strip with evenly spaced sockets; compact ports become clean marks.
             if compact {
@@ -1211,6 +1276,30 @@ pub fn outlines(icon: Icon, compact: bool) -> Vec<Outline> {
             g.circle((16.0, 12.0), 2.0);
             g.circle((8.0, 18.0), 2.0);
         }
+        Icon::ProjectCube => {
+            g.closed(&[(12., 2.), (21., 7.), (21., 17.), (12., 22.), (3., 17.), (3., 7.)]);
+            g.line(&[(3., 7.), (12., 12.), (21., 7.)]);
+            g.line(&[(12., 12.), (12., 22.)]);
+        }
+        Icon::SystemTree => {
+            g.closed(&[(9., 3.), (15., 3.), (15., 8.), (9., 8.)]);
+            g.line(&[(12., 8.), (12., 12.)]);
+            g.line(&[(5.5, 16.), (5.5, 12.), (18.5, 12.), (18.5, 16.)]);
+            for x in [2.5, 15.5] {
+                g.closed(&[(x, 16.), (x + 6., 16.), (x + 6., 21.), (x, 21.)]);
+            }
+        }
+        Icon::RunScript => {
+            g.line(&[(11., 21.), (4., 21.), (4., 3.), (18., 3.), (18., 9.)]);
+            g.line(&[(7., 7.), (14., 7.)]);
+            g.line(&[(7., 11.), (11., 11.)]);
+            g.closed(&[(14., 12.), (21., 16.5), (14., 21.)]);
+        }
+        Icon::ExportFile => {
+            g.line(&[(12., 4.), (3., 4.), (3., 21.), (20., 21.), (20., 12.)]);
+            g.line(&[(10., 14.), (21., 3.)]);
+            g.line(&[(14., 3.), (21., 3.), (21., 10.)]);
+        }
         Icon::ProjectInfo => {
             // A house's outline with an "i" inside: what the project is.
             g.closed(&[(4.0, 21.0), (4.0, 9.0), (12.0, 3.0), (20.0, 9.0), (20.0, 21.0)]);
@@ -1453,6 +1542,58 @@ pub fn outlines(icon: Icon, compact: bool) -> Vec<Outline> {
             g.line(&[(12.0, 6.5), (21.0, 6.5)]);
             g.closed(&[(3.0, 15.0), (8.0, 15.0), (8.0, 20.0), (3.0, 20.0)]);
             g.line(&[(12.0, 17.5), (21.0, 17.5)]);
+        }
+        Icon::DetectionZone | Icon::NotificationZone => {
+            // Four corners indicate a boundary to draw, with the device inside.
+            for (x, dx) in [(2., 5.), (22., -5.)] {
+                for (y, dy) in [(3., 4.), (21., -4.)] {
+                    g.line(&[(x + dx, y), (x, y), (x, y + dy)]);
+                }
+            }
+            if icon == Icon::DetectionZone {
+                g.line(&[(5., 9.), (19., 9.)]);
+                g.line(&[(6., 9.), (8., 15.), (16., 15.), (18., 9.)]);
+                if !compact {
+                    g.line(&[(11., 12.), (13., 12.)]);
+                }
+            } else {
+                g.closed(&[(6., 10.), (9., 10.), (14., 6.), (14., 18.), (9., 14.), (6., 14.)]);
+                g.arc((13., 12.), 5., -42., 42.);
+            }
+        }
+        Icon::LineFault => {
+            g.circle((4., 12.), 2.);
+            g.circle((20., 12.), 2.);
+            g.line(&[(6., 12.), (8., 12.)]);
+            g.line(&[(16., 12.), (18., 12.)]);
+            g.line(&[(14., 3.), (10., 10.), (14., 14.), (10., 21.)]);
+        }
+        Icon::NotificationMatrix => {
+            g.closed(&[(3., 3.), (21., 3.), (21., 21.), (3., 21.)]);
+            for a in [9., 15.] {
+                g.line(&[(3., a), (21., a)]);
+                g.line(&[(a, 3.), (a, 21.)]);
+            }
+            if !compact {
+                for (x, y) in [(6., 12.), (12., 18.), (18., 6.)] {
+                    g.line(&[(x - 1., y + 1.), (x + 1., y - 1.)]);
+                }
+            }
+        }
+        Icon::SoundCoverage => {
+            g.closed(&[(2., 9.), (6., 9.), (11., 5.), (11., 19.), (6., 15.), (2., 15.)]);
+            g.arc((10., 12.), 7., -45., 45.);
+            g.arc((10., 12.), 11.5, -45., 45.);
+        }
+        Icon::ZoneCoverage => {
+            g.circle((12., 12.), 9.);
+            g.line(&[(7., 12.), (11., 16.), (17., 9.)]);
+        }
+        Icon::ZoneComposition => {
+            for y in [5., 12., 19.] {
+                g.circle((5., y), 1.8);
+                g.line(&[(10., y), (21., y)]);
+            }
         }
         Icon::Cowork => {
             // Two people, one a step behind the other.

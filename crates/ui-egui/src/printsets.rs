@@ -38,6 +38,7 @@ pub(crate) struct Dialog {
     pub(crate) sheets: bool,
     pub(crate) views: bool,
     find: String,
+    automatic: bool,
     naming: Option<(Naming, String)>,
     error: Option<String>,
 }
@@ -46,6 +47,7 @@ pub(crate) struct Dialog {
 pub(crate) struct NameSet {
     pub(crate) name: String,
     pub(crate) views: Vec<Id>,
+    pub(crate) automatic: bool,
     /// Why the last name wasn't taken.
     pub(crate) error: Option<String>,
 }
@@ -58,6 +60,39 @@ pub(crate) fn element_of(found: &Found) -> Option<Id> {
         Found::View3D(id) => *id,
         _ => None,
     }
+}
+
+/// A new publication can own its numbering unless another set already numbers one of the sheets.
+fn new_numbering(ui: &mut Ui, m: &bimcraft_core::model::Model, views: &[Id], enabled: &mut bool) -> Option<String> {
+    use bimcraft_core::printset::PrintSet;
+    if !crate::style::dark_focus() || crate::lang::get() != crate::lang::Lang::Russian {
+        return None;
+    }
+    let mut sheets = views.iter().copied().filter(|&id| m.sheet(id).is_some());
+    let id = sheets.next()?;
+    let first = &m.sheet(id)?.number;
+    let first = if PrintSet::number_at(first, 0).is_some() { first.as_str() } else { "1" };
+    let mut count = 0;
+    for id in std::iter::once(id).chain(sheets) {
+        if let Some(owner) = m.numbering_set(m.guid(id)) {
+            ui.label(format!("Нумерацию сохраняет комплект «{owner}»"));
+            return None;
+        }
+        count += 1;
+    }
+    let last = PrintSet::number_at(first, count - 1)?;
+    let range = if count == 1 { first.to_string() } else { format!("{first}–{last}") };
+    ui.checkbox(enabled, format!("Автонумерация листов · {range}"))
+        .on_hover_text("По порядку печати. Номера изменятся и в основных надписях.");
+    enabled.then(|| first.to_owned())
+}
+
+fn new_set(name: &str, views: &[Id], first: Option<String>) -> serde_json::Value {
+    let mut params = json!({"name": name, "views": views});
+    if let Some(first) = first {
+        params["first_sheet"] = json!(first);
+    }
+    params
 }
 
 impl BimApp {
@@ -80,8 +115,16 @@ impl BimApp {
     pub(crate) fn open_print_sets(&mut self, name: Option<String>) {
         let m = &self.session.model;
         let current = name.filter(|n| m.print_sets.contains_key(n)).or_else(|| m.print_sets.keys().next().cloned());
-        let mut d =
-            Dialog { current: None, checked: BTreeSet::new(), sheets: true, views: true, find: String::new(), naming: None, error: None };
+        let mut d = Dialog {
+            current: None,
+            checked: BTreeSet::new(),
+            sheets: true,
+            views: true,
+            automatic: true,
+            find: String::new(),
+            naming: None,
+            error: None,
+        };
         d.show_set(m, current);
         self.print_sets = Some(d);
     }
@@ -93,6 +136,7 @@ impl BimApp {
             checked: BTreeSet::new(),
             sheets: true,
             views: true,
+            automatic: true,
             find: String::new(),
             naming: Some((Naming::New, String::new())),
             error: None,
@@ -112,8 +156,16 @@ impl BimApp {
                 .unwrap_or_default()
         };
         let changed = d.current.is_some() && saved(&d) != d.checked;
-        // The checked views in the browser's order.
-        let ordered = |d: &Dialog| -> Vec<Id> { all.iter().map(|(id, ..)| *id).filter(|id| d.checked.contains(id)).collect() };
+        // Retain publication order when membership changes. Append newly checked items in browser order.
+        let ordered = |d: &Dialog| -> Vec<Id> {
+            let mut pending = d.checked.clone();
+            let mut ids = Vec::new();
+            if let Some(set) = d.current.as_ref().and_then(|n| model.print_sets.get(n)).filter(|s| s.first_sheet.is_some()) {
+                ids.extend(set.views.iter().filter_map(|g| model.elements.id(*g)).filter(|id| pending.remove(id)));
+            }
+            ids.extend(all.iter().map(|(id, ..)| *id).filter(|id| pending.contains(id)));
+            ids
+        };
         let mut close = false;
         let mut run: Vec<serde_json::Value> = Vec::new();
         let mut then: Option<Option<String>> = None;
@@ -137,6 +189,7 @@ impl BimApp {
                 let (now, current) = (ordered(&d), d.current.clone());
                 let mut drop_naming = false;
                 if let Some((naming, name)) = &mut d.naming {
+                    let first = if *naming == Naming::New { new_numbering(ui, &model, &now, &mut d.automatic) } else { None };
                     ui.horizontal(|ui| {
                         let label = if *naming == Naming::New { t("New name") } else { t("Rename to") };
                         let l = ui.label(label);
@@ -149,7 +202,7 @@ impl BimApp {
                             let name = name.trim().to_string();
                             match (*naming, &current) {
                                 (Naming::Rename, Some(from)) => run.push(json!({"name": from, "rename": name})),
-                                _ => run.push(json!({"name": name, "views": now})),
+                                _ => run.push(new_set(&name, &now, first)),
                             }
                             then = Some(Some(name));
                         }
@@ -283,6 +336,7 @@ impl BimApp {
     pub(crate) fn name_set_window(&mut self, ctx: &Context) {
         let Some(mut n) = self.name_set.take() else { return };
         let (mut ok, mut cancel) = (false, false);
+        let mut first = None;
         let r = Modal::new(egui::Id::new("name-print-set"), t("Create Print Set")).width(360.0).show(ctx, |ui| {
             crate::popup::body(ui, |ui| {
                 ui.label(tf("A print set of the {} views and sheets picked.", &[&n.views.len().to_string()]));
@@ -293,6 +347,7 @@ impl BimApp {
                     r.request_focus();
                     ok = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 });
+                first = new_numbering(ui, &self.session.model, &n.views, &mut n.automatic);
                 if let Some(e) = &n.error {
                     ui.label(RichText::new(e.as_str()).color(pal().error));
                 }
@@ -306,7 +361,7 @@ impl BimApp {
         });
         if ok && !n.name.trim().is_empty() {
             let name = n.name.trim().to_string();
-            if self.run("print_set", json!({"name": name, "views": n.views})).is_some() {
+            if self.run("print_set", new_set(&name, &n.views, first)).is_some() {
                 self.status = crate::Status { text: tf("Print set {} saved.", &[&name]), error: false };
                 return;
             }

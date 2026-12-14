@@ -11,6 +11,8 @@
 //! dialog stays live meanwhile.
 
 pub(crate) mod print;
+mod proof;
+pub(crate) use proof::PrintReturn;
 pub(crate) mod worker;
 
 use std::collections::BTreeMap;
@@ -91,6 +93,7 @@ pub(crate) struct Dialog {
     pub(crate) copies: u32,
     printers: Printers,
     preview: Preview,
+    proof: proof::Proof,
 }
 
 /// The printers there are: being looked for, found, or why not.
@@ -112,6 +115,9 @@ struct Preview {
     made: Option<Result<Arc<Paged>, String>>,
     /// The drawing cut to the region and in the colours and lines of the setup, for that region, colour and hairlines.
     shown: Option<(Option<[f64; 4]>, Colour, bool, Shown)>,
+    textures: Option<Vec<egui::TextureHandle>>,
+    // Point under the centre of the print-size view, as a fraction of the page grid.
+    detail: Option<egui::Vec2>,
 }
 
 /// What a format can be given of `source` (of `kind`): the source itself, the whole project (a model format, from a view that
@@ -133,12 +139,11 @@ fn has_region(kind: Option<Kind>) -> bool {
 }
 
 /// The sheets of a project, by number.
-fn sheets_by_number(m: &Model) -> Vec<Id> {
+pub(crate) fn sheets_by_number(m: &Model) -> Vec<Id> {
     let mut sheets = m.sheets();
-    sheets.sort_by(|a, b| {
-        let number = |id: &Id| m.sheet(*id).map(|s| s.number.clone()).unwrap_or_default();
-        number(a).cmp(&number(b))
-    });
+    let natural = crate::style::dark_focus() && crate::lang::get() == crate::lang::Lang::Russian;
+    let number = |id: &Id| m.sheet(*id).map(|s| s.number.as_str()).unwrap_or_default();
+    sheets.sort_by(|a, b| if natural { bimcraft_core::titleblock::natural(number(a), number(b)) } else { number(a).cmp(number(b)) });
     sheets
 }
 
@@ -247,6 +252,7 @@ impl BimApp {
             copies: 1,
             printers: Printers::default(),
             preview: Preview::default(),
+            proof: proof::Proof::default(),
         });
     }
 
@@ -317,13 +323,33 @@ impl BimApp {
         let all_sheets = many.is_some();
         // The region is the view's, not every sheet's.
         d.options.page.region = if d.custom && !all_sheets && has_region(kind) { d.region } else { None };
-        // The preview's drawing: the source's, or the first of several.
-        let shown = match &many {
+        let proof = d.format == "pdf" && crate::style::dark_focus() && crate::lang::get() == crate::lang::Lang::Russian;
+        if proof {
+            let sources = many.as_deref().unwrap_or(given.as_slice());
+            if sources.iter().any(|&i| model.sheet(i).is_some()) {
+                d.proof.update(ctx, &model, self.session.revision(), &d.of, sources);
+            } else {
+                d.proof = proof::Proof::default();
+            }
+        } else {
+            d.proof = proof::Proof::default();
+        }
+        let shown = d.proof.current().or_else(|| match &many {
             Some(ids) => ids.first().copied(),
             None => given,
-        };
+        });
         if format.paged() {
             d.preview.ask(ctx, &model, shown);
+        }
+        let mut repair = false;
+        if d.preview.detail.is_some() {
+            d.preview.inspect(ctx, &d.options.page, |ui| repair = d.proof.controls(self, ui, proof::Placement::Header));
+            if repair {
+                self.leave_for_repair(d);
+            } else {
+                self.export_dialog = Some(d);
+            }
+            return;
         }
         let printing = matches!(d.destination, Destination::Printer(_));
         let waiting = d.custom && d.options.page.region.is_none() && has_region(kind) && !all_sheets;
@@ -331,16 +357,48 @@ impl BimApp {
         let (mut close, mut go) = (false, false);
         let r = Modal::new(egui::Id::new("export-dialog"), t("Export")).width(780.0).show(ctx, |ui| {
             crate::popup::body(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(400.0);
-                        self.export_options(ui, &mut d, &registry, format.as_ref(), kind, given, &model, sheets.len(), many.as_deref());
+                let stacked = ui.available_width() < 400. + 12. + PREVIEW.x + 2. * ui.spacing().item_spacing.x;
+                let tabs = stacked && d.proof.current().is_some();
+                let preview_tab = tabs && d.proof.tabs(ui);
+                let focus = self.interface == crate::settings::Interface::Engineer;
+                if preview_tab && ui.available_width() >= PREVIEW.x + 250. {
+                    d.proof.choose(ui, &model);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(PREVIEW.x);
+                            Self::export_side(ui, &mut d, format.as_ref(), focus);
+                        });
+                        ui.add_space(8.);
+                        ui.vertical(|ui| {
+                            repair = d.proof.controls(self, ui, proof::Placement::Beside);
+                            d.check_paper_edges(ui, &model);
+                        });
                     });
-                    // A separator here would take all the height the form may scroll to: a gap instead.
-                    ui.add_space(12.0);
+                    return;
+                }
+                let columns = |ui: &mut Ui| {
+                    if !preview_tab {
+                        ui.vertical(|ui| {
+                            ui.set_width(400.0);
+                            self.export_options(ui, &mut d, &registry, format.as_ref(), kind, given, &model, sheets.len(), many.as_deref());
+                        });
+                    }
+                    if tabs && !preview_tab {
+                        return;
+                    }
+                    if !tabs {
+                        // A separator here would take all the height the form may scroll to: a gap instead.
+                        ui.add_space(12.0);
+                    }
                     ui.vertical(|ui| {
                         if format.paged() {
-                            Self::export_side(ui, &mut d, format.as_ref());
+                            if d.proof.current().is_some() {
+                                ui.set_width(PREVIEW.x);
+                                d.proof.choose(ui, &model);
+                                repair = d.proof.controls(self, ui, proof::Placement::Below);
+                                d.check_paper_edges(ui, &model);
+                            }
+                            Self::export_side(ui, &mut d, format.as_ref(), focus);
                         } else {
                             let (rect, _) = ui.allocate_exact_size(PREVIEW, Sense::hover());
                             ui.painter().rect_filled(rect, 4.0, pal().surface);
@@ -357,7 +415,12 @@ impl BimApp {
                             );
                         }
                     });
-                });
+                };
+                if stacked {
+                    ui.vertical(columns);
+                } else {
+                    ui.horizontal_top(columns);
+                }
             });
             crate::popup::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -376,6 +439,10 @@ impl BimApp {
                 });
             });
         });
+        if repair {
+            self.leave_for_repair(d);
+            return;
+        }
         if d.pdf_open {
             let mut done = false;
             let r = Modal::new(egui::Id::new("export-pdf-settings"), t("PDF Settings")).width(380.0).show(ctx, |ui| {
@@ -583,7 +650,11 @@ impl BimApp {
                     }
                 });
                 if let (Of::Set(_), Some(ids)) = (&d.of, many) {
-                    let text = if format.combines() {
+                    let text = if d.proof.current().is_some() {
+                        let label =
+                            if ids.iter().all(|&id| model.sheet(id).is_some()) { "Листов" } else { "Видов и листов" };
+                        format!("{label} в одном файле · {}", ids.len())
+                    } else if format.combines() {
                         tf(msg!("{} views and sheets, in one file"), &[&ids.len().to_string()])
                     } else {
                         tf(msg!("{} views and sheets, a file each"), &[&ids.len().to_string()])
@@ -635,8 +706,8 @@ impl BimApp {
     }
 
     /// Beside the form: the preview, a PDF's own settings under it, and what the pages come to.
-    fn export_side(ui: &mut Ui, d: &mut Dialog, format: &dyn Format) {
-        d.preview.show(ui, &d.options.page);
+    fn export_side(ui: &mut Ui, d: &mut Dialog, format: &dyn Format, focus: bool) {
+        d.preview.show(ui, &d.options.page, PREVIEW, None, focus);
         ui.add_space(4.0);
         let laid = d.preview.layout(&d.options.page);
         match (&d.preview.made, laid) {
@@ -650,8 +721,11 @@ impl BimApp {
                 } else {
                     t("1 page").to_string()
                 };
-                text.push_str(&format!(" · {} × {} mm · 1 : {}", l.paper.0.round(), l.paper.1.round(), ratio_text(l.ratio)));
+                text.push_str(&format!(" · {} × {} {} · 1 : {}", l.paper.0.round(), l.paper.1.round(), t(msg!("mm")), ratio_text(l.ratio)));
                 ui.label(RichText::new(text).color(pal().muted));
+                if focus && ui.button(t(msg!("Print size"))).clicked() {
+                    d.preview.detail = Some(egui::Vec2::splat(0.5));
+                }
             }
             (Some(Ok(_)), Some(Err(e))) => {
                 ui.label(RichText::new(e).color(pal().error));
@@ -668,7 +742,11 @@ impl BimApp {
                     d.pdf_open = true;
                 }
                 let s = &d.options.pdf;
-                let said = format!("{} · PDF {}", archive_name(s.archive), s.version.label());
+                let said = if s.archive == Archive::None {
+                    format!("PDF {}", s.version.label())
+                } else {
+                    format!("{} · PDF {}", archive_name(s.archive), s.version.label())
+                };
                 ui.label(RichText::new(said).color(pal().muted));
             });
         }
@@ -799,9 +877,9 @@ fn page_setup(
             });
             if let Some(size) = &mut p.size {
                 let side = page::MIN_PAPER..=page::MAX_PAPER;
-                ui.add(DragValue::new(&mut size.0).range(side.clone()).suffix(" mm"));
+                ui.add(DragValue::new(&mut size.0).range(side.clone()).suffix(format!(" {}", t(msg!("mm")))));
                 ui.label("×");
-                ui.add(DragValue::new(&mut size.1).range(side).suffix(" mm"));
+                ui.add(DragValue::new(&mut size.1).range(side).suffix(format!(" {}", t(msg!("mm")))));
             }
         });
         line_after_row(ui, &mut lines);
@@ -831,7 +909,7 @@ fn page_setup(
         });
         line_after_row(ui, &mut lines);
         ui.label(t("Margin"));
-        ui.add(DragValue::new(&mut p.margin).range(0.0..=page::MAX_MARGIN).suffix(" mm"));
+        ui.add(DragValue::new(&mut p.margin).range(0.0..=page::MAX_MARGIN).suffix(format!(" {}", t(msg!("mm")))));
         line_after_row(ui, &mut lines);
         ui.label(t("Placement"));
         anchor_picker(ui, &mut p.anchor);
@@ -865,7 +943,7 @@ fn page_setup(
                     p.pages = None;
                 }
                 let range = matches!(p.pages, Some(Pages::Range(_)));
-                if ui.radio(range, t("From")).clicked() && !range {
+                if ui.radio(range, t(msg!("Page range"))).clicked() && !range {
                     p.pages = Some(Pages::Range([1, pages.max(1)]));
                 }
                 if let Some(Pages::Range([first, last])) = &mut p.pages {
@@ -876,7 +954,7 @@ fn page_setup(
             });
             ui.horizontal(|ui| {
                 let custom = matches!(p.pages, Some(Pages::List(_)));
-                if ui.radio(custom, t("Custom")).clicked() && !custom {
+                if ui.radio(custom, t(msg!("Page list"))).clicked() && !custom {
                     p.pages = Some(Pages::List(if list.trim().is_empty() { "1".to_string() } else { list.clone() }));
                 }
                 if let Some(Pages::List(text)) = &mut p.pages {
@@ -1036,9 +1114,13 @@ impl Preview {
     fn ask(&mut self, ctx: &Context, m: &Arc<Model>, source: Option<Id>) {
         let of = (source, Arc::as_ptr(m) as usize);
         if self.of != Some(of) {
+            if self.of.is_some() {
+                self.detail = None;
+            }
             self.of = Some(of);
             self.made = None;
             self.shown = None;
+            self.textures = None;
             let (send, answer) = channel();
             let (m, repaint) = (Arc::clone(m), ctx.clone());
             let spawned = std::thread::Builder::new().name("export-preview".into()).spawn(move || {
@@ -1091,6 +1173,7 @@ impl Preview {
                     let styled = export::formats::styled(&paged.drawing, setup).map(Arc::new);
                     (paged, styled)
                 });
+                self.textures = None;
                 self.shown = Some((want.0, want.1, want.2, shown.clone()));
                 Some(shown)
             }
@@ -1105,9 +1188,61 @@ impl Preview {
         }
     }
 
-    /// The pages, the margins, and the drawing on them as the file will hold it.
-    fn show(&mut self, ui: &mut Ui, setup: &PageSetup) {
-        let (rect, _) = ui.allocate_exact_size(PREVIEW, Sense::hover());
+    fn inspect(&mut self, ctx: &Context, setup: &PageSetup, mut proof: impl FnMut(&mut Ui)) {
+        // Logical points do not tell us the physical pixel pitch of this monitor.
+        const RULER: f32 = 192.;
+        let key = egui::Id::new((
+            "print-ruler",
+            ctx.pixels_per_point().to_bits(),
+            ctx.input(|i| i.viewport().monitor_size.map(|v| [v.x.to_bits(), v.y.to_bits()])),
+        ));
+        let mut mm = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(RULER * 25.4 / 96.);
+        let mut done = false;
+        let width = (ctx.content_rect().width() - 60.).max(220.);
+        let r = Modal::new(egui::Id::new("print-size"), t(msg!("Print size"))).width(width).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(RULER + 8., 24.), Sense::hover());
+                let stroke = Stroke::new(1.5, pal().text);
+                let x = bar.left() + 4.;
+                ui.painter().hline(x..=x + RULER, bar.center().y, stroke);
+                for end in [x, x + RULER] {
+                    ui.painter().vline(end, bar.y_range(), stroke);
+                }
+                let label = ui.label(t(msg!("Measure the line with a ruler and enter its length")));
+                let mut length =
+                    DragValue::new(&mut mm).range(10.0..=200.0).speed(0.1).fixed_decimals(1).suffix(format!(" {}", t(msg!("mm"))));
+                if crate::lang::get() == crate::lang::Lang::Russian {
+                    length = length
+                        .custom_formatter(|n, _| format!("{n:.1}").replace('.', ","))
+                        .custom_parser(|v| v.trim().replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite()));
+                }
+                if ui.add(length).labelled_by(label.id).changed() {
+                    ctx.data_mut(|d| d.insert_temp(key, mm));
+                }
+                proof(ui);
+            });
+            let size = vec2(ui.available_width(), (ui.available_height() - 54.).max(80.));
+            self.show(ui, setup, size, Some(RULER / mm), true);
+            ui.horizontal_wrapped(|ui| {
+                done = ui.button(t(msg!("Back to export"))).clicked();
+                ui.weak(t(msg!("Drag the paper or use the arrow keys.")));
+            });
+        });
+        if done || r.should_close() {
+            self.detail = None;
+        }
+    }
+
+    /// Both views use the export layout and the same styled drawing.
+    fn show(&mut self, ui: &mut Ui, setup: &PageSetup, size: egui::Vec2, scale: Option<f32>, focus: bool) {
+        let sense = if scale.is_some() {
+            Sense::drag()
+        } else if focus {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, pal().surface);
         if self.made.is_none() {
@@ -1126,13 +1261,42 @@ impl Preview {
         let (cols, rows) = (layout.cols.max(1) as f32, layout.rows.max(1) as f32);
         let (w, h) = (layout.paper.0 as f32, layout.paper.1 as f32);
         let room = rect.shrink(12.0);
-        let s = ((room.width() - gap * (cols - 1.0)) / (w * cols)).min((room.height() - gap * (rows - 1.0)) / (h * rows));
+        let fit = ((room.width() - gap * (cols - 1.0)) / (w * cols)).min((room.height() - gap * (rows - 1.0)) / (h * rows));
+        let s = scale.unwrap_or(fit);
         if !(s.is_finite() && s > 0.0) {
             return;
         }
         let whole = vec2(w * s * cols + gap * (cols - 1.0), h * s * rows + gap * (rows - 1.0));
-        let top_left = room.center() - whole / 2.0;
+        let mut top_left = room.center() - whole / 2.0;
+        if scale.is_some() {
+            if let Some(centre) = &mut self.detail {
+                let edge = (rect.size() / whole * 0.5).min(egui::Vec2::splat(0.5));
+                let mut shift = -response.drag_delta();
+                if !ui.ctx().egui_wants_keyboard_input() {
+                    ui.input_mut(|i| {
+                        let mut step = |key| if i.consume_key(egui::Modifiers::NONE, key) { 48. } else { 0. };
+                        shift += vec2(
+                            step(egui::Key::ArrowRight) - step(egui::Key::ArrowLeft),
+                            step(egui::Key::ArrowDown) - step(egui::Key::ArrowUp),
+                        );
+                    });
+                }
+                *centre = (*centre + shift / whole).clamp(edge, egui::Vec2::splat(1.) - edge);
+                top_left = room.center() - whole * *centre;
+                let cursor = if response.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
+                response.on_hover_and_drag_cursor(cursor);
+            }
+        } else if focus {
+            if response.clicked()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                self.detail = Some((pos - top_left) / whole);
+            }
+            response.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text(t(msg!("Click a point to inspect it at print size.")));
+        }
         let drawing = styled.as_deref().unwrap_or(&paged.drawing);
+        let textures = self.textures.get_or_insert_with(|| crate::paper::paper_textures(ui.ctx(), drawing));
+        let pictures: Vec<_> = textures.iter().map(egui::TextureHandle::id).collect();
         let page_at = |c: u32, r: u32| -> Pos2 { top_left + vec2(c as f32 * (w * s + gap), r as f32 * (h * s + gap)) };
         for r in 0..layout.rows {
             for c in 0..layout.cols {
@@ -1144,19 +1308,22 @@ impl Preview {
         }
         for tile in &layout.pages {
             let corner = page_at(tile.col, tile.row);
+            if !rect.intersects(Rect::from_min_size(corner, vec2(w * s, h * s))) {
+                continue;
+            }
             let place = paged.place(&layout, tile);
             let clip = place.clip.map_or(Rect::NOTHING, |[x, y, cw, ch]| {
                 Rect::from_min_size(corner + vec2(x as f32, y as f32) * s, vec2(cw as f32, ch as f32) * s)
             });
             let origin = corner + vec2(place.at.0 as f32, place.at.1 as f32) * s;
             let at = Place { origin, k: place.k as f32 * s, paper: true, hide: None };
-            crate::canvas::paint(&painter.with_clip_rect(clip), at, drawing, &[], None, setup.hairlines, &[]);
-            if layout.margin > 0.0 {
+            crate::canvas::paint(&painter.with_clip_rect(clip), at, drawing, &[], None, setup.hairlines, &pictures);
+            if scale.is_none() && layout.margin > 0.0 {
                 painter.rect_stroke(clip, 0.0, Stroke::new(0.5, pal().accent.gamma_multiply(0.5)), StrokeKind::Outside);
             }
         }
         // Each page's number, light over it, to tell them apart (and to type in Pages).
-        if layout.cols * layout.rows > 1 {
+        if scale.is_none() && layout.cols * layout.rows > 1 {
             let size = (w.min(h) * s * 0.4).clamp(9.0, 48.0);
             for r in 0..layout.rows {
                 for c in 0..layout.cols {

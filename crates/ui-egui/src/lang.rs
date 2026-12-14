@@ -231,6 +231,27 @@ pub fn translated_in(lang: Lang, english: &str) -> Option<&'static str> {
     }
 }
 
+/// Display the numbered default levels in the interface language, retaining the model's name as its key.
+pub(crate) fn level_label(name: &str) -> std::borrow::Cow<'_, str> {
+    if get() == Lang::Russian
+        && let Some(number) = name.strip_prefix("Level ")
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{} {number}", t("Level")).into();
+    }
+    name.into()
+}
+
+/// Instance and type parameter captions may also come from the built-in family catalogue.
+pub(crate) fn parameter_label(name: &str) -> &str {
+    let language = get();
+    if language == Lang::Russian && name == "Elevation" {
+        return t("Spot Elevation");
+    }
+    translated_in(language, name).or_else(|| language.project().translated(name)).unwrap_or(name)
+}
+
 /// An interface translation for one of the project languages, when the catalog has it.
 pub fn translated(language: Language, english: &str) -> Option<&'static str> {
     if language == Language::English {
@@ -251,6 +272,9 @@ pub fn tf(template: &str, args: &[&str]) -> String {
 
 /// An element category's name, of one (`Wall`) or of several (`Walls`).
 pub fn category(category: &str, several: bool) -> String {
+    if category == "electricalnode" && get() == Lang::Russian && crate::style::dark_focus() {
+        return if several { "Узлы" } else { "Узел" }.to_owned();
+    }
     let (one, many) = match category {
         "wall" => (msg!("category", "Wall"), msg!("category-plural", "Walls")),
         "door" => (msg!("category", "Door"), msg!("category-plural", "Doors")),
@@ -283,6 +307,7 @@ pub fn category(category: &str, several: bool) -> String {
         "generic" => (msg!("category", "Generic Component"), msg!("category-plural", "Generic Components")),
         "dataoutlet" => (msg!("category", "Data Outlet"), msg!("category-plural", "Data Outlets")),
         "voiceoutlet" => (msg!("category", "Voice Outlet"), msg!("category-plural", "Voice Outlets")),
+        "networkswitch" => (msg!("Network Switch"), msg!("Network Switches")),
         "patchpanel" => (msg!("category", "Patch Panel"), msg!("category-plural", "Patch Panels")),
         "rack" => (msg!("category", "Rack"), msg!("category-plural", "Racks")),
         "alarmpanel" => (msg!("category", "Fire Alarm Panel"), msg!("category-plural", "Fire Alarm Panels")),
@@ -330,6 +355,7 @@ pub fn category(category: &str, several: bool) -> String {
         "cadimport" => (msg!("category", "CAD Import"), msg!("category-plural", "CAD Imports")),
         "multicategory" => (msg!("category", "Multi-Category"), msg!("category-plural", "Multi-Category")),
         "circuit" => (msg!("category", "Circuit"), msg!("category-plural", "Circuits")),
+        "annotation" => (msg!("category", "Annotation Symbol"), msg!("category-plural", "Annotation Symbols")),
         "project" => (msg!("category", "Project Information"), msg!("category-plural", "Project Information")),
         other => return other.to_string(),
     };
