@@ -1,5 +1,7 @@
 //! Desktop policy over the core's background writer. Tests opt in with their own temp directory;
 //! constructing a BimApp by itself never touches recovery files.
+use crate::popup::Modal;
+
 use bimcraft_i18n::msg;
 
 use std::path::{Path, PathBuf};
@@ -9,11 +11,11 @@ use std::time::{Duration, Instant};
 use bimcraft_core::autosave::{Backup, Notice, Worker, backup_path};
 use bimcraft_core::ids::Guid;
 use bimcraft_core::model::Model;
-use egui::{Context, Id, Modal, RichText};
+use egui::{Context, Id};
 use serde_json::json;
 
 use crate::lang::{t, tf};
-use crate::{BimApp, Pending, Status};
+use crate::{BimApp, Pending, Status, catalogue_metadata_matches};
 
 pub(crate) struct State {
     worker: Option<Worker>,
@@ -23,7 +25,7 @@ pub(crate) struct State {
     pub active: Option<PathBuf>,
     pub interval_minutes: u32,
     pub next_due: Instant,
-    snapshot: Weak<Model>,
+    snapshot: Option<(Weak<Model>, Arc<Model>)>,
     generation: u64,
     pub discovering: usize,
     pub busy: bool,
@@ -44,7 +46,7 @@ impl Default for State {
             active: None,
             interval_minutes: 2,
             next_due: Instant::now() + Duration::from_secs(120),
-            snapshot: Weak::new(),
+            snapshot: None,
             generation: 0,
             discovering: 0,
             busy: false,
@@ -120,7 +122,7 @@ impl BimApp {
         }
         self.autosave.generation += 1;
         self.autosave.discovering = 0;
-        self.autosave.snapshot = Weak::new();
+        self.autosave.snapshot = None;
         self.autosave.project = self.session.path.clone();
         self.autosave.recovery_error = None;
         // Saved projects are rediscovered when opened again. Postponed copies stay on disk.
@@ -186,7 +188,7 @@ impl BimApp {
             }
         }
         self.autosave.select_destination(self.session.path.as_deref());
-        self.autosave.snapshot = Weak::new();
+        self.autosave.snapshot = None;
         self.autosave.reset_timer();
     }
 
@@ -195,11 +197,13 @@ impl BimApp {
             match note {
                 Notice::Saved { path, snapshot, result } => {
                     self.autosave.busy = false;
-                    if self.autosave.active.as_ref() == Some(&path) && self.autosave.snapshot.ptr_eq(&snapshot) {
+                    if self.autosave.active.as_ref() == Some(&path)
+                        && self.autosave.snapshot.as_ref().is_some_and(|(live, _)| live.ptr_eq(&snapshot))
+                    {
                         match result {
                             Ok(()) => self.cleanup_retired_autosaves(),
                             Err(e) => {
-                                self.autosave.snapshot = Weak::new();
+                                self.autosave.snapshot = None;
                                 self.autosave_error(&e);
                             }
                         }
@@ -213,7 +217,7 @@ impl BimApp {
                             self.autosave.candidates.retain(|b| b.path != path);
                             self.autosave.show_recovery = !self.autosave.candidates.is_empty();
                             self.autosave.select_destination(self.session.path.as_deref());
-                            self.autosave.snapshot = Weak::new();
+                            self.autosave.snapshot = None;
                         } else if let Err(e) = &result {
                             self.autosave.recovery_error = Some(e.clone());
                         }
@@ -249,20 +253,26 @@ impl BimApp {
                 Notice::Discovered { .. } => {}
             }
         }
-        if self.autosave.worker.is_none() || self.autosave.interval_minutes == 0 || self.closing {
+        // A Co-Work guest's project is the host's, whose autosave keeps it.
+        if self.autosave.worker.is_none() || self.autosave.interval_minutes == 0 || self.closing || self.guest() {
             return;
         }
         let now = Instant::now();
         if now >= self.autosave.next_due {
             // Capture only committed model state. An unfinished sketch is kept by its tool.
             if self.dirty() && self.autosave.discovering == 0 && !self.autosave.busy {
-                let same = self.autosave.snapshot.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &self.session.model));
+                let live = Arc::downgrade(&self.session.model);
+                let snapshot = self.session.snapshot();
+                let same = self
+                    .autosave
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|(previous, persisted)| previous.ptr_eq(&live) && catalogue_metadata_matches(persisted, &snapshot));
                 if !same && let Some(path) = self.autosave.active.clone() {
-                    let snapshot = Arc::clone(&self.session.model);
                     let result = self.autosave.worker.as_mut().map(|w| w.save_session(path, &self.session));
                     match result {
                         Some(Ok(true)) => {
-                            self.autosave.snapshot = Arc::downgrade(&snapshot);
+                            self.autosave.snapshot = Some((live, snapshot));
                             self.autosave.busy = true;
                         }
                         Some(Err(e)) => self.autosave_error(&e),
@@ -281,30 +291,33 @@ impl BimApp {
         }
         let Some(backup) = self.autosave.candidates.first().cloned() else { return };
         let mut choice = None;
-        let response = Modal::new(Id::new("recover-autosave")).show(ctx, |ui| {
-            ui.set_max_width(520.0);
-            ui.label(RichText::new(t("Recovery copy found")).heading());
-            ui.label(
-                backup
-                    .project
-                    .as_deref()
-                    .and_then(Path::file_name)
-                    .map_or_else(|| t("Untitled project").to_owned(), |n| n.to_string_lossy().into_owned()),
-            );
-            ui.label(t("Recover opens the backup as unsaved work. Discard deletes it. Postpone keeps it for later without replacing it."));
-            ui.label(backup.path.to_string_lossy()).on_hover_text(backup.path.to_string_lossy());
-            if let Some(error) = &self.autosave.recovery_error {
-                ui.colored_label(crate::style::pal().error, error);
-            }
-            ui.add_space(8.0);
-            ui.add_enabled_ui(self.autosave.deleting.is_none(), |ui| {
-                ui.horizontal(|ui| {
-                    for label in [msg!("Recover"), msg!("Discard"), msg!("Postpone")] {
-                        if ui.button(t(label)).clicked() {
-                            choice = Some(label);
+        let response = Modal::new(Id::new("recover-autosave"), t("Recovery copy found")).width(520.0).show(ctx, |ui| {
+            crate::popup::body(ui, |ui| {
+                ui.label(
+                    backup
+                        .project
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .map_or_else(|| t("Untitled project").to_owned(), |n| n.to_string_lossy().into_owned()),
+                );
+                ui.label(t(
+                    "Recover opens the backup as unsaved work. Discard deletes it. Postpone keeps it for later without replacing it.",
+                ));
+                ui.label(backup.path.to_string_lossy()).on_hover_text(backup.path.to_string_lossy());
+                if let Some(error) = &self.autosave.recovery_error {
+                    ui.colored_label(crate::style::pal().error, error);
+                }
+            });
+            crate::popup::footer(ui, |ui| {
+                ui.add_enabled_ui(self.autosave.deleting.is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        for label in [msg!("Recover"), msg!("Discard"), msg!("Postpone")] {
+                            if ui.button(t(label)).clicked() {
+                                choice = Some(label);
+                            }
                         }
-                    }
-                })
+                    })
+                });
             });
         });
         match choice {
@@ -324,15 +337,20 @@ impl BimApp {
 
     pub(crate) fn recover_backup(&mut self, backup: Backup) {
         let saved = Arc::clone(&self.saved);
-        if self.run("recover", json!({"path": backup.path, "project": backup.project})).is_none() {
+        let saved_snapshot = Arc::clone(&self.saved_snapshot);
+        let Some(reply) = self.run("recover", json!({"path": backup.path, "project": backup.project})) else {
             self.autosave.recovery_error = Some(self.status.text.clone());
             self.autosave.show_recovery = true;
             return;
-        }
+        };
         self.retire_autosave();
         // Opening a recovered model uses the same view setup as Open, but it remains dirty.
         self.reopened();
+        if let Some(error) = reply["catalogue_not_loaded"].as_str() {
+            self.catalogue_open_failed(error);
+        }
         self.saved = saved;
+        self.saved_snapshot = saved_snapshot;
         self.autosave.candidates.retain(|b| b != &backup);
         self.autosave.recovery_error = None;
         self.autosave.show_recovery = !self.autosave.candidates.is_empty();
@@ -343,7 +361,7 @@ impl BimApp {
         if backup.project.is_none() {
             self.autosave.temporary = backup.path;
         }
-        self.autosave.snapshot = Arc::downgrade(&self.session.model);
+        self.autosave.snapshot = Some((Arc::downgrade(&self.session.model), self.session.snapshot()));
         self.autosave.reset_timer();
     }
 }

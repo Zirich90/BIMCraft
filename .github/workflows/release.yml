@@ -7,15 +7,30 @@
 # The desktop app updates itself from three of these, by name: the .msi, the .AppImage of each architecture and the .dmg
 # (`Target::asset_name` in crates/update). Rename one here and there, or updates stop installing. Each must be published with
 # `gh release create`, which is what gives it the SHA-256 digest the updater checks it against.
+# A stable tag (no pre-release suffix such as -rc.1) is also published, by the last two jobs, as the APT repository at
+# bimcraft.ipedrax.com, from the .deb files of the newest three stable releases (docs/areas/packaging.md).
 name: Release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      windows_only:
+        description: Build only the Windows installer and portable ZIP
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+# The secret a user's saved API key is scrambled with (crates/assistant/src/seal.rs) is built into the program, and comes from this
+# repository secret, so its text is not in the source (`gh secret set BIMCRAFT_KEY_SECRET`). Every job that compiles has it; the Flatpak
+# and Arch jobs only repackage the Linux tarball. A release whose build has none (the secret missing, or empty) fails its tests here,
+# rather than sealing keys with the public development key.
+env:
+  BIMCRAFT_KEY_SECRET: ${{ secrets.BIMCRAFT_KEY_SECRET }}
+  BIMCRAFT_REQUIRE_KEY_SECRET: "1"
 
 jobs:
   windows:
@@ -27,8 +42,14 @@ jobs:
       - name: Rust
         run: rustup update stable && rustup default stable
 
-      - name: Test
-        run: cargo test --workspace
+      - name: Prepare temporary directory
+        run: New-Item -ItemType Directory -Force -Path target/tmp | Out-Null
+
+      - name: Prepare test fixture for full test runs
+        if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --manifest-path crates/plugin/tests/sample-plugin/Cargo.toml --target wasm32-unknown-unknown --release
 
       # The C runtime linked in, as CADCraft does, so the exes run on a Windows without the Visual C++
       # redistributable. Scoped to the target, so build scripts and proc macros are left as they are.
@@ -63,7 +84,7 @@ jobs:
           # The desktop app's updater takes this exact name from the release (`Target::asset_name` in crates/update), and installs it
           # only if it matches the SHA-256 digest GitHub gives the uploaded asset: rename it there too, or updates stop installing.
           $msi = "bimcraft-$version-windows-x64.msi"
-          & $wix build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d BinDir=target\x86_64-pc-windows-msvc\release -o $msi
+          & $wix build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d "BinDir=$PWD\target\x86_64-pc-windows-msvc\release" -o $msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "MSI=$msi"
 
@@ -74,7 +95,7 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $rebuilt = "$env:RUNNER_TEMP\rebuilt.msi"
-          & "$env:USERPROFILE\.dotnet\tools\wix.exe" build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d BinDir=target\x86_64-pc-windows-msvc\release -o $rebuilt
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" build packaging/windows/bimcraft.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$version -d "BinDir=$PWD\target\x86_64-pc-windows-msvc\release" -o $rebuilt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           packaging/windows/check-install.ps1 -Msi $env:MSI -Upgrade $rebuilt
 
@@ -92,7 +113,14 @@ jobs:
             ${{ env.MSI }}
             ${{ env.PORTABLE }}
 
+      - name: Test
+        if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: cargo test --workspace --locked
+
   linux:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: Linux ${{ matrix.arch }}
     # The oldest Ubuntu runner, so the binaries need glibc 2.35 at most and run on the distros after it.
     runs-on: ${{ matrix.runner }}
@@ -107,7 +135,9 @@ jobs:
 
       # The X11, Wayland and GL headers egui's window builds against; the tools that check the
       # desktop entry and the AppStream metadata, and write the AppImage's .zsync; nfpm for the deb and rpm.
+      # Ubuntu's archive can hang a download for the job's six hours; a slow mirror has taken 17 minutes.
       - name: Tools
+        timeout-minutes: 30
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev \
@@ -116,6 +146,13 @@ jobs:
 
       - name: Rust
         run: rustup update stable && rustup default stable
+
+      # As in ci.yml: the plugin tests load the guest SDK's sample module, which is not in the repository, and fail in CI
+      # without it.
+      - name: Sample plugin
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --manifest-path crates/plugin/tests/sample-plugin/Cargo.toml --target wasm32-unknown-unknown --release
 
       - name: Test
         run: cargo test --workspace
@@ -160,6 +197,7 @@ jobs:
           path: dist/linux
 
       - name: Tools
+        timeout-minutes: 30
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends flatpak flatpak-builder librsvg2-common
@@ -211,6 +249,7 @@ jobs:
           if-no-files-found: error
 
   linux-riscv64:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: Linux riscv64
     # Cross-built on Ubuntu 24.04, whose ports archive has the riscv64 libraries to build against: the
     # packages need glibc 2.39 or later. No AppImage: appimagetool has no riscv64 runtime.
@@ -219,6 +258,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Tools
+        timeout-minutes: 30
         run: |
           . /etc/os-release
           sudo dpkg --add-architecture riscv64
@@ -264,6 +304,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     name: macOS universal
     runs-on: macos-15
     steps:
@@ -273,6 +314,13 @@ jobs:
         run: |
           rustup update stable && rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      # As in ci.yml: the plugin tests load the guest SDK's sample module, which is not in the repository, and fail in CI
+      # without it.
+      - name: Sample plugin
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --manifest-path crates/plugin/tests/sample-plugin/Cargo.toml --target wasm32-unknown-unknown --release
 
       - name: Test
         run: cargo test --workspace
@@ -321,3 +369,71 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --title "BIMCraft ${{ github.ref_name }}" --generate-notes
+
+  # The APT repository. It runs once the release exists and only for a stable tag, inside this workflow and not on `release: published`,
+  # because an event that the workflow's GITHUB_TOKEN causes starts no other workflow run. The environment `apt` holds the signing key
+  # (the secret APT_SIGNING_KEY) and takes tags `v*` only. A failure here leaves the release as it is.
+  apt:
+    name: APT repository
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: apt
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        timeout-minutes: 30
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg
+
+      # The pool is rebuilt from the releases' own .deb files, so apt installs the file SHA256SUMS lists, and no branch grows by a
+      # hundred megabytes a release. Three releases are about 300 MB of the 1 GB a Pages site may hold.
+      - name: The .deb files of the newest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir debs
+          for tag in $(gh release list --exclude-drafts --exclude-pre-releases --limit 3 --json tagName --jq '.[].tagName'); do
+            gh release download "$tag" --pattern '*.deb' --dir debs
+          done
+          ls -l debs
+
+      - name: Sign and build the site
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          printf '%s' "$APT_SIGNING_KEY" | gpg --batch --import
+          key="$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')"
+          packaging/linux/apt-repo.sh debs _site "$key"
+          # What a client does: the index must verify against the public key alone.
+          gpg --batch --export "$key" > "$RUNNER_TEMP/keyring.gpg"
+          gpgv --keyring "$RUNNER_TEMP/keyring.gpg" _site/dists/stable/InRelease
+
+      # Installs from the site and runs both programs; the newest package must be this release.
+      - name: Install from it, as a client does
+        run: packaging/linux/apt-repo-check.sh _site "${GITHUB_REF_NAME#v}"
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  apt-deploy:
+    name: Publish the APT repository
+    needs: apt
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

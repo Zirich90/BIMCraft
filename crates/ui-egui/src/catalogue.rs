@@ -1,4 +1,5 @@
 //! Desktop polling policy; catalogue ownership, validation and file replacement stay in the core commands.
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -14,7 +15,7 @@ use crate::{BimApp, Status};
 pub(crate) struct State {
     next_check: f64,
     model: Weak<Model>,
-    path: Option<String>,
+    path: Option<PathBuf>,
     stamp: Option<(SystemTime, u64)>,
     error: Option<String>,
     announced: std::collections::BTreeSet<bimcraft_core::ids::Guid>,
@@ -41,6 +42,7 @@ pub(crate) struct EquipmentDraft {
     type_guid: Option<bimcraft_core::ids::Guid>,
     system: String,
     quantity: u32,
+    last_import: Option<(PathBuf, Result<u64, String>)>,
     import_conflicts: Option<&'static str>,
     carrier_policy: Option<(f64, bool, Profile)>,
     section_draft: Option<SectionDraft>,
@@ -55,6 +57,7 @@ impl Default for EquipmentDraft {
             type_guid: None,
             system: String::new(),
             quantity: 1,
+            last_import: None,
             import_conflicts: None,
             carrier_policy: None,
             section_draft: None,
@@ -64,15 +67,22 @@ impl Default for EquipmentDraft {
     }
 }
 
-fn stamp(path: &str) -> Option<(SystemTime, u64)> {
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     // shortcut: saves retaining mtime and length are invisible; use content hashing to support such editors.
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
 impl BimApp {
+    pub(crate) fn inline_catalogue_error(&self) -> bool {
+        self.show_catalogue
+            && self.status.error
+            && matches!(&self.equipment_draft.last_import, Some((_, Err(message))) if message == &self.status.text)
+    }
+
     pub(crate) fn catalogue_window(&mut self, ctx: &Context) {
         if !self.show_catalogue {
+            self.equipment_draft.last_import = None;
             self.equipment_draft.carrier_policy = None;
             self.equipment_draft.section_draft = None;
             return;
@@ -91,11 +101,16 @@ impl BimApp {
                 self.equipment_draft.name.clear();
             }
         }
-        let linked = self.session.model.catalogue.clone();
+        let linked = self.session.catalogue_path().map(|path| path.display().to_string());
+        let writable = self.session.catalogue_writable();
         let mut close = false;
         let response = egui::Modal::new(egui::Id::new("equipment-catalogue")).show(ctx, |ui| {
             ui.set_width(540.0);
             ui.heading(t("Equipment Catalogue"));
+            if self.assembly_button(ui) {
+                self.device_library = None;
+                self.show_catalogue = false;
+            }
             egui::ScrollArea::vertical()
                 .id_salt("equipment-catalogue-content")
                 .auto_shrink([false, false])
@@ -154,8 +169,13 @@ impl BimApp {
                     }
                     ui.horizontal(|ui| {
                         for (label, save) in [(bimcraft_i18n::msg!("Link Existing..."), false), (bimcraft_i18n::msg!("Create..."), true)] {
-                            if ui.button(t(label)).clicked() {
+                            if ui.add_enabled(writable, egui::Button::new(t(label))).clicked() {
                                 let dialog = rfd::AsyncFileDialog::new().add_filter(t("OpenDocument Spreadsheet"), &["ods"]);
+                                let dialog = if let Some(directory) = self.session.project_directory() {
+                                    dialog.set_directory(directory)
+                                } else {
+                                    dialog
+                                };
                                 let dialog = if save { dialog.set_file_name("equipment.ods") } else { dialog };
                                 self.ask_file(ctx, dialog, save, |app, path| {
                                     app.run("catalogue_link", json!({"path":path.to_string_lossy()}));
@@ -165,7 +185,7 @@ impl BimApp {
                     });
                     ui.separator();
                     ui.label(t("Conflicting imported products"));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.radio_value(&mut self.equipment_draft.import_conflicts, None, t("Report conflict"));
                         ui.radio_value(&mut self.equipment_draft.import_conflicts, Some("update"), t("Update product"));
                         ui.radio_value(&mut self.equipment_draft.import_conflicts, Some("copy"), t("Create separate product"));
@@ -176,8 +196,34 @@ impl BimApp {
                         self.ask_file(ctx, dialog, false, move |app, path| {
                             let mut params = json!({"path":path.to_string_lossy()});
                             params["conflicts"] = json!(conflicts.unwrap_or("error"));
-                            app.run("catalogue_import", params);
+                            let result = app
+                                .run("catalogue_import", params)
+                                .and_then(|r| r["updated"].as_u64())
+                                .ok_or_else(|| app.status.text.clone());
+                            app.equipment_draft.last_import = Some((path, result));
                         });
+                    }
+                    if let Some((path, result)) = &self.equipment_draft.last_import {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        match result {
+                            Ok(count) => {
+                                ui.label(tf("{} · Imported rows: {}", &[&name, &count.to_string()]))
+                                    .on_hover_text(path.display().to_string());
+                            }
+                            Err(error) => {
+                                ui.colored_label(ui.visuals().error_fg_color, tf("{} · Import failed", &[&name]))
+                                    .on_hover_text(path.display().to_string());
+                                if let Some(product) = error
+                                    .strip_prefix("ODS product `")
+                                    .and_then(|s| s.strip_suffix("` conflicts with this project; choose conflicts: update or copy"))
+                                {
+                                    ui.label(tf("{} already exists. Choose how to resolve the conflict and import again.", &[product]))
+                                        .on_hover_text(error);
+                                } else {
+                                    ui.label(error);
+                                }
+                            }
+                        }
                     }
                     ui.separator();
                     ui.strong(t("Equipment without placement"));
@@ -218,9 +264,8 @@ impl BimApp {
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add_enabled(linked.is_some(), egui::Button::new(t("Synchronize"))).clicked() {
-                    self.catalogue.model = Weak::new();
-                    self.poll_catalogue(ctx);
+                if ui.add_enabled(linked.is_some() && writable, egui::Button::new(t("Synchronize"))).clicked() {
+                    self.sync_catalogue(ctx, true);
                 }
                 if ui.add_enabled(linked.is_some(), egui::Button::new(t("Unlink"))).clicked() {
                     self.run("catalogue_link", json!({"path":null}));
@@ -239,6 +284,9 @@ impl BimApp {
             ctx.request_repaint();
         }
         if close || response.should_close() {
+            if self.inline_catalogue_error() {
+                self.status = Status::default();
+            }
             self.show_catalogue = false;
         }
     }
@@ -487,10 +535,35 @@ impl BimApp {
     }
 
     pub(crate) fn poll_catalogue(&mut self, ctx: &Context) {
+        if self.session.catalogue_path().is_none()
+            && let Some(project) = self.session.path.clone()
+        {
+            ctx.request_repaint_after(Duration::from_secs(2));
+            let now = ctx.input(|i| i.time);
+            if now >= self.catalogue.next_check {
+                self.session.discover_project_catalogue(&project);
+                if self.session.catalogue_path().is_none() {
+                    self.catalogue.next_check = now + 2.0;
+                }
+            }
+        }
+        self.sync_catalogue(ctx, false);
+    }
+
+    pub(crate) fn catalogue_open_failed(&mut self, error: &str) {
+        let text = tf("Equipment catalogue could not be loaded: {}", &[error]);
+        self.catalogue.path = self.session.catalogue_path().map(Path::to_path_buf);
+        self.catalogue.stamp = self.catalogue.path.as_deref().and_then(stamp);
+        self.catalogue.model = Arc::downgrade(&self.session.model);
+        self.catalogue.error = Some(text.clone());
+        self.status = Status { text, error: true };
+    }
+
+    fn sync_catalogue(&mut self, ctx: &Context, write: bool) {
         if !self.catalogue.model.ptr_eq(&Arc::downgrade(&self.session.model)) {
             self.notify_pending_catalogue();
         }
-        let Some(path) = self.session.model.catalogue.clone() else {
+        let Some(path) = self.session.catalogue_path().map(Path::to_path_buf) else {
             if self.catalogue.path.is_none() && self.catalogue.model.ptr_eq(&Arc::downgrade(&self.session.model)) {
                 return;
             }
@@ -505,15 +578,16 @@ impl BimApp {
         ctx.request_repaint_after(Duration::from_secs(2));
         let model_changed = !self.catalogue.model.ptr_eq(&Arc::downgrade(&self.session.model));
         let now = ctx.input(|i| i.time);
-        if !model_changed && now < self.catalogue.next_check {
+        if !write && !model_changed && now < self.catalogue.next_check {
             return;
         }
         self.catalogue.next_check = now + 2.0;
         let current = stamp(&path);
-        if !model_changed && self.catalogue.path.as_ref() == Some(&path) && current == self.catalogue.stamp {
+        if !write && self.catalogue.path.as_ref() == Some(&path) && current == self.catalogue.stamp {
+            self.catalogue.model = Arc::downgrade(&self.session.model);
             return;
         }
-        match self.session.execute("catalogue_sync", &json!({})) {
+        match self.exec("catalogue_sync", &json!({"read_only":!write})) {
             Ok(reply) => {
                 if let Some(report) = reply.get("carrier_check") {
                     self.carrier_feedback(report);

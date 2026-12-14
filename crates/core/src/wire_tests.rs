@@ -151,6 +151,25 @@ fn a_wires_logical_route_follows_walls_when_requested() {
 }
 
 #[test]
+fn upstream_runs_keep_their_categories_and_guids_in_the_merged_format() {
+    let mut s = Session::new();
+    let conduit = made(&mut s, "conduit", json!({"points": [[0, 0], [3000, 0]]}));
+    let tray = made(&mut s, "cable_tray", json!({"points": [[0, 1000], [3000, 1000]]}));
+    let mut file: Value = serde_json::from_str(&s.model.to_json().unwrap()).unwrap();
+    for format in [7, 17, 18] {
+        file["format"] = json!(format);
+        let (model, left_out) = Model::read(&file.to_string()).unwrap();
+        assert!(left_out.is_empty(), "{format}: {left_out:?}");
+        assert_eq!(model.check(), Ok(()));
+        for (id, category) in [(conduit, "conduit"), (tray, "cabletray")] {
+            assert_eq!(model.guid(id), s.model.guid(id));
+            assert_eq!(model.elements.get(id).unwrap().category(), category);
+            assert!(model.run_type(model.elements.get(id).unwrap()).is_some());
+        }
+    }
+}
+
+#[test]
 fn old_circuits_and_carrier_types_migrate_without_losing_ids_or_references() {
     let mut s = Session::new();
     let (source, [a, _, _]) = loop_of_three(&mut s);
@@ -184,7 +203,9 @@ fn old_circuits_and_carrier_types_migrate_without_losing_ids_or_references() {
         let category = if ty["round"] == true { "conduit" } else { "cabletray" };
         types.get_mut(category).unwrap()[name] = ty.clone();
     }
-    for entry in file["library"].as_object_mut().unwrap().values_mut() {
+    let library = file["library"].as_object_mut().unwrap();
+    library.retain(|_, entry| entry["kind"] != "type:conduit" && entry["kind"] != "type:cabletray");
+    for entry in library.values_mut() {
         if entry["kind"] == "type:cablecarrier" {
             let name = entry["name"].as_str().unwrap();
             entry["kind"] = json!(if s.model.types.runs["cablecarrier"][name].round { "type:conduit" } else { "type:cabletray" });
@@ -212,7 +233,31 @@ pub(crate) fn sweep_payloads(s: &mut Session) -> Vec<(&'static str, Value)> {
     let heat = run(s, "detectors", json!({"room": room, "kind": "heat"}));
     let (one, two) = (heat["ids"][0].as_u64().unwrap(), heat["ids"][1].as_u64().unwrap());
     let id = wire(s, json!({"source": smoke, "devices": [one]}));
+    let line = made(s, "electrical_line", json!({"source": smoke, "devices": [one, two]}));
     vec![
+        ("electrical_line_diagram", json!({"id":line,"mode":"full"})),
+        ("electrical_line_diagram", json!({"id":line,"mode":"simplified"})),
+        ("electrical_line_diagram", json!({"id":line,"mode":"grouped"})),
+        ("electrical_line_diagram", json!({"id":line,"mode":1})),
+        ("electrical_line_diagram", json!({"id":line,"path":"manual.odt"})),
+        ("electrical_line_diagram", json!({"id":line,"unknown":true})),
+        ("odt_template", json!({"template":"missing.odt","path":"copy.odt","fields":{"Name":"Value"}})),
+        ("odt_template", json!({"template":1,"path":"copy.odt","fields":[]})),
+        ("odt_template", json!({"unknown":true})),
+        ("odt_set", json!({"templates":["missing.odt"],"path":"out","fields":{"Name":"Value"}})),
+        ("odt_set", json!({"templates":[],"path":"out","fields":{}})),
+        ("odt_set", json!({"templates":"missing.odt","path":"out","fields":[]})),
+        ("odt_set", json!({"unknown":true})),
+        ("electrical_specification", json!({})),
+        ("electrical_specification", json!({"system":false})),
+        ("electrical_specification", json!({"path":"manual.odt"})),
+        ("electrical_specification", json!({"unknown":true})),
+        ("electrical_line_table", json!({"id":line})),
+        ("electrical_line_table", json!({"id":line,"level":room})),
+        ("electrical_line_table", json!({"id":line,"system":false})),
+        ("electrical_line_table", json!({"id":line,"path":1})),
+        ("electrical_line_table", json!({"id":line,"path":"manual.odt"})),
+        ("electrical_line_table", json!({"id":line,"unknown":true})),
         ("wire", json!({"points": [[0, 0], [1000, 0]], "source": smoke, "devices": [one, two], "reserve": 10})),
         ("wire", json!({"points": [[0, 0], [1000, 0]], "source": room, "devices": [one]})),
         ("wire", json!({"points": [[0, 0], [1000, 0]], "source": smoke, "devices": [smoke]})),
@@ -221,6 +266,12 @@ pub(crate) fn sweep_payloads(s: &mut Session) -> Vec<(&'static str, Value)> {
         ("detectors", json!({"room": room, "kind": "heat"})),
         ("detectors", json!({"room": room, "kind": "x"})),
         ("detectors", json!({"room": room, "radius": 1})),
+        ("resat", json!({"room": room, "ids": [smoke]})),
+        ("resat", json!({"room": room, "ids": [one, two]})),
+        ("resat", json!({"room": smoke})),
+        ("resat", json!({"room": room, "ids": [999999999]})),
+        ("resat", json!({"room": room, "kind": "x"})),
+        ("resat", json!({"room": room, "radius": 0})),
         ("modify", json!({"id": id, "devices": [one, two]})),
         ("modify", json!({"id": id, "along_walls": true})),
         ("modify", json!({"id": id, "along_walls": "no"})),

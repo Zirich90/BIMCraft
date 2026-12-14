@@ -8,6 +8,7 @@ use bimcraft_i18n::ui_msg;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bimcraft_core::cad::DwgReader;
 use bimcraft_core::engine::Session;
 use bimcraft_core::sample::SAMPLE;
 use bimcraft_ui_egui::control::Control;
@@ -17,12 +18,14 @@ use serde_json::json;
 
 mod startup;
 
-const USAGE: &str = "USAGE: bimcraft [FILE] [--sample | --highrise] [--control PORT]
-  FILE       a .bimcraft project to open, or an .ifc or .rvt (Revit) file to import
+const USAGE: &str = "USAGE: bimcraft [FILE] [--sample | --highrise | --tower] [--control PORT]
+  FILE       a .bimc project (or a .bimt or earlier .bimcraft) to open, a .bimf family, or an .ifc or .rvt (Revit) file to import
   --sample   start on the sample house
   --highrise start on the original 20-storey performance sample
+  --tower    start on the 100-storey reference tower with its annotation (1.2 million elements)
   --control  let an agent work on this window's project: `bimcraft-cli mcp --connect PORT` (0: any free port). Only this
-             machine can reach it, and the port and a token are in bridge.json beside the favorites
+             machine can reach it, and the port and a token are in bridge.json beside the favorites. File > Settings >
+             Agents opens it too, and may let agents only read the project
   --version  the release
 
 It looks for a newer version when it starts (File > Check for updates at startup switches that off).
@@ -41,10 +44,32 @@ fn control_port(mut args: Vec<String>) -> Result<(Vec<String>, Option<u16>), Str
     Ok((args, Some(port)))
 }
 
+/// Counts what this program allocates, so a file being read is held to the memory the machine has free (the core's `memory.rs`).
+#[global_allocator]
+static ALLOC: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
+
+/// What the core measures a file being read by: what this program has allocated, and what the machine has free (less, where a
+/// container holds it to less).
+fn meter() -> bimcraft_core::memory::Meter {
+    bimcraft_core::memory::Meter { used: || ALLOC.allocated(), free: free_memory }
+}
+
+fn free_memory() -> Option<u64> {
+    let mut s = sysinfo::System::new().ok()?;
+    s.refresh_memory();
+    let free = s.cgroup_limits().map_or(s.available_memory(), |c| c.free_memory.min(s.available_memory()));
+    (free > 0).then_some(free)
+}
+
 fn main() -> ExitCode {
+    bimcraft_core::memory::install(meter());
     // An update runs the installer from a copy of this program, once the app has exited: nothing else here applies to it.
     if let Some(finish) = bimcraft_update::install::parse(std::env::args_os().skip(1)) {
         return bimcraft_update::install::run(&finish);
+    }
+    // Started as the child that reads one DWG for a window (`bimcraft-dwg`): no window of its own.
+    if let Some(code) = dwg_child(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return code;
     }
     // The window's settings sit beside the favorites, in the folder the core finds for the user's own files: the theme,
     // the language picked, the ribbon and where the palettes are.
@@ -60,6 +85,11 @@ fn main() -> ExitCode {
         }
     };
     let mut session = Session::new();
+    if let Some(path) = &settings {
+        session.catalogue_bindings = bimcraft_ui_egui::settings::catalogue_bindings_in(path);
+    }
+    session.dwg = dwg_reader();
+    dwg_writer(&mut session);
     // A blank project starts in the interface's language: its levels named in it.
     if args.is_empty() {
         let _ = session.execute("new", &json!({"language": language.project().code()}));
@@ -81,11 +111,13 @@ fn main() -> ExitCode {
             }
             "--sample" => session.script(SAMPLE).map(|_| ()),
             "--highrise" => session.execute("highrise", &json!({})).map(|_| ()),
+            "--tower" => session.execute("tower", &json!({"annotation": true})).map(|_| ()),
             flag if flag.starts_with('-') => {
                 eprintln!("bimcraft: unknown option `{flag}`\n\n{USAGE}");
                 return ExitCode::FAILURE;
             }
-            file if is_revit(Path::new(file)) => {
+            // A family opens in its own document, as a Revit file is read, once the window is up.
+            file if is_revit(Path::new(file)) || bimcraft_core::files::is_family(Path::new(file)) => {
                 later = Some(PathBuf::from(file));
                 Ok(())
             }
@@ -113,6 +145,9 @@ fn main() -> ExitCode {
     session.reset(model, path);
     let mut app = BimApp::new(session);
     app.lang = language;
+    // The plugin folder is read on a thread of its own: the window comes up at once, and the plugins' tabs and commands
+    // are in place a frame or two later (BIMCRAFT_PLUGINS overrides the folder; empty disables them).
+    app.load_plugins_soon(bimcraft_plugin::default_folder());
     // Given nothing to open, the window opens on the start page.
     if args.is_empty() {
         app.show_start_page();
@@ -121,9 +156,7 @@ fn main() -> ExitCode {
     if let Some(file) = later {
         app.open_later(file);
     }
-    if let Some(path) = settings {
-        app.use_settings(path);
-    }
+    app.use_desktop_settings(settings);
     // The recent files sit beside the favorites too; the files the arguments opened are the newest.
     if let Some(path) = &favorites {
         app.keep_recent_in(bimcraft_ui_egui::recent::beside(path));
@@ -131,7 +164,9 @@ fn main() -> ExitCode {
             app.note_recent(file);
         }
     }
-    // An agent can work on the window's project through the control port, when it was started with one.
+    // An agent can work on the window's project through the control port, when it was started with one, or else when Settings >
+    // Agents keeps it open; the bridge file, with its port and token, sits beside the favorites either way.
+    app.use_bridge_file(bimcraft_core::bridge::entry_path());
     if let Some(port) = control {
         match Control::start(port, bimcraft_core::bridge::entry_path()) {
             Ok(control) => {
@@ -140,6 +175,8 @@ fn main() -> ExitCode {
             }
             Err(e) => problem = Some(format!("couldn't listen on port {port} for an agent: {e}")),
         }
+    } else if let Err(e) = app.listen_as_kept() {
+        problem = Some(e);
     }
     if let Some(text) = problem {
         app.status = Status { text, error: true };
@@ -159,11 +196,18 @@ fn main() -> ExitCode {
         viewport = viewport.with_icon(icon);
     }
     let mut options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     if let Some(backends) = graphics.backends() {
-        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
         setup.instance_descriptor.backends = backends;
-        options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
     }
+    // The buffers as big as the card has them, not the defaults: the 3D view draws models of any size.
+    let asked = std::sync::Arc::clone(&setup.device_descriptor);
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+        let mut descriptor = asked(adapter);
+        descriptor.required_limits = bimcraft_ui_egui::limits_for(adapter, descriptor.required_limits);
+        descriptor
+    });
+    options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
     let up_files = files.clone();
     // Registered before the window opens, to catch the event that launched the app from Finder, and
     // held until it closes.
@@ -193,6 +237,11 @@ fn main() -> ExitCode {
         if let Some(updates) = app.updates.as_mut() {
             updates.check_at_startup();
         }
+        // The assistant reaches the network only when the user gives it a key and sends a message (`bimcraft-assistant`).
+        app.assistant.attach(std::sync::Arc::new(bimcraft_assistant::net::Ureq::new()));
+        // The 3D mouse is read on a thread of its own too, which wakes the window as its cap moves.
+        let ctx = cc.egui_ctx.clone();
+        app.space_mouse = bimcraft_ui_egui::spacemouse::SpaceMouse::start(move || ctx.request_repaint());
         Ok(Box::new(app))
     };
     match eframe::run_native("BIMCraft", options, Box::new(start)) {
@@ -209,6 +258,41 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The DWG reader a session is given: `bimcraft-dwg`'s, which reads a drawing in a child process of this program, behind the
+/// `dwg` feature. A build without it hands none, and a DWG says to save it as DXF.
+#[cfg(feature = "dwg")]
+fn dwg_reader() -> Option<DwgReader> {
+    bimcraft_dwg::reader()
+}
+
+#[cfg(not(feature = "dwg"))]
+fn dwg_reader() -> Option<DwgReader> {
+    None
+}
+
+/// The DWG writer a session's exports are given: `bimcraft-dwg`'s, which writes a drawing in a child process of this program,
+/// behind the `dwg` feature. A build without it leaves DWG listed as planned.
+#[cfg(feature = "dwg")]
+fn dwg_writer(session: &mut Session) {
+    if let Some(w) = bimcraft_dwg::writer() {
+        session.exports.register(w);
+    }
+}
+
+#[cfg(not(feature = "dwg"))]
+fn dwg_writer(_: &mut Session) {}
+
+/// What this program does when it's started as the child that reads a DWG (`bimcraft_dwg::CHILD_ARG`): none when it isn't.
+#[cfg(feature = "dwg")]
+fn dwg_child(args: &[String]) -> Option<ExitCode> {
+    bimcraft_dwg::child_main(args)
+}
+
+#[cfg(not(feature = "dwg"))]
+fn dwg_child(_: &[String]) -> Option<ExitCode> {
+    None
 }
 
 /// The reader of Revit files the window is given: `bimcraft-rvt`'s, which is Apache-2.0 only (docs/rvt-provenance.md) and so sits

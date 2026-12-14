@@ -70,17 +70,23 @@ values still fail atomically. This follows [ODF 1.3, sections 19.388–19.389](h
 A CLI-exported catalogue was resaved by LibreOffice Calc and reimported with
 project data and GUIDs unchanged (QA artifacts under `target/ods-qa`).
 Invalid rows roll back the complete import. Renaming an identified type through ODS
-is not supported yet. `catalogue_link {path}` binds an absolute external path,
-imports an existing catalogue or creates one; `{path:null}` detaches it without deleting
-the spreadsheet. Opening a saved project imports external replacements; a broken or
-missing catalogue leaves the saved model intact and reports `catalogue_not_loaded`.
-`catalogue_sync {}` protects existing model rows while accepting new blank-GUID rows.
+is not supported yet. `catalogue_link {path}` approves an external workbook for the
+current project, imports an existing catalogue or creates one. `{path:null}` detaches
+it without deleting the spreadsheet. The desktop keeps approvals by project path in
+user settings. CLI and MCP sessions keep their approvals in memory. Existing projects
+with a stored catalogue path require explicit approval again. Opening or recovering a
+project reads only an approved workbook and applies external replacements in memory.
+A broken or missing catalogue leaves the saved model intact and reports
+`catalogue_not_loaded`. `catalogue_sync {}` protects existing model rows while
+accepting new rows and writing the workbook. Pass `{"read_only":true}` to only read
+and apply new rows. A project opened with `open {"path":…,"read_only":true}` or backed
+by a read-only file cannot link, export, or synchronize with ODS writes.
 The session remembers GUIDs exported by its linked catalogue, independently of Undo/Redo.
 Rows for owned types removed by Undo are dropped on the next synchronization, with
 the original workbook backed up. Redo exports the original GUID again; an intervening
 edit that clears Redo does not resurrect the removed type. New/Open resets this
 runtime ownership set to the current document. Save and autosave also persist a bounded
-set of cancelled GUIDs, so saving immediately after Undo, before the next poll, does
+set of cancelled GUIDs, so saving immediately after Undo, before the next explicit sync, does
 not restore the cancelled product on reopening. Cleanup backs up the old ODS and then
 clears the saved cancellations; a failed read/write preserves them for a later retry.
 Detaching or linking a different workbook clears that workbook-specific cancellation set.
@@ -88,8 +94,8 @@ Saving does not modify the live model, Undo history or external workbook. The ba
 worker carries the ownership set alongside the original model snapshot, preserving
 the UI's snapshot identity without copying the model on the UI thread.
 Save and autosave also mark newly created product GUIDs which have not reached the linked
-workbook. On reopening, missing rows for these products are exported with a backup instead
-of becoming placeholders. A damaged workbook preserves this metadata across another Save
+workbook. On reopening, missing rows for these products are kept in the model instead
+of becoming placeholders. An explicit synchronization exports them with a backup. A damaged workbook preserves this metadata across another Save
 and subsequent retry. Successful synchronization clears it, so later external replacements
 remain authoritative when the project opens. A different external row carrying an unexported
 GUID reports a conflict and preserves both the workbook and saved model; normal open-model
@@ -99,8 +105,8 @@ these workbook-specific markers too. Format 11 prevents older readers from disca
 unexported products; earlier files default the marker set to empty.
 The session also retains the last synchronized product rows independently of Undo/Redo.
 Save and autosave persist comparison rows only for locally changed products. On opening,
-an unchanged external row is replaced with the pending model row, with the original
-workbook backed up. A row already equal to the model is accepted. A different external
+the pending model row stays in the model if the external row is unchanged. The original
+workbook is backed up when an explicit synchronization writes the row. A row already equal to the model is accepted. A different external
 edit or deletion reports a conflict and leaves both versions intact; saving this state
 retains the comparison rows for recovery. Explicit open-model `catalogue_sync` selects
 the model version and backs up the external workbook. After synchronization, later
@@ -133,9 +139,12 @@ the product; an open model protects placeholders from external replacements too.
 Standalone `catalogue_import` remains a partial import and does not delete missing rows.
 Format 9 prevents older readers from billing placeholder geometry; older files default
 to ordinary types. Formatted specification sheets are still pending in the
-[low-voltage roadmap](../low-voltage.md).
+[low-voltage roadmap](../low-voltage-roadmap.md).
 
 Moved from the root `CLAUDE.md`, word for word: the root keeps the rules and the map, and this file is read when the area is touched.
+Managing parameters as a set (dictionaries, import and export, batch changes): [parameters](parameters.md).
+
+(A distribution board's panel schedule is not one of these: it is a view of its own, `panel_schedule.rs`, in [structure and MEP](structure-and-mep.md).)
 
 A project parameter (`Model::parameters`) is a value each element of its categories may hold in its `params`, of its kind;
 a component's `params` hold its family's instance values too, so a parameter for components can't take a family
@@ -143,6 +152,42 @@ parameter's name, nor any category's own field's (`schedule::own_field`). A sche
 (`OWN` in `schedule.rs`, read from `element_json`), the project parameters for it and, for components, the families'
 parameters, or calculated: a formula over the row's others, read as the family formula engine reads (lengths in mm, areas in
 m²), a field with no value leaving it with none (an unset yes or no is no). Filters compare numbers as the schedule shows
-them, so two that show the same are equal. The six schedules every project has (`schedule::VIEWS`) aren't elements
-until changed or placed (`schedule::standard`), and a schedule named as one of them, in any language or case, is that one; renaming a parameter renames it in schedules, but a formula naming it holds
-the rename back.
+them, so two that show the same are equal. The seven schedules every project has (`schedule::VIEWS`) aren't elements
+until changed or placed (`schedule::standard`), and a schedule named as one of them, in any language or case, is that one; renaming a parameter renames it in schedules and in the formulas naming it. The last of them is the sheet list (`of: "sheet"`), the project's sheets by their numbers, a category
+no view draws.
+A component's Room Number and Room Name (as Revit's Room: Number and Room: Name) are the room it is in, found where it is
+read and never stored (`Rooms::component`, the one rule `elements`, schedules, `load_points` and IFC share): the room on its
+level whose boundary at the walls' centre lines holds its family's room calculation point (else its insertion point) in plan,
+and whose height holds it, so an outlet on a wall's face is in the room on that side whatever the project measures rooms at
+([families](families.md), `room_calculation_point`). `element_json` gives it as `room` (the room's GUID), `room_number` and
+`room_name`; a component outside every room, or over or under it, has none.
+A multi-category schedule (`of: "multicategory"`, `schedule::MULTI`, as Revit's Multi-Category Schedule) has a row for each
+element of the categories it lists (`Schedule::categories`; none, every built one, `schedule::built`: not rooms, levels,
+masses and sheets) and the fields they share (`SHARED`): Category (the element's, as elements name theirs), Family, Type, Level, Count,
+Width, Height, Length, Thickness and Area, each its own category's field of that name where it has one holding the same and
+empty where not (an area worked out for walls, length by height, and doors and windows, width by height; a roof's plan
+area), and Material, its type's structure layer's (or its thickest's), a run's type's or a family's first material
+parameter's. Its filters, sorting, grouping, totals and calculated fields are any schedule's; only it lists categories.
+A table goes to a file as CSV (`schedule::to_csv`, text a spreadsheet would read as a formula guarded with `'`) or, for a path
+ending `.xlsx`, as a workbook of one sheet (`schedule::to_xlsx` over `xlsx.rs`, which writes the parts and the zip by hand on
+`flate2`): headings in bold, numbers as numbers so they sum, text as inline strings, which a spreadsheet never takes for a formula.
+
+## The same numbers as Revit
+
+`crosscheck.rs` holds the numbers schedules show against Revit's ([tools/revit-crosscheck](../../tools/revit-crosscheck/README.md)):
+`export_crosscheck` describes a project in plain numbers (walls by their centre lines, floors, shafts, doors and windows,
+rooms by their points), a script of ours builds it again in Revit and writes what Revit reports, `kind,id,quantity,value`
+by our element ids, and `compare_crosscheck` (and the test `the_small_tower_has_the_numbers_revit_gives_it`, once Revit's
+table of the small two-storey tower is committed) compares them quantity by quantity within `crosscheck::tolerance`.
+Compared: each room's area, perimeter, whether it is enclosed, its unbounded height and its volume, each wall's length
+along its centre line and its doors and windows, each floor's area less its openings and shafts, and its volume. Revit
+reports more (a wall's area and volume) than we work out yet: those come back as `only_theirs`, the list of what is still
+to do. Where the two define a quantity differently, the difference goes here, with the rule the comparison applies.
+
+- A room's volume is its area times its unbounded height (from its level and base offset up to its upper limit and limit
+  offset), which is Revit's while nothing under its top bounds it. Revit also stops a room's volume at a room-bounding
+  ceiling, floor or roof lower than its top, and a ceiling bounds rooms unless told not to; we don't yet. The description
+  gives Revit each room's limits as ours. The tower's rooms reach 300 mm under the level above (3.7 m, the `room`
+  command's default), over their ceilings at 2.7 m: Revit's volume of them is their area times 2.7 m where ours is times
+  3.7 m, the one difference the comparison is expected to show until volumes stop at ceilings.
+- Each level's computation height (where walls and columns are cut to bound rooms) goes to Revit as the level's.
