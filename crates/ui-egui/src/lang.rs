@@ -1,5 +1,4 @@
-//! The interface's language: English, as the code writes it, Brazilian Portuguese, Spanish, Russian, Polish, Czech, French, German, Dutch,
-//! Italian, Vietnamese or Simplified Chinese. What
+//! The interface's language: English, as the code writes it, Brazilian Portuguese, Spanish, Russian or Simplified Chinese. What
 //! the window shows goes through [`t`], English being its own key; the widget helpers translate
 //! their labels and tips, so most call sites pass English and read it back translated. What a
 //! project holds (names, what its drawings say) follows the project's language instead, and the
@@ -8,16 +7,10 @@
 //! Chinese is the window's alone ([`Lang`]): a drawing's lettering is drawn in code and has no hanzi, so a project is never
 //! in it. Chinese interface translations, including schedule headings, live in `translations/ui/zh.po`, one entry for each of
 //! the interface's messages: an entry it lacks shows in English. The window draws hanzi with a system font (`font.rs`).
-//!
-//! Vietnamese is a project's language too: the window's catalog is `translations/ui/vi.po`, the drawings'
-//! `translations/project/vi.po`, and the window's own fonts and a drawing's lettering both have its letters.
 
 use bimcraft_i18n::msg;
 
 mod font;
-#[cfg(test)]
-pub(crate) use font::no_fonts;
-pub use font::{Fonts, Script};
 include!(concat!(env!("OUT_DIR"), "/catalogs.rs"));
 
 // English keys retained for compatibility with text selected indirectly or stored by older versions.
@@ -40,7 +33,7 @@ use bimcraft_core::language::Language;
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{Context, FontData, Id};
 
-/// The interface's language: one of a project's languages, or Vietnamese, or Simplified or Traditional Chinese.
+/// The interface's language: one of a project's languages, or Simplified Chinese.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Lang {
     #[default]
@@ -48,61 +41,26 @@ pub enum Lang {
     Portuguese,
     Spanish,
     Russian,
-    Polish,
-    Czech,
-    French,
-    German,
-    Dutch,
-    Italian,
-    Vietnamese,
     Chinese,
-    TraditionalChinese,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 13] = [
-        Lang::English,
-        Lang::Portuguese,
-        Lang::Spanish,
-        Lang::Russian,
-        Lang::Polish,
-        Lang::Czech,
-        Lang::French,
-        Lang::German,
-        Lang::Dutch,
-        Lang::Italian,
-        Lang::Vietnamese,
-        Lang::Chinese,
-        Lang::TraditionalChinese,
-    ];
+    pub const ALL: [Lang; 5] = [Lang::English, Lang::Portuguese, Lang::Spanish, Lang::Russian, Lang::Chinese];
 
-    /// Whether it is drawn in hanzi, which the window's own fonts have none of.
-    pub fn is_chinese(self) -> bool {
-        matches!(self, Lang::Chinese | Lang::TraditionalChinese)
-    }
-
-    /// The project language that goes with it, which new projects are named in: Chinese, either kind, has none, so English.
+    /// The project language that goes with it, which new projects are named in: Chinese has none, so English.
     pub fn project(self) -> Language {
         match self {
-            Lang::English | Lang::Chinese | Lang::TraditionalChinese => Language::English,
+            Lang::English | Lang::Chinese => Language::English,
             Lang::Portuguese => Language::Portuguese,
             Lang::Spanish => Language::Spanish,
             Lang::Russian => Language::Russian,
-            Lang::Polish => Language::Polish,
-            Lang::Czech => Language::Czech,
-            Lang::French => Language::French,
-            Lang::German => Language::German,
-            Lang::Dutch => Language::Dutch,
-            Lang::Italian => Language::Italian,
-            Lang::Vietnamese => Language::Vietnamese,
         }
     }
 
-    /// Its code in the settings file: en, pt, es, ru, pl, vi, zh, zh_TW (also the name of its catalog).
+    /// Its code in the settings file: en, pt, es, ru, zh.
     pub fn code(self) -> &'static str {
         match self {
             Lang::Chinese => "zh",
-            Lang::TraditionalChinese => "zh_TW",
             other => other.project().code(),
         }
     }
@@ -112,23 +70,18 @@ impl Lang {
         match self {
             Lang::Chinese if get() == Lang::Chinese => "简体中文",
             Lang::Chinese => "Chinese (Simplified)",
-            Lang::TraditionalChinese if get() == Lang::TraditionalChinese => "繁體中文",
-            Lang::TraditionalChinese => "Chinese (Traditional)",
             other => other.project().label(),
         }
     }
 
-    /// A language by its code or name, or from a locale as systems give one: pt-BR, es_419.UTF-8, vi-VN, zh-CN, zh-TW. The
-    /// Traditional locales (zh-TW, zh-HK, zh-MO, zh-Hant) are Traditional Chinese, the others Simplified.
+    /// A language by its code or name, or from a locale as systems give one: pt-BR, es_419.UTF-8, zh-CN. Only Simplified
+    /// Chinese is here: zh-TW, zh-HK and the other Traditional locales are none.
     pub fn from_code(code: &str) -> Option<Lang> {
         let lower = code.trim().to_lowercase();
         let parts: Vec<&str> = lower.split(['-', '_', '.', '@']).collect();
-        if matches!(parts[0], "vi" | "vietnamese") || lower == "tiếng việt" {
-            return Some(Lang::Vietnamese);
-        }
-        if matches!(parts[0], "zh" | "chinese") || matches!(lower.as_str(), "简体中文" | "繁體中文") {
-            let traditional = lower == "繁體中文" || parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo" | "hant"));
-            return Some(if traditional { Lang::TraditionalChinese } else { Lang::Chinese });
+        if matches!(parts[0], "zh" | "chinese") || lower == "简体中文" {
+            let traditional = parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo" | "hant"));
+            return (!traditional).then_some(Lang::Chinese);
         }
         Language::from_code(code).map(Lang::from)
     }
@@ -137,17 +90,10 @@ impl Lang {
 impl From<Language> for Lang {
     fn from(language: Language) -> Lang {
         match language {
-            Language::English | Language::Swedish => Lang::English,
+            Language::English => Lang::English,
             Language::Portuguese => Lang::Portuguese,
             Language::Spanish => Lang::Spanish,
             Language::Russian => Lang::Russian,
-            Language::Polish => Lang::Polish,
-            Language::Czech => Lang::Czech,
-            Language::French => Lang::French,
-            Language::German => Lang::German,
-            Language::Dutch => Lang::Dutch,
-            Language::Italian => Lang::Italian,
-            Language::Vietnamese => Lang::Vietnamese,
         }
     }
 }
@@ -175,47 +121,38 @@ pub fn from_env() -> Lang {
 pub const NO_CHINESE_FONT: &str =
     msg!("No font with Chinese characters was found on this system: install one (such as Noto Sans CJK) and choose Chinese again.");
 
-/// Whether `ctx` has had the CJK fonts put behind its own: [`use_cjk_font`] has looked once, and whether a font with the hanzi
-/// was among them.
-fn cjk_font_tried(ctx: &Context) -> Option<bool> {
-    ctx.data(|d| d.get_temp::<Option<bool>>(Id::new("cjk-font"))).flatten()
+/// Whether `ctx` has a font to draw Chinese with: [`use_chinese_font`] has put one there.
+fn has_chinese_font(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new("chinese-font"))).unwrap_or(false)
 }
 
-/// Looks for fonts with the hanzi and the Hangul. The app holds one, so that a test can say there is none.
-pub type FontFinder = fn() -> Fonts;
+/// Looks for a font with Chinese glyphs: its bytes and the face to use. The app holds one, so that a test can say there is none.
+pub type FontFinder = fn() -> Option<(Vec<u8>, u32)>;
 
-/// The fonts of the system's [`use_cjk_font`] looks for.
-pub fn cjk_fonts() -> Fonts {
+/// The font of the system's [`use_chinese_font`] looks for.
+pub fn chinese_font() -> Option<(Vec<u8>, u32)> {
     font::find()
 }
 
-/// Puts the fonts that `find` finds, with the hanzi and the Hangul, behind the window's own, once, whatever language the window
-/// speaks: content — a floor's name from a Korean file, a note on a sheet — is not the interface's. True when a font with the
-/// hanzi was among them, for the Chinese choice to warn without one.
-pub fn use_cjk_font(ctx: &Context, find: FontFinder) -> bool {
-    if let Some(hanzi) = cjk_font_tried(ctx) {
-        return hanzi;
+/// Puts a font that `find` finds, with Chinese glyphs, behind the window's own, once; false where there is none. egui's fonts have
+/// no hanzi, so a window in Chinese without one would be boxes.
+pub fn use_chinese_font(ctx: &Context, find: FontFinder) -> bool {
+    if has_chinese_font(ctx) {
+        return true;
     }
-    let fonts = find();
-    for (bytes, index, script) in fonts.fonts {
-        let mut data = FontData::from_owned(bytes);
-        data.index = index;
-        let name = match script {
-            Script::Han => "cjk-han",
-            Script::Hangul => "cjk-hangul",
-            Script::Both => "cjk",
-        };
-        let families = crate::style::families().map(|family| InsertFontFamily { family, priority: FontPriority::Lowest });
-        ctx.add_font(FontInsert::new(name, data, families.into()));
-    }
-    ctx.data_mut(|d| d.insert_temp(Id::new("cjk-font"), Some(fonts.hanzi)));
-    fonts.hanzi
+    let Some((bytes, index)) = find() else { return false };
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    let families = crate::style::families().map(|family| InsertFontFamily { family, priority: FontPriority::Lowest });
+    ctx.add_font(FontInsert::new("chinese", data, families.into()));
+    ctx.data_mut(|d| d.insert_temp(Id::new("chinese-font"), true));
+    true
 }
 
 /// Tests have no say in which fonts a machine has: a window is told it has one.
 #[cfg(test)]
-pub(crate) fn assume_cjk_font(ctx: &Context) {
-    ctx.data_mut(|d| d.insert_temp(Id::new("cjk-font"), Some(true)));
+pub(crate) fn assume_chinese_font(ctx: &Context) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("chinese-font"), true));
 }
 
 /// `english` in the interface's language.
@@ -226,30 +163,9 @@ pub fn t(english: &str) -> &str {
 /// `english` in `lang`, when a non-English interface catalog has a finished translation.
 pub fn translated_in(lang: Lang, english: &str) -> Option<&'static str> {
     match lang {
-        Lang::Vietnamese | Lang::Chinese | Lang::TraditionalChinese => bimcraft_i18n::translated(CATALOGS, lang.code(), "", english),
+        Lang::Chinese => bimcraft_i18n::translated(CATALOGS, lang.code(), "", english),
         other => translated(other.project(), english),
     }
-}
-
-/// Display the numbered default levels in the interface language, retaining the model's name as its key.
-pub(crate) fn level_label(name: &str) -> std::borrow::Cow<'_, str> {
-    if get() == Lang::Russian
-        && let Some(number) = name.strip_prefix("Level ")
-        && !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-    {
-        return format!("{} {number}", t("Level")).into();
-    }
-    name.into()
-}
-
-/// Instance and type parameter captions may also come from the built-in family catalogue.
-pub(crate) fn parameter_label(name: &str) -> &str {
-    let language = get();
-    if language == Lang::Russian && name == "Elevation" {
-        return t("Spot Elevation");
-    }
-    translated_in(language, name).or_else(|| language.project().translated(name)).unwrap_or(name)
 }
 
 /// An interface translation for one of the project languages, when the catalog has it.
@@ -272,9 +188,6 @@ pub fn tf(template: &str, args: &[&str]) -> String {
 
 /// An element category's name, of one (`Wall`) or of several (`Walls`).
 pub fn category(category: &str, several: bool) -> String {
-    if category == "electricalnode" && get() == Lang::Russian && crate::style::dark_focus() {
-        return if several { "Узлы" } else { "Узел" }.to_owned();
-    }
     let (one, many) = match category {
         "wall" => (msg!("category", "Wall"), msg!("category-plural", "Walls")),
         "door" => (msg!("category", "Door"), msg!("category-plural", "Doors")),
@@ -291,35 +204,6 @@ pub fn category(category: &str, several: bool) -> String {
         "viewport" => (msg!("category", "Viewport"), msg!("category-plural", "Viewports")),
         "column" => (msg!("category", "Column"), msg!("category-plural", "Columns")),
         "component" => (msg!("category", "Component"), msg!("category-plural", "Components")),
-        "furniture" => (msg!("category", "Furniture"), msg!("category-plural", "Furniture")),
-        "casework" => (msg!("category", "Casework"), msg!("category-plural", "Casework")),
-        "plumbing" => (msg!("category", "Plumbing Fixture"), msg!("category-plural", "Plumbing Fixtures")),
-        "drain" => (msg!("category", "Drain"), msg!("category-plural", "Drains")),
-        "pipefitting" => (msg!("category", "Pipe Fitting"), msg!("category-plural", "Pipe Fittings")),
-        "pipeaccessory" => (msg!("category", "Pipe Accessory"), msg!("category-plural", "Pipe Accessories")),
-        "equipment" => (msg!("category", "Electrical Equipment"), msg!("category-plural", "Electrical Equipment")),
-        "outlet" => (msg!("category", "Outlet"), msg!("category-plural", "Outlets")),
-        "switch" => (msg!("category", "Switch"), msg!("category-plural", "Switches")),
-        "airterminal" => (msg!("category", "Air Terminal"), msg!("category-plural", "Air Terminals")),
-        "earthing" => (msg!("category", "Earthing Electrode"), msg!("category-plural", "Earthing Electrodes")),
-        "inspectionbox" => (msg!("category", "Inspection Box"), msg!("category-plural", "Inspection Boxes")),
-        "lighting" => (msg!("category", "Lighting Fixture"), msg!("category-plural", "Lighting Fixtures")),
-        "generic" => (msg!("category", "Generic Component"), msg!("category-plural", "Generic Components")),
-        "dataoutlet" => (msg!("category", "Data Outlet"), msg!("category-plural", "Data Outlets")),
-        "voiceoutlet" => (msg!("category", "Voice Outlet"), msg!("category-plural", "Voice Outlets")),
-        "networkswitch" => (msg!("Network Switch"), msg!("Network Switches")),
-        "patchpanel" => (msg!("category", "Patch Panel"), msg!("category-plural", "Patch Panels")),
-        "rack" => (msg!("category", "Rack"), msg!("category-plural", "Racks")),
-        "alarmpanel" => (msg!("category", "Fire Alarm Panel"), msg!("category-plural", "Fire Alarm Panels")),
-        "smokedetector" => (msg!("category", "Smoke Detector"), msg!("category-plural", "Smoke Detectors")),
-        "heatdetector" => (msg!("category", "Heat Detector"), msg!("category-plural", "Heat Detectors")),
-        "callpoint" => (msg!("category", "Manual Call Point"), msg!("category-plural", "Manual Call Points")),
-        "sounder" => (msg!("category", "Sounder"), msg!("category-plural", "Sounders")),
-        "exitsign" => (msg!("category", "Exit Sign"), msg!("category-plural", "Exit Signs")),
-        "speaker" => (msg!("category", "Speaker"), msg!("category-plural", "Speakers")),
-        "motiondetector" => (msg!("category", "Motion Detector"), msg!("category-plural", "Motion Detectors")),
-        "camera" => (msg!("category", "Camera"), msg!("category-plural", "Cameras")),
-        "site" => (msg!("category", "Site"), msg!("category-plural", "Site")),
         "stair" => (msg!("category", "Stair"), msg!("category-plural", "Stairs")),
         "roof" => (msg!("category", "Roof"), msg!("category-plural", "Roofs")),
         "ceiling" => (msg!("category", "Ceiling"), msg!("category-plural", "Ceilings")),
@@ -329,7 +213,6 @@ pub fn category(category: &str, several: bool) -> String {
         "massfloor" => (msg!("category", "Mass Floor"), msg!("category-plural", "Mass Floors")),
         "ramp" => (msg!("category", "Ramp"), msg!("category-plural", "Ramps")),
         "railing" => (msg!("category", "Railing"), msg!("category-plural", "Railings")),
-        "propertyline" => (msg!("category", "Property Line"), msg!("category-plural", "Property Lines")),
         "roomseparator" => (msg!("category", "Room Separator"), msg!("category-plural", "Room Separators")),
         "beam" => (msg!("category", "Beam"), msg!("category-plural", "Beams")),
         "structuralcolumn" => (msg!("category", "Structural Column"), msg!("category-plural", "Structural Columns")),
@@ -337,9 +220,6 @@ pub fn category(category: &str, several: bool) -> String {
         "stripfooting" => (msg!("category", "Strip Footing"), msg!("category-plural", "Strip Footings")),
         "pipe" => (msg!("category", "Pipe"), msg!("category-plural", "Pipes")),
         "cablecarrier" => (msg!("category", "Cable Carrier"), msg!("category-plural", "Cable Carriers")),
-        "duct" => (msg!("category", "Duct"), msg!("category-plural", "Ducts")),
-        "conduit" => (msg!("category", "Conduit"), msg!("category-plural", "Conduits")),
-        "cabletray" => (msg!("category", "Cable Tray"), msg!("category-plural", "Cable Trays")),
         "wire" => (msg!("category", "Wire"), msg!("category-plural", "Wires")),
         "cable" => (msg!("category", "Cable"), msg!("category-plural", "Cables")),
         "downconductor" => (msg!("category", "Down Conductor"), msg!("category-plural", "Down Conductors")),
@@ -347,22 +227,14 @@ pub fn category(category: &str, several: bool) -> String {
         "text" => (msg!("category", "Text Note"), msg!("category-plural", "Text Notes")),
         "line" => (msg!("category", "Detail Line"), msg!("category-plural", "Lines")),
         "spot" => (msg!("category", "Spot Elevation"), msg!("category-plural", "Spot Elevations")),
-        "spotcoordinate" => (msg!("category", "Spot Coordinate"), msg!("category-plural", "Spot Coordinates")),
         "schedule" => (msg!("category", "Schedule"), msg!("category-plural", "Schedules")),
         "view3d" => (msg!("category", "3D View"), msg!("category-plural", "3D Views")),
         "link" => (msg!("category", "Linked Model"), msg!("category-plural", "Linked Models")),
         "pointcloud" => (msg!("category", "Point Cloud"), msg!("category-plural", "Point Clouds")),
         "cadimport" => (msg!("category", "CAD Import"), msg!("category-plural", "CAD Imports")),
-        "multicategory" => (msg!("category", "Multi-Category"), msg!("category-plural", "Multi-Category")),
-        "circuit" => (msg!("category", "Circuit"), msg!("category-plural", "Circuits")),
-        "annotation" => (msg!("category", "Annotation Symbol"), msg!("category-plural", "Annotation Symbols")),
-        "project" => (msg!("category", "Project Information"), msg!("category-plural", "Project Information")),
         other => return other.to_string(),
     };
-    let (context, english) = if several { ("category-plural", many) } else { ("category", one) };
-    // A category the family editor already names (Casework, Outlets…) is named as it does where the catalogs have no word for it
-    // as a category.
-    bimcraft_i18n::translated(CATALOGS, get().code(), context, english).map_or_else(|| t(english), |named| named).to_string()
+    tc(if several { "category-plural" } else { "category" }, if several { many } else { one }).to_string()
 }
 
 #[cfg(test)]
@@ -383,11 +255,6 @@ mod tests {
         set(Lang::Spanish);
         assert_eq!((t("Wall Schedule"), t("Save changes to {}?")), ("Tabla de muros", "¿Guardar los cambios en {}?"));
         assert_eq!((category("room", true), category("viewport", false)), ("Habitaciones".to_string(), "Vista en plano".to_string()));
-        set(Lang::Polish);
-        assert_eq!(
-            (t("Wall Schedule"), t("Architecture"), category("wall", true), category("level", false)),
-            ("Zestawienie ścian", "Architektura", "Ściany".to_string(), "Poziom".to_string())
-        );
         set(Lang::English);
     }
 
@@ -401,7 +268,7 @@ mod tests {
         );
         assert_eq!(tf("Save changes to {}?", &["house"]), "是否将更改保存到 house？");
         assert_eq!((category("wall", true), category("wall", false), category("spot", false)), ("墙".into(), "墙".into(), "高程点".into()));
-        assert_eq!(category("detailgroup", true), "detailgroup", "a category without a name is its key, as in the other languages");
+        assert_eq!(category("airterminal", true), "airterminal", "a category without a name is its key, as in the other languages");
         assert_eq!((Lang::Chinese.label(), Lang::Portuguese.label()), ("简体中文", "Português (Brasil)"));
         set(Lang::English);
         assert_eq!(
@@ -409,35 +276,6 @@ mod tests {
             ("Architecture", "Chinese (Simplified)"),
             "hanzi only once the window can draw them"
         );
-    }
-
-    #[test]
-    fn traditional_chinese_has_its_own_words_apart_from_the_simplified() {
-        set(Lang::TraditionalChinese);
-        assert_eq!((t("File"), t("Copy"), t("Architecture"), t("Wall Schedule")), ("檔案", "複製", "建築", "牆明細表"));
-        assert_eq!(tf("Save changes to {}?", &["house"]), "是否將更改儲存到 house？");
-        assert_eq!(Lang::TraditionalChinese.label(), "繁體中文");
-        set(Lang::Chinese);
-        assert_eq!((t("File"), t("Copy")), ("文件", "复制"), "Simplified is not touched");
-        set(Lang::English);
-        assert_eq!(Lang::TraditionalChinese.label(), "Chinese (Traditional)", "hanzi only once the window can draw them");
-    }
-
-    #[test]
-    fn vietnamese_has_its_own_words_and_names_projects_in_vietnamese() {
-        set(Lang::Vietnamese);
-        assert_eq!((t("File"), t("Copy"), t("Wall Schedule")), ("Tệp", "Sao chép", "Bảng thống kê tường"));
-        assert_eq!(tf("Save changes to {}?", &["house"]), "Lưu các thay đổi vào house?");
-        assert_eq!((category("wall", true), category("level", false)), ("Tường".to_string(), "Tầng".to_string()));
-        set(Lang::English);
-        assert_eq!(
-            (Lang::Vietnamese.code(), Lang::Vietnamese.label(), Lang::Vietnamese.project()),
-            ("vi", "Tiếng Việt", Language::Vietnamese)
-        );
-        assert_eq!(Lang::from(Language::Vietnamese), Lang::Vietnamese);
-        for code in ["vi", "vi-VN", "vi_VN.UTF-8", "VI", "vietnamese", "Tiếng Việt"] {
-            assert_eq!(Lang::from_code(code), Some(Lang::Vietnamese), "{code}");
-        }
     }
 
     #[test]
@@ -450,39 +288,23 @@ mod tests {
         }
         set(Lang::Chinese);
         assert_eq!((t("Copy"), tc("missing-context", "Copy")), ("复制", "Copy"));
-        // The plural has its own context: it was English until its entry was translated, and is now Chinese.
-        assert_eq!((category("link", false), category("link", true)), ("链接模型".to_string(), "链接模型".to_string()));
+        assert_eq!(category("link", true), "Linked Models");
         set(Lang::English);
     }
 
     #[test]
-    fn the_codes_and_locales_that_mean_simplified_chinese_and_the_ones_that_mean_traditional() {
+    fn the_codes_and_locales_that_mean_simplified_chinese_and_the_ones_that_do_not() {
         for code in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh_Hans_CN", "zh-SG", "ZH", "chinese", "简体中文"] {
             assert_eq!(Lang::from_code(code), Some(Lang::Chinese), "{code}");
         }
-        for code in ["zh-TW", "zh_TW", "zh_HK.UTF-8", "zh-Hant", "zh-Hant-TW", "zh_MO", "繁體中文"] {
-            assert_eq!(Lang::from_code(code), Some(Lang::TraditionalChinese), "{code}");
+        for code in ["zh-TW", "zh_HK.UTF-8", "zh-Hant", "zh-Hant-TW", "zh_MO"] {
+            assert_eq!(Lang::from_code(code), None, "{code}: Traditional is not what is here");
         }
         assert_eq!(
-            ["pt-BR", "es_419.UTF-8", "nl-BE", "nl_NL.UTF-8", "en-US", "de", "pl", "pl-PL", ""].map(Lang::from_code),
-            [
-                Some(Lang::Portuguese),
-                Some(Lang::Spanish),
-                Some(Lang::Dutch),
-                Some(Lang::Dutch),
-                Some(Lang::English),
-                Some(Lang::German),
-                Some(Lang::Polish),
-                Some(Lang::Polish),
-                None
-            ]
+            ["pt-BR", "es_419.UTF-8", "en-US", "de", ""].map(Lang::from_code),
+            [Some(Lang::Portuguese), Some(Lang::Spanish), Some(Lang::English), None, None]
         );
         assert_eq!((Lang::Chinese.code(), Lang::Chinese.project()), ("zh", Language::English), "a project is never in Chinese");
-        assert_eq!(Lang::from(Language::Swedish), Lang::English, "Swedish is a project language until its interface catalog is added");
-        assert_eq!((Lang::TraditionalChinese.code(), Lang::TraditionalChinese.project()), ("zh_TW", Language::English));
-        assert_eq!((Lang::Dutch.code(), Lang::Dutch.label(), Lang::Dutch.project()), ("nl", "Nederlands", Language::Dutch));
-        assert_eq!((Lang::Italian.code(), Lang::Italian.label(), Lang::Italian.project()), ("it", "Italiano", Language::Italian));
-        assert_eq!((Lang::Polish.code(), Lang::Polish.label(), Lang::Polish.project()), ("pl", "Polski", Language::Polish));
         assert_eq!(Lang::ALL.map(|l| Lang::from_code(l.code())), Lang::ALL.map(Some));
     }
 }

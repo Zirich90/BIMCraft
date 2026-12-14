@@ -10,23 +10,12 @@ use crate::engine::Session;
 use crate::ids::Guid;
 use crate::model::Model;
 
-pub const SUFFIX: &str = ".bimb";
-/// What backups were called before the short names; one left by an older version is still found and recovered.
-pub const OLD_SUFFIX: &str = ".autosave.bimcraft";
+pub const SUFFIX: &str = ".autosave.bimcraft";
 
 /// Append, rather than replace, the extension so differently named projects cannot collide.
 pub fn backup_path(project: &Path) -> PathBuf {
-    suffixed(project, SUFFIX)
-}
-
-/// Where an older version kept `project`'s backup.
-pub fn old_backup_path(project: &Path) -> PathBuf {
-    suffixed(project, OLD_SUFFIX)
-}
-
-fn suffixed(project: &Path, suffix: &str) -> PathBuf {
     let mut name = project.as_os_str().to_owned();
-    name.push(suffix);
+    name.push(SUFFIX);
     PathBuf::from(name)
 }
 
@@ -66,7 +55,7 @@ pub enum Notice {
     Discovered { generation: u64, result: Result<Vec<Backup>, String> },
 }
 
-type CatalogueSnapshot = (BTreeSet<Guid>, Arc<BTreeMap<Guid, Vec<String>>>, Option<PathBuf>);
+type CatalogueSnapshot = (BTreeSet<Guid>, Arc<BTreeMap<Guid, Vec<String>>>);
 
 enum Job {
     Save(PathBuf, Arc<Model>, Option<CatalogueSnapshot>),
@@ -102,10 +91,9 @@ impl Worker {
                                 lease(&path, &mut leases)?;
                                 let mut session = Session::new();
                                 session.model = model;
-                                if let Some((owned, baseline, catalogue)) = owned {
+                                if let Some((owned, baseline)) = owned {
                                     session.catalogue_owned = owned;
                                     session.catalogue_baseline = baseline;
-                                    session.catalogue_untitled = catalogue;
                                 } else {
                                     session.remember_catalogue();
                                 }
@@ -154,11 +142,7 @@ impl Worker {
 
     /// Preserve session-owned catalogue changes while identifying the original editing snapshot.
     pub fn save_session(&mut self, path: PathBuf, session: &Session) -> Result<bool, String> {
-        self.queue_save(
-            path,
-            Arc::clone(&session.model),
-            Some((session.catalogue_owned.clone(), session.catalogue_baseline.clone(), session.catalogue_path().map(Path::to_path_buf))),
-        )
+        self.queue_save(path, Arc::clone(&session.model), Some((session.catalogue_owned.clone(), session.catalogue_baseline.clone())))
     }
 
     fn queue_save(&mut self, path: PathBuf, model: Arc<Model>, owned: Option<CatalogueSnapshot>) -> Result<bool, String> {
@@ -214,10 +198,9 @@ fn lease(path: &Path, leases: &mut BTreeMap<PathBuf, File>) -> Result<(), String
 fn discover(temp: &Path, project: Option<PathBuf>, leases: &mut BTreeMap<PathBuf, File>) -> Result<Vec<Backup>, String> {
     let mut found = Vec::new();
     if let Some(project) = project {
-        for path in [backup_path(&project), old_backup_path(&project)] {
-            if path.try_exists().map_err(|e| e.to_string())? && lease(&path, leases).is_ok() {
-                found.push(Backup { path, project: Some(project.clone()) });
-            }
+        let path = backup_path(&project);
+        if path.try_exists().map_err(|e| e.to_string())? && lease(&path, leases).is_ok() {
+            found.push(Backup { path, project: Some(project) });
         }
         return Ok(found);
     }
@@ -228,7 +211,7 @@ fn discover(temp: &Path, project: Option<PathBuf>, leases: &mut BTreeMap<PathBuf
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.file_name().is_some_and(|n| [SUFFIX, OLD_SUFFIX].iter().any(|s| n.to_string_lossy().ends_with(s)))
+        if path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(SUFFIX))
             && entry.file_type().is_ok_and(|t| t.is_file())
             && lease(&path, leases).is_ok()
         {

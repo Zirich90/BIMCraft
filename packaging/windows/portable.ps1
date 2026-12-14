@@ -1,7 +1,7 @@
 # The portable build: bimcraft.exe, bimcraft-cli.exe, the licences and the readme in one zip, to unzip anywhere and run, for a PC
 # whose user can't install software. Then it unzips the zip somewhere else and runs what is in it, as a user would.
 #
-#   packaging\windows\portable.ps1 -Version 0.12.0 -BinDir target\x86_64-pc-windows-msvc\release
+#   packaging\windows\portable.ps1 -Version 0.9.0 -BinDir target\x86_64-pc-windows-msvc\release
 #
 # The zip is bimcraft-<version>-windows-x64-portable.zip in the current folder (its name goes to PORTABLE in $GITHUB_ENV, in
 # Actions). It isn't one of the files the updater looks for (`Target::asset_name`). Its settings still go to %APPDATA%\BIMCraft,
@@ -39,11 +39,6 @@ $inside = Join-Path $opened $name
 foreach ($file in @('bimcraft.exe', 'bimcraft-cli.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'README.md') + $licences) {
   if (-not (Test-Path (Join-Path $inside $file))) { throw "expected $file in $name.zip" }
 }
-# Reject automation even if a previous build left modules in the staging area.
-$extras = Get-ChildItem -LiteralPath $opened -Recurse -Force | Where-Object {
-  $_.Name -in 'smp', 'Install-SMP.cmd', 'plugin.json' -or $_.Extension -eq '.wasm'
-}
-if ($extras) { throw "Unexpected plugin payload: $($extras.FullName -join ', ')" }
 $said = & "$inside\bimcraft-cli.exe" --version
 if ($said -ne "bimcraft-cli $Version") { throw "expected 'bimcraft-cli $Version' from the unzipped CLI, got '$said'" }
 # The window's program has no console, so what it prints goes nowhere: its exit code is what says it ran.

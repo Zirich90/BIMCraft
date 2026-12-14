@@ -65,10 +65,6 @@ impl egui_kittest::TestRenderer for Uploads {
         // Nothing here draws them, and a delta dropped unhandled panics.
         delta.clear();
     }
-
-    fn render(&mut self, _: &egui::Context, _: &egui::FullOutput) -> Result<image::RgbaImage, String> {
-        Err("this renderer only keeps uploads".into())
-    }
 }
 
 /// [`app`], with the pictures it puts in textures kept.
@@ -247,7 +243,9 @@ fn new_and_open_keep_the_look_and_the_settings_file_does_too() {
     let want = ((ThemePreference::Dark, true, true, false), json!("dark"), json!(true));
     assert_eq!(looks(&h), want);
     // File > New starts a window over again; the look is the user's and stays, in the window and in the file.
-    new_project(&mut h);
+    press(&mut h, "File");
+    h.get_by_label_contains("New").click();
+    h.run();
     assert!(ids(&h, "wall").is_empty(), "a new project");
     assert_eq!(looks(&h), want, "after New");
     // And File > Open.

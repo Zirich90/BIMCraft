@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::geom::{self, P2};
 use crate::graphics::{Look, VisualStyle};
-use crate::model::{Element, Id, Layer, Model, TOL};
+use crate::model::{Element, Id, Layer, Model};
 use crate::paint;
 use crate::render::{PAPER, Rgb, clip};
 use crate::stairs;
@@ -52,77 +52,27 @@ const MASS: Rgb = Rgb(158, 190, 224);
 const RAIL: Rgb = Rgb(120, 122, 128);
 /// A beam, a footing, a structural column made of nothing the library has.
 const STRUCTURE: Rgb = Rgb(182, 184, 190);
-/// Steel, darker than the concrete round it.
-const REBAR: Rgb = Rgb(92, 96, 104);
 /// A component's form made of nothing the library has.
 const COMPONENT: Rgb = Rgb(214, 204, 188);
 /// Room around a fitted model, px.
 const MARGIN: f64 = 30.0;
 
-/// How a 3D view draws its edges and shadows, as Revit's Graphic Display Options: the lines where its surfaces meet (in
-/// Shaded; Hidden Line always draws them), a silhouette `silhouette` px wide round what stands in front of what is further off
-/// or of nothing (0 for none), and ambient shadows, the soft dark where faces meet inside a corner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DisplayOptions {
-    #[serde(default = "shown")]
-    pub edges: bool,
-    #[serde(default, skip_serializing_if = "is_none")]
-    pub silhouette: u32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ambient_shadows: bool,
-}
-
-fn shown() -> bool {
-    true
-}
-
-fn is_none(px: &u32) -> bool {
-    *px == 0
-}
-
-impl Default for DisplayOptions {
-    fn default() -> DisplayOptions {
-        DisplayOptions { edges: true, silhouette: 0, ambient_shadows: false }
-    }
-}
-
-impl DisplayOptions {
-    pub fn is_default(&self) -> bool {
-        *self == DisplayOptions::default()
-    }
-}
-
-/// The widest silhouette, px.
-pub const MAX_SILHOUETTE: u32 = 10;
-/// How far apart in depth two neighbouring pixels on different planes must be for a silhouette between them: four pixels'
-/// worth, more than the slope of any face but one seen nearly edge on.
-const OUTLINE_GAP: f64 = 4.0;
-/// Where ambient shadows look round a pixel for what rises toward the eye about it: the pixels across from each other at
-/// these offsets, on four lines through it at two reaches (the card's `AMBIENT` is the same).
-const AMBIENT: [(i32, i32); 8] = [(12, 0), (0, 12), (8, 8), (8, -8), (6, 0), (0, 6), (4, 4), (4, -4)];
-/// A neighbour further off in depth than this many pixels' worth a pixel is on something else (in front, or behind), not
-/// the corner the pixel is in.
-const AMBIENT_REACH: f64 = 4.0;
-/// How dark the deepest ambient shadow is: the share of the light it takes.
-const AMBIENT_DARK: f64 = 0.6;
-
-pub fn add(a: P3, b: P3) -> P3 {
+pub(crate) fn add(a: P3, b: P3) -> P3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-pub fn sub(a: P3, b: P3) -> P3 {
+pub(crate) fn sub(a: P3, b: P3) -> P3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-pub fn mul(a: P3, k: f64) -> P3 {
+pub(crate) fn mul(a: P3, k: f64) -> P3 {
     [a[0] * k, a[1] * k, a[2] * k]
 }
-pub fn dot(a: P3, b: P3) -> f64 {
+pub(crate) fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-pub fn cross(a: P3, b: P3) -> P3 {
+pub(crate) fn cross(a: P3, b: P3) -> P3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
-pub fn unit(a: P3) -> P3 {
+pub(crate) fn unit(a: P3) -> P3 {
     let l = dot(a, a).sqrt();
     if l > 0.0 { mul(a, 1.0 / l) } else { [0.0; 3] }
 }
@@ -130,40 +80,14 @@ pub fn unit(a: P3) -> P3 {
 /// A triangle of an element's surface; on a curved one, which (its element's, and which of its
 /// curved surfaces: a wall's outside or inside, a component's by its first triangle's place in the
 /// scene), so the facets read as one.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Tri {
     p: [P3; 3],
     owner: Id,
     color: Rgb,
-    /// The skin of its material ([`skin`]): in the low 24 bits the texture over its colour, one more than where the material
-    /// is in the library, 0 for none; in the high 8, how see-through the material is, percent.
+    /// The texture over its colour: one more than where its material is in the library; 0, none.
     tex: u32,
     curve: Option<(Id, usize)>,
-    /// Its form's Visibility Settings, packed with its component's x axis ([`crate::family::visibility::packed`]); 0 for
-    /// anything drawn in every view.
-    vis: u32,
-}
-
-/// The bits of a skin that hold the texture.
-const TEXTURE: u32 = 0x00ff_ffff;
-
-impl Tri {
-    /// The texture over its colour, 0 for none.
-    fn texture(&self) -> u32 {
-        self.tex & TEXTURE
-    }
-
-    /// How see-through its material makes it, percent.
-    fn clearness(&self) -> u8 {
-        (self.tex >> 24).min(100) as u8
-    }
-
-    /// How see-through it is in `look`: as much as its material, or the view makes it, whichever is more. A view's own
-    /// override counts only where it changes the picture.
-    pub(crate) fn alpha(&self, look: &Look) -> u8 {
-        let view = if look.is_plain() { 0 } else { look.transparency(self.owner) };
-        self.clearness().max(view)
-    }
 }
 
 /// A wall's plan frame: its start, along it, and square to it.
@@ -192,8 +116,8 @@ impl Frame {
             at(a.0, c.1, z.1),
         ];
         for [i, j, k, l] in [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
-            out.push(Tri { p: [v[i], v[j], v[k]], owner, color, tex, curve: None, vis: 0 });
-            out.push(Tri { p: [v[i], v[k], v[l]], owner, color, tex, curve: None, vis: 0 });
+            out.push(Tri { p: [v[i], v[j], v[k]], owner, color, tex, curve: None });
+            out.push(Tri { p: [v[i], v[k], v[l]], owner, color, tex, curve: None });
         }
     }
 }
@@ -204,99 +128,12 @@ impl Frame {
 /// with its centre and its centre line's radius, its faces being one surface each); or triangles
 /// (a component's form, which sections show and don't cut; a round run's tube, convex, which they do, as `cut` says): a round
 /// one's sides, past `caps`, are one curved surface; any other's facets that turn little where they meet are ([`facets`]).
-#[derive(Clone)]
 pub(crate) enum Solid {
     Box { owner: Id, color: Rgb, tex: u32, frame: Frame, a: (f64, f64), c: (f64, f64), z: (f64, f64) },
     Slab { owner: Id, color: Rgb, tex: u32, face: Vec<P3>, rise: f64 },
     Prism { owner: Id, color: Rgb, tex: u32, ring: Vec<P2>, bottom: Plane, top: Plane, curve: Option<(P2, f64)> },
-    Mesh { owner: Id, color: Rgb, tex: u32, tris: Vec<[P3; 3]>, caps: usize, round: bool, cut: bool, vis: u32 },
+    Mesh { owner: Id, color: Rgb, tex: u32, tris: Vec<[P3; 3]>, caps: usize, round: bool, cut: bool },
 }
-
-/// Retained geometry with per-snapshot appearance. Copying prepared work shares
-/// triangle/outline storage; applying paint happens only when making a scene.
-#[derive(Clone)]
-pub(crate) enum Prepared {
-    Owned(Solid),
-    Shared { geometry: Arc<Solid>, paint: Option<(Rgb, u32)> },
-}
-
-impl From<Solid> for Prepared {
-    fn from(solid: Solid) -> Self {
-        Self::Owned(solid)
-    }
-}
-
-impl std::ops::Deref for Prepared {
-    type Target = Solid;
-    fn deref(&self) -> &Solid {
-        match self {
-            Self::Owned(solid) => solid,
-            Self::Shared { geometry, .. } => geometry,
-        }
-    }
-}
-
-impl Prepared {
-    fn painted(&self) -> Solid {
-        let mut solid = (**self).clone();
-        if let Self::Shared { paint: Some((color, tex)), .. } = self {
-            match &mut solid {
-                Solid::Box { color: c, tex: t, .. }
-                | Solid::Slab { color: c, tex: t, .. }
-                | Solid::Prism { color: c, tex: t, .. }
-                | Solid::Mesh { color: c, tex: t, .. } => (*c, *t) = (*color, *tex),
-            }
-        }
-        solid
-    }
-}
-
-/// Preserve the uncached renderer's original contiguous storage. Cached preparation
-/// may mix owned and shared geometry without converting the full oracle's buffer.
-pub(crate) enum PreparedSolids {
-    Owned(Vec<Solid>),
-    Cached(Vec<Prepared>),
-}
-
-impl PreparedSolids {
-    fn slices(&self, range: std::ops::Range<usize>) -> (&[Solid], &[Prepared]) {
-        match self {
-            Self::Owned(solids) => (solids.get(range).unwrap_or_default(), &[]),
-            Self::Cached(solids) => (&[], solids.get(range).unwrap_or_default()),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Owned(solids) => solids.len(),
-            Self::Cached(solids) => solids.len(),
-        }
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Solid> {
-        self.in_range(0..self.len())
-    }
-
-    pub(crate) fn in_range(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = &Solid> {
-        let (owned, cached) = self.slices(range);
-        owned.iter().chain(cached.iter().map(|s| &**s))
-    }
-
-    fn painted(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = Solid> {
-        let (owned, cached) = self.slices(range);
-        owned.iter().cloned().chain(cached.iter().map(Prepared::painted))
-    }
-}
-
-mod caps;
-mod fragments;
-mod tris;
-mod update;
-
-pub use caps::{CapSource, CapTri, Caps};
-pub use fragments::{FragmentStats, SectionCache};
-use tris::Tris;
-pub(crate) type PreparedMade = (Vec<Prepared>, Vec<(Id, Vec<P3>)>, Vec<Option<[P3; 2]>>);
 
 /// A level slab: `ring` from `z.0` up to `z.1`.
 fn slab(owner: Id, color: Rgb, ring: &[P2], z: (f64, f64)) -> Solid {
@@ -314,25 +151,10 @@ impl Solid {
         }
     }
 
-    /// Its triangles, as the scene would take them.
-    pub(crate) fn triangles(&self) -> Vec<[P3; 3]> {
-        let mut made = Vec::new();
-        self.tris(&mut made);
-        made.into_iter().map(|t| t.p).collect()
-    }
-
     #[cfg(test)]
     pub(crate) fn color(&self) -> Rgb {
         match self {
             Solid::Box { color, .. } | Solid::Slab { color, .. } | Solid::Prism { color, .. } | Solid::Mesh { color, .. } => *color,
-        }
-    }
-
-    /// Its form's Visibility Settings, packed ([`crate::family::visibility::packed`]): 0 for all but a family's forms with them.
-    pub(crate) fn vis(&self) -> u32 {
-        match self {
-            Solid::Mesh { vis, .. } => *vis,
-            _ => 0,
         }
     }
 
@@ -432,7 +254,7 @@ impl Solid {
             }
             Solid::Slab { face, .. } => crossings(&plan(face), p, u),
             Solid::Prism { ring, .. } => crossings(ring, p, u),
-            // Not as stretches of the line: one a section cuts, `cuts` slices; one it doesn't is shown beyond it.
+            // Shown beyond a section's line, as Revit shows furniture, and never cut.
             Solid::Mesh { .. } => Vec::new(),
         }
     }
@@ -441,12 +263,6 @@ impl Solid {
     /// line, level or along a sloped face; a convex mesh that `cut` allows is cut by the plane through the line, where its
     /// edges cross it (a tube across is its ring, an ellipse if it is oblique).
     pub(crate) fn cuts(&self, p: P2, u: P2, len: f64) -> Vec<Vec<P2>> {
-        // A closed mesh, cut where it is: a form that isn't convex (a frame, a chair) as it is, a hole in it a hole.
-        if let Solid::Mesh { tris, cut: true, .. } = self
-            && let Some(rings) = slice(tris, p, u, len)
-        {
-            return rings;
-        }
         if let Solid::Mesh { tris, cut: true, .. } = self {
             let side = |q: P3| (P2(q[0], q[1]) - p).dot(u.perp());
             let at = |q: P3| P2((P2(q[0], q[1]) - p).dot(u), q[2]);
@@ -476,10 +292,6 @@ impl Solid {
     }
 
     fn tris(&self, out: &mut Vec<Tri>) {
-        self.tris_at(out, 0);
-    }
-
-    fn tris_at(&self, out: &mut Vec<Tri>, base: usize) {
         match self {
             Solid::Box { owner, color, tex, frame, a, c, z } => frame.cuboid(out, *owner, (*color, *tex), *a, *c, *z),
             Solid::Slab { owner, color, tex, face, rise } => prism(out, *owner, (*color, *tex), face, *rise),
@@ -496,8 +308,8 @@ impl Solid {
                 let at = |q: P2, p: &Plane| [q.0, q.1, p.at(q)];
                 for [a, b, c] in geom::triangulate(ring) {
                     let pt = |i: usize| ring.get(i).copied().unwrap_or_default();
-                    out.push(Tri { p: [at(pt(a), top), at(pt(b), top), at(pt(c), top)], owner, color, tex, curve: None, vis: 0 });
-                    out.push(Tri { p: [at(pt(a), bottom), at(pt(c), bottom), at(pt(b), bottom)], owner, color, tex, curve: None, vis: 0 });
+                    out.push(Tri { p: [at(pt(a), top), at(pt(b), top), at(pt(c), top)], owner, color, tex, curve: None });
+                    out.push(Tri { p: [at(pt(a), bottom), at(pt(c), bottom), at(pt(b), bottom)], owner, color, tex, curve: None });
                 }
                 for (a, b) in geom::ring_edges(ring) {
                     let (a0, b0, a1, b1) = (at(a, bottom), at(b, bottom), at(a, top), at(b, top));
@@ -505,124 +317,21 @@ impl Solid {
                     let curve = curve
                         .filter(|(c, _)| (b - a).unit().cross((a - *c).unit()).abs() > 0.5)
                         .map(|(c, r)| (owner, usize::from(((a + b) * 0.5).dist(c) > r)));
-                    out.push(Tri { p: [a0, b0, b1], owner, color, tex, curve, vis: 0 });
-                    out.push(Tri { p: [a0, b1, a1], owner, color, tex, curve, vis: 0 });
+                    out.push(Tri { p: [a0, b0, b1], owner, color, tex, curve });
+                    out.push(Tri { p: [a0, b1, a1], owner, color, tex, curve });
                 }
             }
             // Each surface keyed by its first triangle's place in `out`, which no other form's shares.
             // ponytail: worked out again for each component of a family; keep it per form if many big meshes slow a scene.
-            Solid::Mesh { owner, color, tex, tris, caps, round, vis, .. } => {
-                let first = base + out.len();
+            Solid::Mesh { owner, color, tex, tris, caps, round, .. } => {
+                let first = out.len();
                 let surfaces = if *round { (0..tris.len()).map(|i| (i >= *caps).then_some(*caps)).collect() } else { facets(tris) };
                 for (p, s) in tris.iter().zip(surfaces) {
-                    out.push(Tri { p: *p, owner: *owner, color: *color, tex: *tex, curve: s.map(|s| (*owner, first + s)), vis: *vis });
+                    out.push(Tri { p: *p, owner: *owner, color: *color, tex: *tex, curve: s.map(|s| (*owner, first + s)) });
                 }
             }
         }
     }
-}
-
-/// Where the upright plane through the line from `p` along unit `u` cuts closed mesh `tris`, `len` along it, as rings of
-/// (along, up) in mm, each counter-clockwise: each loop the plane cuts the mesh's skin in, those inside one taken out of it
-/// (a frame cut across its face is a ring round its opening). None where no loop closes, which only an open mesh
-/// leaves: the caller then falls back on its hull.
-pub(crate) fn slice(tris: &[[P3; 3]], p: P2, u: P2, len: f64) -> Option<Vec<Vec<P2>>> {
-    // On the plane counts as in front of it, so a corner on it doesn't leave the loop through it twice.
-    let side = |q: &P3| (P2(q[0], q[1]) - p).dot(u.perp());
-    let at = |q: &P3| P2((P2(q[0], q[1]) - p).dot(u), q[2]);
-    // Each point a crossing makes, by its place: a mesh whose edge is split on one side and not the other (as `csg` leaves
-    // them) crosses the plane at the same place on both, so places, not edges, join the pieces into loops.
-    const NEAR: f64 = 1e-3;
-    let cell = |q: P2| ((q.0 / NEAR).floor() as i64, (q.1 / NEAR).floor() as i64);
-    let mut points: Vec<P2> = Vec::new();
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    let mut point = |q: P2| -> usize {
-        let (cx, cy) = cell(q);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(&i) = grid.get(&(cx + dx, cy + dy)).and_then(|v| v.iter().find(|&&i| points[i].dist(q) < NEAR)) {
-                    return i;
-                }
-            }
-        }
-        points.push(q);
-        grid.entry((cx, cy)).or_default().push(points.len() - 1);
-        points.len() - 1
-    };
-    let mut segments: Vec<(usize, usize)> = Vec::new();
-    for tri in tris {
-        let s = tri.map(|q| side(&q));
-        let crossed: Vec<usize> = (0..3)
-            .filter_map(|i| {
-                let (a, b, sa, sb) = (tri[i], tri[(i + 1) % 3], s[i], s[(i + 1) % 3]);
-                ((sa >= 0.0) != (sb >= 0.0)).then(|| point(at(&a) + (at(&b) - at(&a)) * (sa / (sa - sb))))
-            })
-            .collect();
-        if let [x, y] = crossed.as_slice()
-            && x != y
-        {
-            segments.push((*x, *y));
-        }
-    }
-    if segments.is_empty() {
-        return Some(Vec::new());
-    }
-    // Each loop, walked from a piece not yet taken along those not yet taken; a walk that comes to an end before it comes
-    // back is a hole in the skin, and left out.
-    let mut by_point: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (k, (a, b)) in segments.iter().enumerate() {
-        by_point.entry(*a).or_default().push(k);
-        by_point.entry(*b).or_default().push(k);
-    }
-    let mut taken = vec![false; segments.len()];
-    let mut loops: Vec<Vec<P2>> = Vec::new();
-    let mut open = false;
-    for first in 0..segments.len() {
-        if taken[first] {
-            continue;
-        }
-        taken[first] = true;
-        let (from, mut here) = segments[first];
-        let mut ring = vec![points[from]];
-        let closed = loop {
-            if here == from {
-                break true;
-            }
-            ring.push(points[here]);
-            let Some(&k) = by_point.get(&here).and_then(|ks| ks.iter().find(|&&k| !taken[k])) else { break false };
-            taken[k] = true;
-            let (a, b) = segments[k];
-            here = if a == here { b } else { a };
-        };
-        if !closed {
-            open = true;
-            continue;
-        }
-        if ring.len() >= 3 && geom::area(&ring).abs() > 1e-6 {
-            loops.push(if geom::area(&ring) < 0.0 { ring.into_iter().rev().collect() } else { ring });
-        }
-    }
-    if open && loops.is_empty() {
-        return None;
-    }
-    // How many loops hold each: an even count is solid, an odd one a hole in the loop just round it.
-    let depth: Vec<usize> = loops
-        .iter()
-        .enumerate()
-        .map(|(i, r)| loops.iter().enumerate().filter(|(j, o)| *j != i && geom::contains(o, r[0])).count())
-        .collect();
-    let mut out = Vec::new();
-    for (i, outer) in loops.iter().enumerate().filter(|(i, _)| depth[*i].is_multiple_of(2)) {
-        let holes = loops.iter().enumerate().filter(|(j, h)| depth[*j] == depth[i] + 1 && geom::contains(outer, h[0]));
-        let pieces = holes.fold(vec![outer.clone()], |pieces, (_, h)| walls::minus(&pieces, h));
-        for piece in pieces {
-            let piece = geom::clip(&geom::clip(&piece, |q| q.0), |q| len - q.0);
-            if piece.len() >= 3 && geom::area(&piece).abs() > 1e-6 {
-                out.push(piece);
-            }
-        }
-    }
-    Some(out)
 }
 
 /// How far, in degrees, two triangles may turn at the edge they share and still be one surface:
@@ -682,7 +391,7 @@ fn facets(tris: &[[P3; 3]]) -> Vec<Option<usize>> {
 /// facets: the unit normals of that surface's triangles that meet at a corner, averaged by the angle
 /// each makes there (so a quad cut into two triangles weighs the same at every corner). A crease keeps
 /// its step: only a surface's own triangles are averaged. None for the rest, flat faces among them.
-fn corner_normals(tris: &[Tri]) -> Vec<Option<Arc<[P3; 3]>>> {
+fn corner_normals(tris: &[Tri]) -> Vec<Option<Box<[P3; 3]>>> {
     let face = |t: &Tri| unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
     // A corner of a surface, to a micron: its triangles' own corners are a file's roundings of it.
     let at = |key: (Id, usize), p: P3| (key, p.map(|x| (x * 1e3).round() as i64));
@@ -707,7 +416,7 @@ fn corner_normals(tris: &[Tri]) -> Vec<Option<Arc<[P3; 3]>>> {
                 let m = sums.get(&at(key, p)).map_or([0.0; 3], |s| unit(*s));
                 if dot(m, n) > 0.0 { m } else { n }
             };
-            (dot(n, n) > 0.5).then(|| Arc::new(t.p.map(corner)))
+            (dot(n, n) > 0.5).then(|| Box::new(t.p.map(corner)))
         })
         .collect()
 }
@@ -745,532 +454,73 @@ fn slabs(out: &mut Vec<Solid>, m: &Model, owner: Id, color: Rgb, face: Vec<P3>, 
 /// The model's solids: walls cut around their openings, door leaves and glass, floor slabs and
 /// ceilings, columns, stairs' steps and roofs' slopes.
 pub(crate) fn solids(m: &Model) -> Vec<Solid> {
-    solids_cancellable(m, &|| false).unwrap_or_default()
-}
-
-fn solids_cancellable(m: &Model, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Solid>> {
-    let mut out = Vec::new();
-    solids_by_batch(m, cancelled, |solids| {
-        out.extend(solids);
-        Some(())
-    })?;
-    Some(out)
-}
-
-/// Build no more than a batch of elements' solids at a time, in the model's order.
-fn solids_by_batch(m: &Model, cancelled: &(dyn Fn() -> bool + Sync), mut put: impl FnMut(Vec<Solid>) -> Option<()>) -> Option<()> {
-    const BATCH: usize = 128 * 64;
-    if cancelled() {
-        return None;
-    }
-    // What is on each host's faces is found through it: made once, not by every job.
-    m.lookup();
     let elements: Vec<_> = m.elements.iter().map(|(&id, e)| (id, e)).collect();
-    let index = m.wall_index();
-    let pool = (elements.len() >= 1000).then(render_pool).flatten();
-    for batch in elements.chunks(BATCH) {
-        if cancelled() {
-            return None;
-        }
-        if let Some(pool) = pool {
-            use rayon::prelude::*;
-            // Collect in order so triangle depth ties and picking keep their previous order.
-            let parts = pool.install(|| {
-                batch.par_chunks(128).map(|chunk| (!cancelled()).then(|| solids_in(m, chunk, Some(&index)))).collect::<Option<Vec<_>>>()
-            })?;
-            for part in parts {
-                put(part)?;
-            }
-        } else {
-            put(solids_in(m, batch, Some(&index)))?;
-        }
-    }
-    (!cancelled()).then_some(())
-}
-
-/// What [`solids_and_extremes`] makes: the solids, each element's farthest points and its box.
-pub(crate) type Made = (Vec<Solid>, Vec<(Id, Vec<P3>)>, Vec<Option<[P3; 2]>>);
-
-/// Of `points`, those that may be the farthest any way across or up: each place in plan once, and the lowest and highest
-/// (of those that aren't NaN, as `f64::min` and `f64::max` leave it out). The farthest of them any way is the farthest of
-/// all, to the bit.
-pub(crate) fn extremes(points: impl Iterator<Item = P3>) -> Vec<P3> {
-    let mut seen = std::collections::HashSet::new();
-    let (mut low, mut high): (Option<P3>, Option<P3>) = (None, None);
-    let mut out = Vec::new();
-    for p in points {
-        if !p[2].is_nan() {
-            if low.is_none_or(|l| p[2] < l[2]) {
-                low = Some(p);
-            }
-            if high.is_none_or(|h| p[2] > h[2]) {
-                high = Some(p);
-            }
-        }
-        if seen.insert((p[0].to_bits(), p[1].to_bits())) {
-            out.push(p);
-        }
-    }
-    out.extend(low);
-    out.extend(high);
-    out
-}
-
-/// [`solids`] but the components', and each element's [`extremes`] (a component's from
-/// [`crate::component_geometry::Components::extremes`], placed): the points that may be farthest any way. What a section's
-/// frame and cut ask of the model, without the components' triangles (a section that cuts one makes its pieces then).
-pub(crate) fn solids_and_extremes(m: &Model) -> Made {
-    solids_and_extremes_cancellable(m, &|| false).unwrap_or_default()
-}
-
-pub(crate) fn solids_and_extremes_cancellable(m: &Model, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Made> {
-    if cancelled() {
-        return None;
-    }
-    // Without it, each element's levels and hosts are found by going through every element.
-    m.lookup();
-    let elements: Vec<_> = m.elements.iter().map(|(&id, e)| (id, e)).collect();
-    let index = m.wall_index();
-    if cancelled() {
-        return None;
-    }
-    let part = |chunk: &[(Id, &Element)]| -> Option<Made> {
-        let mut components = crate::component_geometry::Components::new(m);
-        let (mut solids, mut placed) = (Vec::new(), Vec::new());
-        for &(id, e) in chunk {
-            if cancelled() {
-                return None;
-            }
-            match e {
-                Element::Component(c) => placed.push((id, components.extremes(c))),
-                _ => {
-                    let own = solids_in_with(m, &[(id, e)], Some(&index), &mut components);
-                    if !own.is_empty() {
-                        placed.push((id, extremes(own.iter().flat_map(Solid::corners))));
-                    }
-                    solids.extend(own);
-                }
-            }
-        }
-        let boxes: Vec<Option<[P3; 2]>> = placed.iter().map(|(_, p): &(Id, Vec<P3>)| bounds(p.iter().copied())).collect();
-        Some((solids, placed, boxes))
-    };
-    let parts = match (elements.len() >= 1000).then(render_pool).flatten() {
-        Some(pool) => {
-            use rayon::prelude::*;
-            pool.install(|| elements.par_chunks(256).map(part).collect::<Vec<_>>())
-        }
-        None => vec![part(&elements)],
-    };
-    let (mut solids, mut placed, mut boxes) = (Vec::new(), Vec::new(), Vec::new());
-    for part in parts {
-        if cancelled() {
-            return None;
-        }
-        let (s, p, b) = part?;
-        solids.extend(s);
-        placed.extend(p);
-        boxes.extend(b);
-    }
-    Some((solids, placed, boxes))
-}
-
-/// As the full preparation oracle, but supported components supply conservative
-/// boxes and empty point slots, marked in the list beside `placed`. Their exact
-/// extrema can be resolved by the work.
-pub(crate) fn solids_and_extremes_deferred(m: &Model, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<(Made, Vec<bool>)> {
-    if cancelled() {
-        return None;
-    }
-    m.lookup();
-    let elements: Vec<_> = m.elements.iter().map(|(&id, e)| (id, e)).collect();
-    let index = m.wall_index();
-    if cancelled() {
-        return None;
-    }
-    let plain = crate::component_geometry::plain_envelopes(
-        m,
-        elements.iter().filter_map(|(_, e)| match e {
-            Element::Component(c) => Some(c),
-            _ => None,
-        }),
-        cancelled,
-    )?;
-    let part = |chunk: &[(Id, &Element)]| -> Option<(Made, Vec<bool>)> {
-        let mut components = crate::component_geometry::Components::new(m);
-        let (mut solids, mut placed, mut boxes, mut deferred) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for &(id, e) in chunk {
-            if cancelled() {
-                return None;
-            }
-            if let Element::Component(c) = e {
-                if let Some(envelope) = components.envelope(c, &plain) {
-                    placed.push((id, Vec::new()));
-                    boxes.push(Some(envelope));
-                    deferred.push(true);
-                } else {
-                    let points = components.extremes(c);
-                    boxes.push(bounds(points.iter().copied()));
-                    placed.push((id, points));
-                    deferred.push(false);
-                }
-            } else if let Some(reach) = lazy_run_box(m, id, e) {
-                placed.push((id, Vec::new()));
-                boxes.push(Some(reach));
-                deferred.push(true);
-            } else {
-                let own = solids_in_with(m, &[(id, e)], Some(&index), &mut components);
-                if !own.is_empty() {
-                    let points = extremes(own.iter().flat_map(Solid::corners));
-                    boxes.push(bounds(points.iter().copied()));
-                    placed.push((id, points));
-                    deferred.push(false);
-                }
-                solids.extend(own);
-            }
-        }
-        Some(((solids, placed, boxes), deferred))
-    };
-    let parts = match (elements.len() >= 1000).then(render_pool).flatten() {
-        Some(pool) => {
-            use rayon::prelude::*;
-            pool.install(|| elements.par_chunks(256).map(part).collect::<Option<Vec<_>>>())?
-        }
-        None => vec![part(&elements)?],
-    };
-    let (mut solids, mut placed, mut boxes, mut deferred) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for ((s, p, b), d) in parts {
-        if cancelled() {
-            return None;
-        }
-        solids.extend(s);
-        placed.extend(p);
-        boxes.extend(b);
-        deferred.extend(d);
-    }
-    Some(((solids, placed, boxes), deferred))
-}
-
-/// The box of a round run, whose tube is the most a work would hold and whose place alone says where it is: most are hidden,
-/// and made only for a view that needs them. None for what isn't one, or has no finite box: made now. A steel tube (a CHS)
-/// that may join runs on past its ends to the planes that cut it (`runs::joined_cap`), never farther than the widest arm
-/// there is wide: its box takes the widest type of its category in plan round it.
-fn lazy_run_box(m: &Model, id: Id, e: &Element) -> Option<[P3; 2]> {
-    if matches!(e, Element::CableCarrier(_)) {
-        return None;
-    }
-    let r = e.run()?;
-    let g = m.run_geom(e)?;
-    if !g.round {
-        return None;
-    }
-    let crate::bounds::Bounds::Box([lo, hi]) = crate::bounds::primitive(m, id) else { return None };
-    let joins = r.join && crate::runs::joinable(&g) && m.run_type(e).is_some_and(|t| t.profile.is_some());
-    let past = match m.types.runs.get(e.category()) {
-        Some(types) if joins => types.values().map(|t| t.width).filter(|w| w.is_finite()).fold(0.0, f64::max),
-        _ => 0.0,
-    };
-    Some([[lo[0] - past, lo[1] - past, lo[2]], [hi[0] + past, hi[1] + past, hi[2]]])
-}
-
-/// The solids of an element whose preparation was deferred: a round run reads no wall, and a component no wall index.
-pub(crate) fn lazy_solids(m: &Model, id: Id, e: &Element, components: &mut crate::component_geometry::Components) -> Vec<Solid> {
-    solids_in_with(m, &[(id, e)], None, components)
-}
-
-/// The points that may be farthest of an element whose preparation was deferred, as preparing it would have found them.
-pub(crate) fn lazy_points(m: &Model, id: Id, e: &Element, components: &mut crate::component_geometry::Components) -> Vec<P3> {
-    match e {
-        Element::Component(c) => components.extremes(c),
-        _ => extremes(lazy_solids(m, id, e, components).iter().flat_map(Solid::corners)),
-    }
-}
-
-/// Wall `id`'s solids: its prisms, round the rectangles of its doors and windows; where the family of one cuts it with voids
-/// of its own ([`walls::host_voids_in`]), or a component on one of its faces does ([`Model::hosted_voids`]), each prism they
-/// reach as triangles less them, a mesh a section cuts in its own shape. Should cutting fail (too many faces), every opening
-/// cuts its rectangle.
-fn wall_solids(m: &Model, id: Id, index: Option<&walls::Index>) -> Vec<Solid> {
-    let prism =
-        |p: walls::Prism| Solid::Prism { owner: id, color: WALL, tex: 0, ring: p.ring, bottom: p.bottom, top: p.top, curve: p.curve };
-    let voids = walls::host_voids_in(m, id, index);
-    let prisms = walls::prisms_in(m, id, true, index).into_iter().map(prism).collect();
-    if voids.is_empty() {
-        return prisms;
-    }
-    cut_by_voids(id, WALL, prisms, &voids).unwrap_or_else(|| walls::prisms_rect_in(m, id, index).into_iter().map(prism).collect())
-}
-
-/// The solid parts of a wall at one altitude, with the same openings as its drawn geometry.
-pub(crate) fn wall_section(m: &Model, id: Id, z: f64, index: &walls::Index) -> Vec<Vec<P2>> {
-    wall_solids(m, id, Some(index))
-        .into_iter()
-        .flat_map(|solid| match solid {
-            Solid::Prism { ring, bottom, top, .. } => vec![geom::clip(&geom::clip(&ring, |q| z - bottom.at(q)), |q| top.at(q) - z)],
-            Solid::Mesh { tris, .. } => level_slice(&tris, z),
-            _ => Vec::new(),
-        })
-        .filter(|ring| ring.len() >= 3)
-        .collect()
-}
-
-/// `solids`, element `owner`'s, less `voids`: each solid a void's box reaches as its triangles less them, a mesh in `color`
-/// a section cuts in its own shape; the others as they are, so a host nothing reaches is drawn as before. None where cutting
-/// fails (too many faces).
-fn cut_by_voids(owner: Id, color: Rgb, solids: Vec<Solid>, voids: &[Vec<[P3; 3]>]) -> Option<Vec<Solid>> {
-    let boxes: Vec<(P3, P3)> = voids.iter().map(|v| tri_box(v)).collect();
-    let mut meter = crate::csg::Meter::default();
-    let mut out = Vec::new();
-    for solid in solids {
-        let mut made = Vec::new();
-        solid.tris(&mut made);
-        let mut tris: Vec<[P3; 3]> = made.into_iter().map(|t| t.p).collect();
-        let (lo, hi) = tri_box(&tris);
-        let reached: Vec<usize> = (0..voids.len()).filter(|&k| (0..3).all(|c| boxes[k].0[c] < hi[c] && lo[c] < boxes[k].1[c])).collect();
-        if reached.is_empty() {
-            out.push(solid);
-            continue;
-        }
-        for k in reached {
-            tris = crate::csg::subtract(&tris, &voids[k], &mut meter).ok()?;
-        }
-        if !tris.is_empty() {
-            out.push(Solid::Mesh { owner, color, tex: 0, caps: 0, round: false, cut: true, tris, vis: 0 });
-        }
-    }
-    Some(out)
-}
-
-/// A floor's, a ceiling's or a roof's solids, as its type and shape make them, before anything placed on its faces cuts it.
-fn slab_solids(m: &Model, id: Id, e: &Element) -> Vec<Solid> {
-    let mut out = Vec::new();
-    match e {
-        // Under a variable layer, a shaped floor's underside is level: each piece a prism from it up to its top.
-        Element::Floor(f) if m.floor_under(f).is_some() => {
-            for (ring, bottom, top) in m.floor_prisms(f) {
-                let rise = ring.iter().map(|q| top.at(*q) - bottom.at(*q)).fold(0.0, f64::max);
-                for piece in m.less_shafts(&bottom.lift(&ring), rise).0 {
-                    out.push(Solid::Prism { owner: id, color: SLAB, tex: 0, ring: piece, bottom, top, curve: None });
-                }
-            }
-        }
-        Element::Floor(f) => {
-            for (face, rise) in m.floor_slabs(f) {
-                slabs(&mut out, m, id, SLAB, face, rise);
-            }
-        }
-        Element::Ceiling(c) => {
-            for (face, rise) in m.ceiling_slabs(c) {
-                slabs(&mut out, m, id, CEILING, face, rise);
-            }
-        }
-        // Under a variable layer, a shaped roof's underside is level: each piece a prism from it up to its top.
-        Element::Roof(r) if m.roof_under(r).is_some() => {
-            for (ring, bottom, top) in m.roof_prisms(r) {
-                let rise = ring.iter().map(|q| top.at(*q) - bottom.at(*q)).fold(0.0, f64::max);
-                for piece in m.less_shafts(&bottom.lift(&ring), rise).0 {
-                    out.push(Solid::Prism { owner: id, color: ROOF, tex: 0, ring: piece, bottom, top, curve: None });
-                }
-            }
-        }
-        Element::Roof(r) => {
-            for (face, rise) in m.roof_slabs(r) {
-                slabs(&mut out, m, id, ROOF, face, rise);
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-/// Floor, ceiling or roof `id`'s solids: [`slab_solids`], less the voids of the components on its faces that reach it
-/// ([`Model::hosted_voids`]); should cutting fail, uncut.
-fn host_slab_solids(m: &Model, id: Id, e: &Element) -> Vec<Solid> {
-    let solids = slab_solids(m, id, e);
-    let voids: Vec<Vec<[P3; 3]>> = m.hosted_voids(id).into_iter().flat_map(|(_, v)| v).collect();
-    if voids.is_empty() {
-        return solids;
-    }
-    let color = match e {
-        Element::Ceiling(_) => CEILING,
-        Element::Roof(_) => ROOF,
-        _ => SLAB,
-    };
-    cut_by_voids(id, color, solids.clone(), &voids).unwrap_or(solids)
-}
-
-/// The voids of what is on host `id`'s faces that reach it, as [`Model::hosted_voids`] gives them: those whose boxes reach
-/// into one of its solids' before anything cuts it (a wall's prisms, a floor's, a ceiling's or a roof's slabs), so an IFC
-/// opening is written for a hole there is.
-pub(crate) fn reaching_voids(m: &Model, id: Id) -> Vec<(Id, Vec<Vec<[P3; 3]>>)> {
-    let found = m.hosted_voids(id);
-    if found.is_empty() {
-        return found;
-    }
-    let solids = match m.elements.get(id) {
-        Some(Element::Wall(_)) => walls::prisms(m, id, true)
+    let index = walls::Index::new(m);
+    if let Some(pool) = (elements.len() >= 1000).then(render_pool).flatten() {
+        use rayon::prelude::*;
+        // Collect indexed chunks before flattening: triangle order, depth ties and
+        // picking are identical to the serial path. Each job owns its family cache.
+        return pool
+            .install(|| elements.par_chunks(128).map(|chunk| solids_in(m, chunk, Some(&index))).collect::<Vec<_>>())
             .into_iter()
-            .map(|p| Solid::Prism { owner: id, color: WALL, tex: 0, ring: p.ring, bottom: p.bottom, top: p.top, curve: p.curve })
-            .collect(),
-        Some(e) => slab_solids(m, id, e),
-        None => Vec::new(),
-    };
-    let boxes: Vec<(P3, P3)> = solids
-        .iter()
-        .map(|s| {
-            let mut made = Vec::new();
-            s.tris(&mut made);
-            tri_box(&made.into_iter().map(|t| t.p).collect::<Vec<_>>())
-        })
-        .collect();
-    found
-        .into_iter()
-        .filter_map(|(c, voids)| {
-            let voids: Vec<_> = voids
-                .into_iter()
-                .filter(|v| {
-                    let (lo, hi) = tri_box(v);
-                    boxes.iter().any(|(a, b)| (0..3).all(|k| lo[k] < b[k] && a[k] < hi[k]))
-                })
-                .collect();
-            (!voids.is_empty()).then_some((c, voids))
-        })
-        .collect()
-}
-
-/// The rings in plan where the level plane at height `z_at(centre)` cuts each void that a component on a face of `host`
-/// cuts it with: `z_at` given the middle of the void's box in plan, so a plan finds the hole just inside the face it sees.
-pub(crate) fn host_holes(m: &Model, host: Id, z_at: impl Fn(P2) -> Option<f64>) -> Vec<Vec<P2>> {
-    let mut out = Vec::new();
-    for (_, voids) in m.hosted_voids(host) {
-        for v in voids {
-            let (lo, hi) = tri_box(&v);
-            let Some(z) = z_at(P2((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0)) else { continue };
-            if z <= lo[2] || z >= hi[2] {
-                continue;
-            }
-            out.extend(level_slice(&v, z).into_iter().filter(|r| r.len() >= 3));
-        }
+            .flatten()
+            .collect();
     }
-    out
+    solids_in(m, &elements, Some(&index))
 }
 
-/// Where the level plane at height `z` cuts closed mesh `tris`, as rings in plan: [`slice`] of the mesh turned on its side,
-/// so its upright plane is the level one.
-pub(crate) fn level_slice(tris: &[[P3; 3]], z: f64) -> Vec<Vec<P2>> {
-    const FAR: f64 = 1.0e6;
-    let turned: Vec<[P3; 3]> = tris.iter().map(|t| t.map(|p| [p[0], p[2] - z, p[1]])).collect();
-    let rings = slice(&turned, P2(-FAR, 0.0), P2(1.0, 0.0), 2.0 * FAR).unwrap_or_default();
-    rings.into_iter().map(|r| r.into_iter().map(|q| P2(q.0 - FAR, q.1)).collect()).collect()
-}
-
-/// The corners of the box round `tris`.
-pub(crate) fn tri_box(tris: &[[P3; 3]]) -> (P3, P3) {
-    tris.iter().flatten().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
-        (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k])))
-    })
-}
-
-pub(crate) fn solids_in(m: &Model, elements: &[(Id, &Element)], index: Option<&walls::Index>) -> Vec<Solid> {
-    solids_in_with(m, elements, index, &mut crate::component_geometry::Components::new(m))
-}
-
-/// [`solids_in`], its families' geometry from `components`.
-fn solids_in_with(
-    m: &Model,
-    elements: &[(Id, &Element)],
-    index: Option<&walls::Index>,
-    components: &mut crate::component_geometry::Components,
-) -> Vec<Solid> {
+fn solids_in(m: &Model, elements: &[(Id, &Element)], index: Option<&walls::Index>) -> Vec<Solid> {
     let mut out = Vec::new();
+    let mut components = crate::component_geometry::Components::new(m);
     for &(id, e) in elements {
         match e {
-            Element::Wall(_) => out.extend(wall_solids(m, id, index)),
-            Element::Floor(_) | Element::Ceiling(_) | Element::Roof(_) => out.extend(host_slab_solids(m, id, e)),
-            Element::Column(_) | Element::StructuralColumn(_) | Element::Footing(_) => {
-                let color = if matches!(e, Element::Column(_)) { WALL } else { STRUCTURE };
-                // Attached, its top follows what's over it, however that slopes: prisms, as a wall's.
-                let parts = walls::column_prisms(m, e);
-                if parts.is_empty() {
-                    let span = m.column_span(e);
-                    // A steel section's: its outline up its height, or a tube's pieces round its hole.
-                    match e {
-                        Element::Column(_) => out.push(slab(id, color, &m.column_outline(e), span)),
-                        _ => out.extend(m.column_pieces(e).iter().map(|ring| slab(id, color, ring, span))),
-                    }
+            Element::Wall(_) => out.extend(walls::prisms_in(m, id, true, index).into_iter().map(|p| Solid::Prism {
+                owner: id,
+                color: WALL,
+                tex: 0,
+                ring: p.ring,
+                bottom: p.bottom,
+                top: p.top,
+                curve: p.curve,
+            })),
+            Element::Floor(f) => {
+                for (face, rise) in m.floor_slabs(f) {
+                    slabs(&mut out, m, id, SLAB, face, rise);
                 }
-                out.extend(parts.into_iter().map(|p| Solid::Prism {
-                    owner: id,
-                    color,
-                    tex: 0,
-                    ring: p.ring,
-                    bottom: p.bottom,
-                    top: p.top,
-                    curve: None,
-                }));
             }
-            // A rectangular run is a prism of its outline — mitred where it joins, as the plan fills it — which a
-            // section cuts; a round one a tube, its ends cut by the same planes, shown beyond its line; a steel
-            // section, its pieces swept along it and cut by those planes too, which a section cuts.
+            Element::Ceiling(c) => {
+                for (face, rise) in m.ceiling_slabs(c) {
+                    slabs(&mut out, m, id, CEILING, face, rise);
+                }
+            }
+            Element::Column(col) => {
+                out.push(slab(id, WALL, &m.column_outline(e), m.span(col.level, col.base_offset, col.top_level, col.height)))
+            }
+            Element::StructuralColumn(col) | Element::Footing(col) => {
+                out.push(slab(id, STRUCTURE, &m.column_outline(e), m.span(col.level, col.base_offset, col.top_level, col.height)))
+            }
+            // A rectangular run is a sloped prism, which a section cuts; a round one a tube, shown beyond its line.
             crate::model::run_arm!(_) => {
                 if let (Some(t), Some(g)) = (m.run_type(e), m.run_geom(e)) {
                     let color = m.materials.get(&t.material).map_or(STRUCTURE, |x| Rgb(x.color[0], x.color[1], x.color[2]));
                     let tex = skin(m, &t.material);
-                    if matches!(e, Element::CableCarrier(_)) && crate::low_voltage::hardware::solids(m, id, g, color, &mut out) {
-                        continue;
-                    }
-                    // A steel section's pieces end where its outline does: cut by the planes of its joints.
-                    let swept = t.profile.as_ref().map_or_else(Vec::new, |p| {
-                        let [start, end] = [false, true].map(|at_end| crate::runs::joined_cap(m, id, at_end, &g, index));
-                        g.swept(&p.pieces(t.width, t.depth), [start.as_deref(), end.as_deref()])
-                    });
-                    if !swept.is_empty() {
-                        for piece in swept {
-                            out.push(match piece {
-                                crate::runs::Swept::Prism(ring, bottom, top) => {
-                                    Solid::Prism { owner: id, color, tex, ring, bottom, top, curve: None }
-                                }
-                                crate::runs::Swept::Mesh(tris, caps) => {
-                                    Solid::Mesh { owner: id, color, tex, tris, caps, round: false, cut: true, vis: 0 }
-                                }
-                            });
-                        }
-                    } else if g.round {
+                    if g.round {
                         let (tris, caps) = g.tube();
-                        let cuts: Vec<_> = [false, true]
-                            .into_iter()
-                            .filter_map(|at_end| crate::runs::end_cuts(m, id, at_end, &g, index))
-                            .flatten()
-                            .collect();
-                        let (tris, caps) = if cuts.is_empty() { (tris, caps) } else { crate::runs::clip_tube(tris, caps, &cuts) };
-                        out.push(Solid::Mesh { owner: id, color, tex, tris, caps, round: true, cut: true, vis: 0 });
-                    } else if g.square_ends || g.roll.abs() > 1e-9 {
-                        out.push(Solid::Mesh { owner: id, color, tex, tris: g.box_triangles(), caps: 4, round: false, cut: true, vis: 0 });
+                        out.push(Solid::Mesh { owner: id, color, tex, tris, caps, round: true, cut: true });
                     } else {
-                        let (_, bottom, top) = g.prism();
-                        let ring = crate::runs::outline_in(m, id, index);
+                        let (ring, bottom, top) = g.prism();
                         out.push(Solid::Prism { owner: id, color, tex, ring, bottom, top, curve: None });
                     }
-                }
-            }
-            // A bar: a tube along each straight piece of its path, cut by a section as a round run is.
-            Element::Rebar(rb) => {
-                let base = m.elevation(rb.level);
-                let path: Vec<P3> = rb.path.iter().map(|q| [q[0], q[1], q[2] + base]).collect();
-                for (tris, caps) in crate::rebar::tubes(&path, rb.diameter) {
-                    out.push(Solid::Mesh { owner: id, color: REBAR, tex: 0, tris, caps, round: true, cut: true, vis: 0 });
                 }
             }
             // Lofted, a skin of triangles from the footprint to the top outline.
             Element::Mass(ms) if ms.lofted() => {
                 let tris = crate::massing::tris(&ms.footprint(), &ms.top_ring(), m.span(ms.level, ms.base_offset, ms.top_level, ms.height));
-                out.push(Solid::Mesh { owner: id, color: MASS, tex: 0, tris, caps: 0, round: false, cut: false, vis: 0 });
+                out.push(Solid::Mesh { owner: id, color: MASS, tex: 0, tris, caps: 0, round: false, cut: false });
             }
             Element::Mass(ms) => out.push(slab(id, MASS, &ms.footprint(), m.span(ms.level, ms.base_offset, ms.top_level, ms.height))),
             // Each form in its material's colour; a curved one's facets one surface, as a curved wall's are.
             Element::Component(c) => {
-                let cut = m.families.get(&c.family).is_some_and(crate::family::Family::cuts_in_views);
-                let x = m.component_placement(c).axes[0];
                 for piece in components.pieces(c) {
                     let color = m.materials.get(&piece.material).map_or(COMPONENT, |x| Rgb(x.color[0], x.color[1], x.color[2]));
                     out.push(Solid::Mesh {
@@ -1280,8 +530,7 @@ fn solids_in_with(
                         tris: piece.tris,
                         caps: piece.caps,
                         round: piece.round,
-                        cut,
-                        vis: crate::family::visibility::packed(piece.vis, P2(x[0], x[1])),
+                        cut: false,
                     });
                 }
             }
@@ -1327,14 +576,17 @@ fn solids_in_with(
                 top,
                 curve: None,
             })),
-            // Of a family: each form in its material's colour, cut where a section's line passes through it. Else a door's leaf or a window's glass: a 50 mm panel in the middle of the wall, square to it.
+            Element::Roof(r) => {
+                for (face, rise) in m.roof_slabs(r) {
+                    slabs(&mut out, m, id, ROOF, face, rise);
+                }
+            }
+            // Of a family: each form in its material's colour, shown beyond a section's line and never cut, as a
+            // component's are. Else a door's leaf or a window's glass: a 50 mm panel in the middle of the wall, square to it.
             Element::Door(o) | Element::Window(o) => {
-                let pieces = m.opening_pieces(e);
-                if o.family.is_some() || !pieces.is_empty() {
+                if o.family.is_some() {
                     let fallback = if matches!(e, Element::Door(_)) { DOOR } else { GLASS };
-                    let cut = o.family.as_ref().and_then(|f| m.families.get(f)).is_none_or(crate::family::Family::cuts_in_views);
-                    let x = m.opening_frame(o).map_or(P2(1.0, 0.0), |(_, u, _)| u);
-                    for piece in pieces {
+                    for piece in m.opening_pieces(e) {
                         let color = m.materials.get(&piece.material).map_or(fallback, |x| Rgb(x.color[0], x.color[1], x.color[2]));
                         out.push(Solid::Mesh {
                             owner: id,
@@ -1343,20 +595,17 @@ fn solids_in_with(
                             tris: piece.tris,
                             caps: piece.caps,
                             round: piece.round,
-                            cut,
-                            vis: crate::family::visibility::packed(piece.vis, x),
+                            cut: false,
                         });
                     }
-                } else if let Some(w) = m.wall(o.host)
-                    && let Some(h) = walls::hole(m, w, e, o)
-                {
+                } else if let (Some(t), Some(w)) = (m.opening_type(e), m.wall(o.host)) {
                     let color = if matches!(e, Element::Door(_)) { DOOR } else { GLASS };
-                    let tex = if matches!(e, Element::Door(_)) { 0 } else { skin(m, m.language.word("Glass")) & !TEXTURE };
+                    let z = m.own_base(w) + o.sill;
                     let axis = Axis::of(w);
                     let u = axis.tangent(o.offset);
                     let frame = Frame { o: axis.at(o.offset, walls::centre(m, w)), u, n: u.perp() };
-                    let a = (h.s0 - o.offset, h.s1 - o.offset);
-                    out.push(Solid::Box { owner: id, color, tex, frame, a, c: (-25.0, 25.0), z: (h.bottom, h.top) });
+                    let a = (-t.width / 2.0, t.width / 2.0);
+                    out.push(Solid::Box { owner: id, color, tex: 0, frame, a, c: (-25.0, 25.0), z: (z, z + t.height) });
                 }
             }
             _ => {}
@@ -1378,122 +627,77 @@ fn prism(out: &mut Vec<Tri>, owner: Id, (color, tex): (Rgb, u32), face: &[P3], r
     let up = |p: P3| [p[0], p[1], p[2] + rise];
     let pt = |i: usize| face.get(i).copied().unwrap_or_default();
     for [a, b, c] in geom::triangulate(&plan(face)) {
-        out.push(Tri { p: [up(pt(a)), up(pt(b)), up(pt(c))], owner, color, tex, curve: None, vis: 0 });
-        out.push(Tri { p: [pt(a), pt(c), pt(b)], owner, color, tex, curve: None, vis: 0 });
+        out.push(Tri { p: [up(pt(a)), up(pt(b)), up(pt(c))], owner, color, tex, curve: None });
+        out.push(Tri { p: [pt(a), pt(c), pt(b)], owner, color, tex, curve: None });
     }
     for (a, b) in face.iter().zip(face.iter().cycle().skip(1)) {
-        out.push(Tri { p: [*a, *b, up(*b)], owner, color, tex, curve: None, vis: 0 });
-        out.push(Tri { p: [*a, up(*b), up(*a)], owner, color, tex, curve: None, vis: 0 });
+        out.push(Tri { p: [*a, *b, up(*b)], owner, color, tex, curve: None });
+        out.push(Tri { p: [*a, up(*b), up(*a)], owner, color, tex, curve: None });
     }
 }
 
 /// Each triangle's plane, as an index the triangles lying in it (within half a millimetre) share;
 /// the facets of one curved surface (a curved wall's face, a mesh's curve) share one too.
-fn plane_number(i: usize) -> u32 {
-    u32::try_from(i).unwrap_or(u32::MAX)
-}
-
 fn planes(tris: &[Tri]) -> Vec<usize> {
-    let mut table = PlaneTable::default();
-    tris.iter().map(|t| table.assign(t)).collect()
-}
-
-/// The planes found so far, and the curved surfaces: what numbers a triangle's plane, kept with a scene so the triangles an
-/// edit makes are numbered among those it keeps.
-#[derive(Clone, Default)]
-struct PlaneTable {
-    /// Planes by their normal, in cells wider than the tolerance, and a millimetre's slab of distance: each plane's normal,
-    /// distance and number.
-    found: HashMap<[i64; 4], Vec<(P3, f64, usize)>>,
-    curves: HashMap<(Id, usize), usize>,
-    /// The next number to give.
-    next: usize,
-}
-
-impl PlaneTable {
-    /// The number of `t`'s plane: that of a plane found before within the tolerance, else a new one.
-    fn assign(&mut self, t: &Tri) -> usize {
-        if let Some(c) = t.curve {
-            let next = &mut self.next;
-            return *self.curves.entry(c).or_insert_with(|| {
-                *next += 1;
-                *next - 1
-            });
-        }
-        let n = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-        self.next += 1;
-        let made = self.next - 1;
-        // No area, no plane to share: its own.
-        if dot(n, n) < 0.5 {
-            return made;
-        }
-        let d = dot(n, t.p[0]);
-        // A plane and its flip are one: each faces where its first ratio that isn't zero is positive.
-        let (n, d) = if n.iter().find(|x| x.abs() > 1e-9).is_some_and(|x| *x < 0.0) { (mul(n, -1.0), -d) } else { (n, d) };
-        // A match is looked for in the nearer neighbouring cell on each axis and the slabs either side, so the tolerance
-        // holds across a cell's edge.
-        let cell = n.map(|x| x * 1e4);
-        let q = cell.map(|x| x.round() as i64);
-        let near = |k: usize| [q[k], q[k] + if cell[k] < q[k] as f64 { -1 } else { 1 }];
-        let slab = d.floor() as i64;
-        for a in near(0) {
-            for b in near(1) {
-                for c in near(2) {
-                    for s in slab - 1..=slab + 1 {
-                        let same = self
-                            .found
-                            .get(&[a, b, c, s])
-                            .and_then(|v| v.iter().find(|(m, e, _)| dot(*m, n) > 1.0 - 1e-9 && (e - d).abs() < 0.5));
-                        if let Some(&(_, _, id)) = same {
-                            self.next -= 1;
-                            return id;
+    // Planes by their normal, in cells wider than the tolerance, and a millimetre's slab of distance;
+    // a match is looked for in the nearer neighbouring cell on each axis and the slabs either side,
+    // so the tolerance holds across a cell's edge.
+    let mut found: HashMap<[i64; 4], Vec<(P3, f64, usize)>> = HashMap::new();
+    let mut count = 0;
+    let mut curves: BTreeMap<(Id, usize), usize> = BTreeMap::new();
+    tris.iter()
+        .map(|t| {
+            if let Some(c) = t.curve {
+                let next = tris.len() + curves.len();
+                return *curves.entry(c).or_insert(next);
+            }
+            let n = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
+            count += 1;
+            // No area, no plane to share: its own.
+            if dot(n, n) < 0.5 {
+                return count - 1;
+            }
+            let d = dot(n, t.p[0]);
+            // A plane and its flip are one: each faces where its first ratio that isn't zero is positive.
+            let (n, d) = if n.iter().find(|x| x.abs() > 1e-9).is_some_and(|x| *x < 0.0) { (mul(n, -1.0), -d) } else { (n, d) };
+            let cell = n.map(|x| x * 1e4);
+            let q = cell.map(|x| x.round() as i64);
+            let near = |k: usize| [q[k], q[k] + if cell[k] < q[k] as f64 { -1 } else { 1 }];
+            let slab = d.floor() as i64;
+            for a in near(0) {
+                for b in near(1) {
+                    for c in near(2) {
+                        for s in slab - 1..=slab + 1 {
+                            let same = found
+                                .get(&[a, b, c, s])
+                                .and_then(|v| v.iter().find(|(m, e, _)| dot(*m, n) > 1.0 - 1e-9 && (e - d).abs() < 0.5));
+                            if let Some(&(_, _, id)) = same {
+                                count -= 1;
+                                return id;
+                            }
                         }
                     }
                 }
             }
-        }
-        self.found.entry([q[0], q[1], q[2], slab]).or_default().push((n, d, made));
-        made
-    }
+            found.entry([q[0], q[1], q[2], slab]).or_default().push((n, d, count - 1));
+            count - 1
+        })
+        .collect()
 }
 
-/// Each element's curved surfaces numbered in the order its triangles meet them, so what names a curve depends on the element
-/// alone, never on where its triangles are in the scene: `tris` is one element's.
-fn local_curves(tris: &mut [Tri]) {
-    let mut seen: HashMap<usize, usize> = HashMap::new();
-    for t in tris {
-        if let Some((owner, k)) = t.curve {
-            let n = seen.len();
-            t.curve = Some((owner, *seen.entry(k).or_insert(n)));
-        }
-    }
-}
-
-/// What a library material gives what is made of it: in the low 24 bits the texture id, one more than where it is in the
-/// library's order (0 for none), and in the high 8 how see-through it is, percent.
+/// The texture id a library material gives what is made of it: one more than where it is in the library's order, 0
+/// for one with no texture, or none in the library.
 fn skin(m: &Model, name: &str) -> u32 {
-    let Some((i, x)) = m.materials.iter().enumerate().find_map(|(i, (k, x))| (k == name).then_some((i, x))) else { return 0 };
-    let texture = if x.texture.is_some() { i as u32 + 1 } else { 0 };
-    texture | u32::from(x.transparency.min(100)) << 24
+    m.materials.iter().position(|(k, x)| k == name && x.texture.is_some()).map_or(0, |i| i as u32 + 1)
 }
 
-/// A layer's skin, or its element's where the layer has none.
-fn over(layer: u32, outer: u32) -> u32 {
-    if layer == 0 { outer } else { layer }
-}
-
-/// The model's solids split into their material layers, used by the layer oracle tests.
-#[cfg(test)]
+/// The model's solids as its pictures show them: an element of a compound type split into its
+/// layers, each in its material's colour; a slab's from the top down, a wall's from its exterior in.
 pub(crate) fn shaded(m: &Model) -> Vec<Solid> {
     solids(m).into_iter().flat_map(|s| layered(m, s)).collect()
 }
 
 fn layered(m: &Model, s: Solid) -> Vec<Solid> {
-    layered_with(m, s).into_iter().map(|(s, _)| s).collect()
-}
-
-/// [`layered`], each piece with the place of its layer among its type's, none where it has no layers.
-pub(crate) fn layered_with(m: &Model, s: Solid) -> Vec<(Solid, Option<usize>)> {
     let layers = match m.elements.get(s.owner()) {
         Some(Element::Wall(w)) => m.type_layers("wall", &w.type_name),
         Some(Element::Floor(f)) => m.type_layers("floor", &f.type_name),
@@ -1503,120 +707,28 @@ pub(crate) fn layered_with(m: &Model, s: Solid) -> Vec<(Solid, Option<usize>)> {
     };
     let total: f64 = layers.iter().map(|l| l.thickness).sum();
     if total <= 0.0 {
-        return vec![(s, None)];
+        return vec![s];
     }
     let colour = |l: &Layer, or: Rgb| m.materials.get(&l.material).map_or(or, |x| Rgb(x.color[0], x.color[1], x.color[2]));
     match s {
         Solid::Slab { owner, color, tex, face, rise } => {
             let mut out = Vec::new();
             let mut above = 0.0;
-            for (k, l) in layers.iter().enumerate() {
+            for l in layers {
                 let r = rise * l.thickness / total;
                 if r > 1e-9 {
                     let lift = rise - above - r;
                     let face = face.iter().map(|p| [p[0], p[1], p[2] + lift]).collect();
-                    let slab = Solid::Slab { owner, color: colour(l, color), tex: over(skin(m, &l.material), tex), face, rise: r };
-                    out.push((slab, Some(k)));
+                    out.push(Solid::Slab { owner, color: colour(l, color), tex: skin(m, &l.material).max(tex), face, rise: r });
                 }
                 above += r;
-            }
-            out
-        }
-        // A shaped floor's or roof's over a level underside: from the top down, the layers above its variable one following
-        // its top, those below it level over its underside, and the variable one between.
-        Solid::Prism { owner, color, tex, ring, bottom, top, curve: None } if let Some(v) = m.variable_under(owner) => {
-            let depth = top.z - bottom.z;
-            let b = crate::model::Variable::bounds(Some(v), layers, depth);
-            // Where layer `k` starts, from the top down: over the variable layer, under the top; under it, over the bottom.
-            let at = |k: usize| {
-                let from_top = b.get(k).copied().unwrap_or(depth);
-                if k <= v.index { Plane { z: top.z - from_top, ..top } } else { Plane { z: bottom.z + (depth - from_top), ..bottom } }
-            };
-            layers
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.thickness > 1e-9 || l.variable)
-                .map(|(k, l)| {
-                    let prism = Solid::Prism {
-                        owner,
-                        color: colour(l, color),
-                        tex: over(skin(m, &l.material), tex),
-                        ring: ring.clone(),
-                        bottom: at(k + 1),
-                        top: at(k),
-                        curve: None,
-                    };
-                    (prism, Some(k))
-                })
-                .collect()
-        }
-        // A wall's piece a door's or a window's voids cut: each layer the part of it between two of the wall's boundaries
-        // in plan, as a prism's are. Should cutting fail, the piece in one.
-        Solid::Mesh { owner, color, tex, tris, caps, round, cut, vis } if matches!(m.elements.get(owner), Some(Element::Wall(_))) => {
-            let lines = walls::layer_lines(m, owner);
-            let (lo, hi) = tri_box(&tris);
-            let mut meter = crate::csg::Meter::default();
-            let mut out = Vec::new();
-            for (k, l) in layers.iter().enumerate().filter(|(_, l)| l.thickness > 1e-9) {
-                let (Some(a), Some(b)) = (lines.get(k), lines.get(k + 1)) else { continue };
-                let ring: Vec<P2> = a.iter().chain(b.iter().rev()).copied().collect();
-                if ring.len() < 3 || geom::area(&ring).abs() < 1e-6 {
-                    continue;
-                }
-                let mut slab = Vec::new();
-                Solid::Prism { owner, color, tex, ring, bottom: Plane::flat(lo[2] - 1.0), top: Plane::flat(hi[2] + 1.0), curve: None }
-                    .tris(&mut slab);
-                let slab: Vec<[P3; 3]> = slab.into_iter().map(|t| t.p).collect();
-                let inside = crate::csg::subtract(&tris, &slab, &mut meter).and_then(|outside| {
-                    if outside.is_empty() { Ok(tris.clone()) } else { crate::csg::subtract(&tris, &outside, &mut meter) }
-                });
-                let Ok(inside) = inside else {
-                    return vec![(Solid::Mesh { owner, color, tex, tris, caps, round, cut, vis }, None)];
-                };
-                if !inside.is_empty() {
-                    let (color, tex) = (colour(l, color), over(skin(m, &l.material), tex));
-                    out.push((Solid::Mesh { owner, color, tex, tris: inside, caps: 0, round: false, cut, vis }, Some(k)));
-                }
-            }
-            out
-        }
-        // A floor's, a ceiling's or a roof's piece the voids of what is on its faces cut: each layer the piece within that layer
-        // of its uncut solids, in its material. Should cutting fail, the piece in one.
-        Solid::Mesh { owner, color, tex, tris, caps, round, cut, vis }
-            if let Some(e @ (Element::Floor(_) | Element::Ceiling(_) | Element::Roof(_))) = m.elements.get(owner) =>
-        {
-            let (lo, hi) = tri_box(&tris);
-            let mut meter = crate::csg::Meter::default();
-            let mut out = Vec::new();
-            for (layer, place) in slab_solids(m, owner, e).into_iter().flat_map(|whole| layered_with(m, whole)) {
-                let mut made = Vec::new();
-                layer.tris(&mut made);
-                let Some(first) = made.first() else { continue };
-                let (layer_color, layer_tex) = (first.color, first.tex);
-                let slab: Vec<[P3; 3]> = made.into_iter().map(|t| t.p).collect();
-                let (a, b) = tri_box(&slab);
-                if !(0..3).all(|c| a[c] < hi[c] && lo[c] < b[c]) {
-                    continue;
-                }
-                let inside = crate::csg::subtract(&tris, &slab, &mut meter).and_then(|outside| {
-                    if outside.is_empty() { Ok(tris.clone()) } else { crate::csg::subtract(&tris, &outside, &mut meter) }
-                });
-                let Ok(inside) = inside else {
-                    return vec![(Solid::Mesh { owner, color, tex, tris, caps, round, cut, vis }, None)];
-                };
-                if !inside.is_empty() {
-                    out.push((
-                        Solid::Mesh { owner, color: layer_color, tex: layer_tex, tris: inside, caps: 0, round: false, cut, vis },
-                        place,
-                    ));
-                }
             }
             out
         }
         // Across the wall from its exterior face in, each layer between two of its boundaries; the
         // outermost and innermost reach whatever lies past them.
         Solid::Prism { owner, color, tex, ring, bottom, top, curve } => {
-            let Some(w) = m.wall(owner) else { return vec![(Solid::Prism { owner, color, tex, ring, bottom, top, curve }, None)] };
+            let Some(w) = m.wall(owner) else { return vec![Solid::Prism { owner, color, tex, ring, bottom, top, curve }] };
             let (axis, b) = (Axis::of(w), walls::boundaries(m, w));
             let off = |q: P2| axis.project(q).1;
             let n = layers.len();
@@ -1632,79 +744,34 @@ pub(crate) fn layered_with(m: &Model, s: Solid) -> Vec<(Solid, Option<usize>)> {
                     if let Some(lo) = b.get(k + 1).filter(|_| k + 1 < n) {
                         part = geom::clip(&part, |q| off(q) - lo);
                     }
-                    (part.len() >= 3 && geom::area(&part).abs() > 1e-6).then(|| {
-                        let prism = Solid::Prism {
-                            owner,
-                            color: colour(l, color),
-                            tex: over(skin(m, &l.material), tex),
-                            ring: part,
-                            bottom,
-                            top,
-                            curve,
-                        };
-                        (prism, Some(k))
+                    (part.len() >= 3 && geom::area(&part).abs() > 1e-6).then(|| Solid::Prism {
+                        owner,
+                        color: colour(l, color),
+                        tex: skin(m, &l.material).max(tex),
+                        ring: part,
+                        bottom,
+                        top,
+                        curve,
                     })
                 })
                 .collect()
         }
-        other => vec![(other, None)],
+        other => vec![other],
     }
 }
 
 /// Paint laid on the faces of elements: each triangle on a painted face takes the material it's painted, its colour and its
 /// texture, in place of what its type is made of.
 fn painted(m: &Model, tris: &mut [Tri], faces: &[&'static str]) {
-    let owners: BTreeSet<Id> = tris.iter().map(|t| t.owner).collect();
     let paints: HashMap<Id, &serde_json::Map<String, serde_json::Value>> =
-        owners.into_iter().filter_map(|id| Some((id, m.elements.get(id)?.params()?.get(paint::KEY)?.as_object()?))).collect();
+        m.elements.iter().filter_map(|(id, e)| Some((*id, e.params()?.get(paint::KEY)?.as_object()?))).collect();
     if paints.is_empty() {
         return;
     }
     for (t, face) in tris.iter_mut().zip(faces) {
-        paint_face(m, t, paints.get(&t.owner).and_then(|p| p.get(*face)));
-    }
-}
-
-fn paint_face(m: &Model, t: &mut Tri, paint: Option<&serde_json::Value>) {
-    if let Some(name) = paint.and_then(|v| v.as_str())
-        && let Some(x) = m.materials.get(name)
-    {
-        (t.color, t.tex) = (Rgb(x.color[0], x.color[1], x.color[2]), skin(m, name));
-    }
-}
-
-/// The paintable part of a surface, stored inline for each triangle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-enum FaceName {
-    None,
-    Exterior,
-    Interior,
-    Top,
-    Bottom,
-    All,
-}
-
-impl FaceName {
-    fn of(name: &str) -> Self {
-        match name {
-            "exterior" => Self::Exterior,
-            "interior" => Self::Interior,
-            "top" => Self::Top,
-            "bottom" => Self::Bottom,
-            "all" => Self::All,
-            _ => Self::None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Exterior => "exterior",
-            Self::Interior => "interior",
-            Self::Top => "top",
-            Self::Bottom => "bottom",
-            Self::All => "all",
+        let Some(name) = paints.get(&t.owner).and_then(|p| p.get(*face)).and_then(|v| v.as_str()) else { continue };
+        if let Some(x) = m.materials.get(name) {
+            (t.color, t.tex) = (Rgb(x.color[0], x.color[1], x.color[2]), skin(m, name));
         }
     }
 }
@@ -1712,92 +779,22 @@ impl FaceName {
 /// The model as triangles, each with its plane, and its corner normals where it's a curve's: what
 /// every picture of it is drawn from.
 pub struct Scene {
-    tris: Tris,
-    planes: Vec<u32>,
-    smooth: Vec<Option<Arc<[P3; 3]>>>,
+    tris: Vec<Tri>,
+    planes: Vec<usize>,
+    smooth: Vec<Option<Box<[P3; 3]>>>,
     /// Each triangle's face, as paint names them: `exterior`, `interior`, `top`, `bottom`, `all`, or none.
-    faces: Arc<Vec<FaceName>>,
-    /// Each texture the scene uses, by id. A textured triangle lies across its plane as [`basis`] says.
+    faces: Arc<Vec<&'static str>>,
+    /// Each texture the scene uses, by id; and each textured triangle's way across and up its plane.
     skins: Vec<Option<Sampler>>,
+    bases: Vec<Option<[P3; 2]>>,
     /// The edges a wireframe draws, found when one is first asked for.
     edges: OnceLock<Vec<(usize, [P3; 2])>>,
     /// The masses, which a section's picture leaves out: it outlines where its line cuts them.
     masses: BTreeSet<Id>,
     /// Each level's plane: its name, and the corners of its extent at its elevation.
     levels: Vec<(Id, String, [P3; 4])>,
-    level_lettering: Arc<HashMap<Id, LevelLettering>>,
     /// The scans point clouds place, drawn as dots over the surfaces.
     scans: Vec<Scan>,
-    /// The components whose triangles are a shape of [`Scene::shapes`] placed, exactly: where in `tris` the copy starts, and
-    /// how it is placed. A card draws each shape once and places it for each copy.
-    placements: Vec<(usize, crate::component_geometry::ComponentInstance)>,
-    /// Each component shape's triangles in its family's own axes, in the order a copy's are in `tris`.
-    shapes: Vec<Vec<[P3; 3]>>,
-    /// What each shape is the shape of, so a copy an edit makes finds its own.
-    shape_keys: HashMap<ShapeKey, usize>,
-    /// Each element's run of triangles and the box round them, in the elements' order: what an edit replaces.
-    spans: Vec<Span>,
-    /// What numbered the planes, so an edit numbers its triangles' among them.
-    table: PlaneTable,
-}
-
-/// An element's triangles in a scene: where they are in its `tris`, and the box round them.
-#[derive(Clone, Debug, PartialEq)]
-struct Span {
-    id: Id,
-    at: std::ops::Range<usize>,
-    bounds: [P3; 2],
-}
-
-/// What a shape of a scene is the shape of: a family's type, mirrored or not, with the values its family evaluates; or the
-/// tube the round runs of a material are.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum ShapeKey {
-    Family(crate::component_geometry::Key),
-    Tube(String),
-}
-
-/// Each element's run of `tris`, in their order: an element's triangles are made together.
-fn spans_of(tris: impl IntoIterator<Item = Tri>) -> Vec<Span> {
-    let mut out: Vec<Span> = Vec::new();
-    for (i, tri) in tris.into_iter().enumerate() {
-        let [lo, hi] = bounds(tri.p.into_iter()).unwrap_or_default();
-        if let Some(span) = out.last_mut().filter(|s| s.id == tri.owner) {
-            let [a, b] = &mut span.bounds;
-            for k in 0..3 {
-                a[k] = a[k].min(lo[k]);
-                b[k] = b[k].max(hi[k]);
-            }
-            span.at.end = i + 1;
-        } else {
-            out.push(Span { id: tri.owner, at: i..i + 1, bounds: [lo, hi] });
-        }
-    }
-    out
-}
-
-/// A triangle of the scene as a file takes it ([`Scene::facets`]).
-pub(crate) struct Facet {
-    pub owner: Id,
-    pub corners: [P3; 3],
-    /// Unit, at the corners: the curve's where the triangle is on a curved surface, else its own, turned out as its corners wind.
-    /// All zero for a triangle with no area.
-    pub normals: [P3; 3],
-    /// As the view shades it.
-    pub color: Rgb,
-    /// How see-through, percent: as much as its material, or the view makes it.
-    pub clearness: u8,
-}
-
-/// A world-space ray contact on an explicitly selected host in this scene snapshot.
-/// Face names survive tessellation changes; curved hosts return faceted normals.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SurfaceHit {
-    pub host: Id,
-    pub face: &'static str,
-    pub point: P3,
-    pub normal: P3,
-    pub distance: f64,
 }
 
 /// A scan as a point cloud places it: its points and colours (shared with the model's), and where they go.
@@ -1817,43 +814,6 @@ impl Scan {
         let (x, y, (cos, sin)) = (f64::from(p[0]), f64::from(p[1]), self.turn);
         [self.at[0] + x * cos - y * sin, self.at[1] + x * sin + y * cos, self.at[2] + f64::from(p[2])]
     }
-}
-
-impl Scan {
-    /// Point `i`'s colour: its own, or the grey of one with none; the view's, unless it gives none.
-    fn colour(&self, i: usize, plain: bool, look: &Look) -> Rgb {
-        let grey = Rgb(crate::cloud::GREY, crate::cloud::GREY, crate::cloud::GREY);
-        let base = self.colours.as_ref().and_then(|c| c.get(i)).map_or(grey, |c| Rgb(c[0], c[1], c[2]));
-        if plain { base } else { look.surface(self.owner, base) }
-    }
-}
-
-/// The first pixel of the dot a point seen at `(x, y, z)` draws, [`DOT`] pixels each way from it, in a picture of `(w, h)`; none
-/// where none of it is in the picture.
-fn dot_at((x, y, z): (f64, f64, f64), (w, h): (usize, usize)) -> Option<(i64, i64)> {
-    let half = DOT as f64 / 2.0;
-    let (x0, y0) = ((x - half).round(), (y - half).round());
-    (x0 > -(DOT as f64) && y0 > -(DOT as f64) && x0 < w as f64 && y0 < h as f64 && z.is_finite()).then_some((x0 as i64, y0 as i64))
-}
-
-/// Whether all that changed from `before` to `after` is the section box of the default 3D view: then its scene and its mesh are
-/// as they were, a box being asked of them when they are drawn and picked.
-pub fn differs_only_in_section_box(before: &Model, after: &Model) -> bool {
-    let crate::ids::Changed::Ids(changed) = after.changed_since(before) else { return false };
-    let views = [before.default_3d(), after.default_3d()];
-    changed.iter().all(|id| views.contains(&Some(*id)))
-        && Look::of_3d(before).with_section_box(None) == Look::of_3d(after).with_section_box(None)
-}
-
-/// Whether the 3D view draws `after` from the scene and the mesh it made of `before`: what changed is only what neither reads
-/// (3D views and the dimensions in them: a camera view's eye and target written back as the hand lets it be, a camera view
-/// made, a 3D dimension placed), and the default 3D view looks as it did but for its section box, which a picture asks of
-/// them as it is drawn.
-pub fn scene_kept(before: &Model, after: &Model) -> bool {
-    let crate::ids::Changed::Ids(changed) = after.changed_since(before) else { return false };
-    let unseen = |m: &Model, id: Id| m.elements.get(id).is_none_or(|e| matches!(e, Element::View3D(_) | Element::Dimension3D(_)));
-    changed.iter().all(|id| unseen(before, *id) && unseen(after, *id))
-        && Look::of_3d(before).with_section_box(None) == Look::of_3d(after).with_section_box(None)
 }
 
 /// The most points a picture draws, as Revit's density does: past it, every so many of each scan's.
@@ -1884,9 +844,16 @@ impl Rule {
         match self {
             Rule::Wall(axis) => {
                 let c = P2((p[0][0] + p[1][0] + p[2][0]) / 3.0, (p[0][1] + p[1][1] + p[2][1]) / 3.0);
-                crate::hosting::wall_side(n, axis.tangent(axis.project(c).0).perp()).map_or("", |f| f.name())
+                let left = axis.tangent(axis.project(c).0).perp();
+                match n[0] * left.0 + n[1] * left.1 {
+                    d if d > 0.5 => "exterior",
+                    d if d < -0.5 => "interior",
+                    _ => "",
+                }
             }
-            Rule::Slab => crate::hosting::slab_side(n).map_or("", |f| f.name()),
+            Rule::Slab if n[2] > 0.5 => "top",
+            Rule::Slab if n[2] < -0.5 => "bottom",
+            Rule::Slab => "",
             Rule::Whole => "all",
         }
     }
@@ -1899,20 +866,6 @@ fn basis(t: &Tri) -> [P3; 2] {
     let level = cross([0.0, 0.0, 1.0], n);
     let across = if dot(level, level) < 1e-4 { [1.0, 0.0, 0.0] } else { unit(level) };
     [across, unit(cross(n, across))]
-}
-
-/// Whether `p` is inside `look`'s section box, or there is none.
-fn kept(look: &Look, p: P3) -> bool {
-    look.section_box().is_none_or(|(lo, hi)| (0..3).all(|k| p[k] >= lo[k] - TOL && p[k] <= hi[k] + TOL))
-}
-
-/// A face of the model under a pixel ([`Scene::face_at`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Face {
-    pub at: P3,
-    pub normal: P3,
-    pub owner: Id,
-    pub tris: Vec<[P3; 3]>,
 }
 
 /// Where a level's name goes in a 3D view: a vertical plane, unseen, past the right end of its
@@ -1930,844 +883,62 @@ pub struct LevelHead {
 const HEAD_TEXT: f32 = 11.0;
 const HEAD_PAD: f32 = 3.0;
 
-/// Maximum projected triangles to hold before drawing a batch (plus one if the last triangle was split at the near plane).
-const RASTER_BATCH: usize = 1 << 20;
-
-/// Validate the footprint even when a ray misses and there is no hit plane to check.
-pub(crate) fn surface_patch_frame(corners: [P3; 4]) -> Result<(P3, P3, f64, f64), String> {
-    if !corners.iter().flatten().all(|v| v.is_finite() && v.abs() <= crate::model::MAX_COORD) {
-        return Err("surface footprint: coordinates must be finite and bounded".into());
-    }
-    let edge = sub(corners[1], corners[0]);
-    let up = sub(corners[3], corners[0]);
-    let (width, height) = (dot(edge, edge).sqrt(), dot(up, up).sqrt());
-    let (x, y) = (unit(edge), unit(up));
-    let closing = sub(corners[2], add(corners[1], up));
-    if width < 0.001 || height < 0.001 || dot(x, y).abs() > 1e-10 || dot(closing, closing).sqrt() > 1e-6 {
-        return Err("surface footprint: provide a nondegenerate ordered rectangle".into());
-    }
-    Ok((x, y, width, height))
-}
-
-pub(crate) fn ray_triangle(points: [P3; 3], origin: P3, direction: P3) -> Option<(f64, P3)> {
-    let e1 = sub(points[1], points[0]);
-    let e2 = sub(points[2], points[0]);
-    let area = cross(e1, e2);
-    let area_length = dot(area, area).sqrt();
-    let h = cross(direction, e2);
-    let determinant = dot(e1, h);
-    if area_length <= 1e-12 || determinant.abs() <= 1e-12 * area_length {
-        return None;
-    }
-    let from = sub(origin, points[0]);
-    let u = dot(from, h) / determinant;
-    let q = cross(from, e1);
-    let v = dot(direction, q) / determinant;
-    if u < -1e-10 || v < -1e-10 || u + v > 1.0 + 1e-10 {
-        return None;
-    }
-    Some((dot(e2, q) / determinant, mul(area, 1.0 / area_length)))
-}
-
-fn triangle_in_run(points: [P3; 3], run: crate::runs::Geom, axes: [P3; 3], length: f64) -> Option<P3> {
-    // Clip in the triangle's own parameter space so the result maps back to the obstacle's surface.
-    let [a, b, c] = points.map(|p| axes.map(|axis| dot(sub(p, run.a), axis)));
-    let coord = |P2(u, v), i: usize| a[i] + (b[i] - a[i]) * u + (c[i] - a[i]) * v;
-    let ring = [P2(0.0, 0.0), P2(1.0, 0.0), P2(0.0, 1.0)];
-    let lower = geom::clip(&ring, |p| coord(p, 0) - 0.01);
-    let mut clipped = geom::clip(&lower, |p| length - 0.01 - coord(p, 0));
-    let param = if run.round {
-        let xy = |p| P2(coord(p, 1), coord(p, 2));
-        geom::ring_edges(&clipped).find_map(|(a, b)| {
-            let t = geom::param_on_segment(P2(0.0, 0.0), xy(a), xy(b));
-            let p = a + (b - a) * t;
-            (xy(p).dist(P2(0.0, 0.0)) < run.width * 0.5).then_some(p)
-        })?
-    } else {
-        for (i, half) in [(1, run.width * 0.5), (2, run.depth * 0.5)] {
-            let lower = geom::clip(&clipped, |p| coord(p, i) + half);
-            clipped = geom::clip(&lower, |p| half - coord(p, i));
-        }
-        *clipped.first()?
-    };
-    Some(add(points[0], add(mul(sub(points[1], points[0]), param.0), mul(sub(points[2], points[0]), param.1))))
-}
-
 impl Scene {
-    /// Continuous support of a contact line, including openings between its endpoints.
-    pub fn supports_segment(&self, host: Id, face: &str, a: P3, b: P3, normal: P3) -> Result<bool, String> {
-        let delta = sub(b, a);
-        let length = dot(delta, delta).sqrt();
-        if !a.iter().chain(b.iter()).chain(normal.iter()).all(|v| v.is_finite() && v.abs() <= crate::model::MAX_COORD)
-            || length <= 1e-6
-            || dot(normal, normal) < 0.5
-        {
-            return Err("surface segment: invalid contact line or normal".into());
-        }
-        let x = unit(delta);
-        let y = unit(cross(normal, x));
-        let project = |p| {
-            let d = sub(p, a);
-            P2(dot(d, x), dot(d, y))
-        };
-        let mut spans = Vec::new();
-        for (tri, &named) in self.tris.iter().zip(self.faces.iter()) {
-            if tri.owner != host || named.name() != face || tri.p.iter().any(|p| dot(sub(*p, a), normal).abs() > 1e-6) {
-                continue;
-            }
-            let mut triangle = tri.p.map(project);
-            let area = geom::area(&triangle);
-            if area.abs() < 1e-12 {
-                continue;
-            }
-            if area < 0.0 {
-                triangle.swap(1, 2);
-            }
-            let (mut lo, mut hi) = (0.0_f64, length);
-            for (p, q) in geom::ring_edges(&triangle) {
-                let inward = (q - p).perp().unit();
-                let from = (P2(0.0, 0.0) - p).dot(inward);
-                let to = (P2(length, 0.0) - p).dot(inward);
-                if from < 0.0 && to < 0.0 {
-                    hi = -1.0;
-                    break;
-                }
-                if from < 0.0 {
-                    lo = lo.max(length * from / (from - to));
-                }
-                if to < 0.0 {
-                    hi = hi.min(length * from / (from - to));
-                }
-            }
-            if hi >= lo {
-                spans.push((lo, hi));
-            }
-            if spans.len() > 100_000 {
-                return Err("surface segment: support check exceeded its complexity limit".into());
-            }
-        }
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut end = 0.0_f64;
-        for (lo, hi) in spans {
-            if lo > end + 1e-6 {
-                return Ok(false);
-            }
-            end = end.max(hi);
-            if end >= length - 1e-6 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether a rectangular mounting back lies entirely on the hit's planar named face.
-    /// Subtract the union of its triangles, rather than accepting four supported corners
-    /// or adding overlapping areas. Fragmentation/work limits fail explicitly.
-    pub fn supports_patch(&self, hit: &SurfaceHit, corners: [P3; 4]) -> Result<bool, String> {
-        const EPS: f64 = 1e-6;
-        const AREA_EPS: f64 = 1e-8;
-        let (x, y, width, height) = surface_patch_frame(corners)?;
-        if !hit.point.iter().chain(hit.normal.iter()).all(|v| v.is_finite() && v.abs() <= crate::model::MAX_COORD) {
-            return Err("surface footprint: coordinates and normal must be finite and bounded".into());
-        }
-        let normal = unit(hit.normal);
-        if dot(normal, normal) < 0.5 || corners.iter().any(|p| dot(sub(*p, hit.point), normal).abs() > EPS) {
-            return Err("surface footprint: provide a nondegenerate rectangle in the hit plane".into());
-        }
-        let project = |p| {
-            let d = sub(p, corners[0]);
-            P2(dot(d, x), dot(d, y))
-        };
-        let mut remaining = vec![vec![P2(0.0, 0.0), P2(width, 0.0), P2(width, height), P2(0.0, height)]];
-        let mut work = 0usize;
-        for (tri, &face) in self.tris.iter().zip(self.faces.iter()) {
-            if tri.owner != hit.host || face.name() != hit.face || tri.p.iter().any(|p| dot(sub(*p, hit.point), normal).abs() > EPS) {
-                continue;
-            }
-            let mut triangle = tri.p.map(project);
-            let area = geom::area(&triangle);
-            if area.abs() <= AREA_EPS {
-                continue;
-            }
-            if area < 0.0 {
-                triangle.swap(1, 2);
-            }
-            let mut uncovered = Vec::new();
-            for mut polygon in remaining {
-                for (a, b) in geom::ring_edges(&triangle) {
-                    work += polygon.len();
-                    if work > 1_000_000 || uncovered.len() > 4096 {
-                        return Err("surface footprint: support check exceeded its complexity limit".into());
-                    }
-                    let inward = (b - a).perp().unit();
-                    let outside = geom::clip(&polygon, |p| -(p - a).dot(inward));
-                    if geom::area(&outside).abs() > AREA_EPS {
-                        uncovered.push(outside);
-                    }
-                    polygon = geom::clip(&polygon, |p| (p - a).dot(inward));
-                    if polygon.len() < 3 {
-                        break;
-                    }
-                }
-            }
-            remaining = uncovered;
-            if remaining.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Intersect a selected host's named faces, including holes in its actual solids.
-    /// Direction is normalized internally; reach and distance are millimetres. Other objects
-    /// do not occlude this host-specific query. This does not validate a mounting footprint.
-    pub fn surface_hit(&self, host: Id, origin: P3, direction: P3, reach: f64) -> Result<Option<SurfaceHit>, String> {
-        let bounded = |x: f64| x.is_finite() && x.abs() <= crate::model::MAX_COORD;
-        if !origin.into_iter().all(bounded) || !direction.into_iter().all(bounded) || !bounded(reach) || reach <= 0.0 {
-            return Err("surface ray: use bounded finite coordinates, direction and positive reach".into());
-        }
-        let length = dot(direction, direction).sqrt();
-        if length <= 1e-12 {
-            return Err("surface ray: direction must be nonzero".into());
-        }
-        Ok(self.cast_surface(host, origin, mul(direction, 1.0 / length), 0.0..=reach))
-    }
-
-    /// World contact on the visible host picked by the rendered view.
-    pub fn surface_at(&self, host: Id, cam: &Camera, at: (f64, f64)) -> Option<SurfaceHit> {
-        let (back, ..) = cam.axes();
-        self.cast_surface(host, cam.unproject(at), mul(back, -1.0), f64::NEG_INFINITY..=f64::INFINITY)
-    }
-
-    pub fn face_triangles<'a>(&'a self, hit: &'a SurfaceHit) -> impl Iterator<Item = [P3; 3]> + 'a {
-        self.tris
-            .iter()
-            .zip(self.faces.iter())
-            .filter_map(move |(tri, face)| (tri.owner == hit.host && face.name() == hit.face).then_some(tri.p))
-    }
-
-    /// Where the modeled run intersects a selected solid. Endpoint contact alone is excluded.
-    pub(crate) fn run_clashes<'a>(
-        &'a self,
-        run: crate::runs::Geom,
-        x: P3,
-        y: P3,
-        solid: impl Fn(Id) -> bool + 'a,
-    ) -> impl Iterator<Item = (Id, P3)> + 'a {
-        let (a, b) = (run.a, run.b);
-        let delta = sub(b, a);
-        let length = dot(delta, delta).sqrt();
-        let direction = unit(delta);
-        let axes = [direction, x, y];
-        let reach: P3 = std::array::from_fn(|i| (x[i].abs() * run.width + y[i].abs() * run.depth) * 0.5);
-        let range = 0.01..length - 0.01;
-        self.spans.iter().filter_map(move |span| {
-            if range.is_empty()
-                || !solid(span.id)
-                || (0..3).any(|i| a[i].max(b[i]) + reach[i] < span.bounds[0][i] || a[i].min(b[i]) - reach[i] > span.bounds[1][i])
-            {
-                return None;
-            }
-            let triangles = self.tris.get(span.at.clone())?;
-            let distance = triangles
-                .iter()
-                .filter_map(|tri| ray_triangle(tri.p, a, direction).map(|(distance, _)| distance))
-                .filter(|distance| range.contains(distance))
-                .min_by(f64::total_cmp);
-            if let Some(distance) = distance {
-                return Some((span.id, add(a, mul(direction, distance))));
-            }
-            // A segment wholly inside the solid crosses no surface. Count the distinct exits and entries of
-            // an oblique ray so two triangles sharing a face diagonal contribute only one crossing.
-            let midpoint = add(a, mul(delta, 0.5));
-            if (0..3).all(|i| midpoint[i] > span.bounds[0][i] && midpoint[i] < span.bounds[1][i]) {
-                let ray = unit([1.0, 0.371, 0.583]);
-                let mut hits: Vec<_> = triangles
-                    .iter()
-                    .filter_map(|tri| ray_triangle(tri.p, midpoint, ray).map(|(distance, _)| distance))
-                    .filter(|distance| *distance > 0.01)
-                    .collect();
-                hits.sort_unstable_by(f64::total_cmp);
-                hits.dedup_by(|left, right| (*left - *right).abs() < 0.01);
-                if hits.len() % 2 == 1 {
-                    return Some((span.id, midpoint));
-                }
-            }
-            triangles.iter().find_map(|tri| triangle_in_run(tri.p, run, axes, length)).map(|point| (span.id, point))
-        })
-    }
-
-    fn cast_surface(&self, host: Id, origin: P3, direction: P3, range: std::ops::RangeInclusive<f64>) -> Option<SurfaceHit> {
-        let mut nearest: Option<SurfaceHit> = None;
-        for (t, &face) in self.tris.iter().zip(self.faces.iter()) {
-            if t.owner != host || face == FaceName::None {
-                continue;
-            }
-            let Some((distance, normal)) = ray_triangle(t.p, origin, direction) else { continue };
-            if !range.contains(&distance) {
-                continue;
-            }
-            if nearest.as_ref().is_none_or(|hit| distance < hit.distance) {
-                nearest = Some(SurfaceHit { host, face: face.name(), point: add(origin, mul(direction, distance)), normal, distance });
-            }
-        }
-        nearest
-    }
-
-    /// The box each of `ids` takes in the scene, from its triangles: another person's selection, outlined in a Co-Work session's
-    /// 3D view. An element the scene doesn't draw has none.
-    pub fn boxes(&self, ids: &HashSet<Id>) -> BTreeMap<Id, (P3, P3)> {
-        let mut out: BTreeMap<Id, (P3, P3)> = BTreeMap::new();
-        if ids.is_empty() {
-            return out;
-        }
-        for t in self.tris.iter().filter(|t| ids.contains(&t.owner)) {
-            let (lo, hi) = out.entry(t.owner).or_insert(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
-            for p in &t.p {
-                for i in 0..3 {
-                    (lo[i], hi[i]) = (lo[i].min(p[i]), hi[i].max(p[i]));
-                }
-            }
-        }
-        out
-    }
-
     pub fn new(m: &Model) -> Scene {
-        Self::new_cancellable(m, &|| false).unwrap_or_else(|| Scene {
-            tris: Tris::default(),
-            planes: Vec::new(),
-            smooth: Vec::new(),
-            faces: Arc::default(),
-            skins: Vec::new(),
-            masses: BTreeSet::new(),
-            levels: Vec::new(),
-            level_lettering: Arc::default(),
-            scans: Vec::new(),
-            edges: OnceLock::new(),
-            placements: Vec::new(),
-            shapes: Vec::new(),
-            shape_keys: HashMap::new(),
-            spans: Vec::new(),
-            table: PlaneTable::default(),
-        })
-    }
-
-    /// Build a view snapshot, releasing superseded work between its expensive stages.
-    pub fn new_cancellable(m: &Model, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Scene> {
-        if cancelled() {
-            return None;
+        let mut tris = Vec::new();
+        for solid in shaded(m) {
+            solid.tris(&mut tris);
         }
-        let (shapes, shape_keys, copies) = placement_shapes(m, cancelled)?;
-        let mut tris = Tris::default();
-        let mut shared = tris::Shared::default();
-        let (mut planes, mut smooth, mut faces, mut placements, mut spans) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut table = PlaneTable::default();
-        let mut skins = vec![None; m.materials.len() + 1];
-        let mut own = Vec::<Tri>::new();
-        let mut put = |own: &mut Vec<Tri>| {
-            let Some(owner) = own.first().map(|t| t.owner) else { return };
-            let start = tris.len();
-            let bounds = bounds(own.iter().flat_map(|t| t.p)).unwrap_or_default();
-            spans.push(Span { id: owner, at: start..start + own.len(), bounds });
-            local_curves(own);
-            let rule = rule_of(m, owner);
-            let face_start = faces.len();
-            faces.extend(own.iter().map(|t| rule.as_ref().map_or(FaceName::None, |rule| FaceName::of(rule.face(&t.p)))));
-            if let Some(paint) = m.elements.get(owner).and_then(|e| e.params()).and_then(|p| p.get(paint::KEY)).and_then(|v| v.as_object())
-            {
-                for (t, face) in own.iter_mut().zip(faces.iter().skip(face_start)) {
-                    paint_face(m, t, paint.get(face.name()));
-                }
-            }
-            skins_for(m, &mut skins, own);
-            planes.extend(own.iter().map(|t| plane_number(table.assign(t))));
-            if own.iter().any(|t| t.curve.is_some()) {
-                smooth.extend(corner_normals(own));
-            } else {
-                smooth.resize(smooth.len() + own.len(), None);
-            }
-            if let Some(copy) = copies.get(&owner)
-                && let Some(local) = shapes.get(copy.shape)
-                && local.len() == own.len()
-                && own.iter().all(|t| t.vis == 0)
-                && local.iter().zip(own.iter()).all(|(l, t)| l.map(|q| copy.place(q)) == t.p)
-            {
-                placements.push((start, *copy));
-                tris.extend_placed(own, *copy, local, &mut shared);
-            } else {
-                tris.extend(own.iter().copied());
-            }
-            own.clear();
-        };
-        // Keep the final owner of each part until the next solid, in case a part ends within its geometry.
-        let mut base = 0;
-        solids_by_batch(m, cancelled, |solids| {
-            for solid in solids.into_iter().flat_map(|s| layered(m, s)) {
-                if cancelled() {
-                    return None;
-                }
-                if own.first().is_some_and(|t| t.owner != solid.owner()) {
-                    base += own.len();
-                    put(&mut own);
-                }
-                solid.tris_at(&mut own, base);
-            }
-            Some(())
-        })?;
-        put(&mut own);
-        let (masses, levels, scans) = whole_model(m, &spans);
-        if cancelled() {
-            return None;
-        }
-        Some(Scene {
-            tris,
-            planes,
-            smooth,
-            faces: Arc::new(faces),
-            skins,
-            masses,
-            level_lettering: Arc::new(level_lettering(m, &levels)),
-            levels,
-            scans,
-            edges: OnceLock::new(),
-            placements,
-            shapes,
-            shape_keys,
-            spans,
-            table,
-        })
-    }
-
-    /// The scene a section's or an elevation's picture through `cam` and `clip` is drawn from, of what `look` shows: only
-    /// what can show in it, each element whole. Its picture is hidden line, so the scene holds the triangles, their faces and
-    /// their planes, not the textures and smooth normals a shaded view needs. What it leaves out:
-    /// - what lies outside the picture, before the line (cut away) or past the far clip;
-    /// - what lies strictly behind what hides it: walls, floors, roofs, ceilings, doors, windows and columns are drawn into
-    ///   a depth buffer first (as the picture draws them, clipped as it is), kept as tiles of their farthest depth, and an
-    ///   element whose box is nearer than none of the tiles it covers can win no pixel of the picture.
-    ///
-    /// Every pixel of its picture is what the whole scene's is: what is left out was behind, and the rest are drawn in the
-    /// order they are in the whole scene.
-    pub(crate) fn section(m: &Model, work: Work<'_>, cam: &Camera, clip: &Clip, look: &Look) -> Scene {
-        Self::section_cancellable(m, work, cam, clip, look, &|| false).unwrap_or_else(|| Self::bare(Vec::new()))
-    }
-
-    pub(crate) fn section_cancellable(
-        m: &Model,
-        (solids, ranges, placed, boxes): Work<'_>,
-        cam: &Camera,
-        clip: &Clip,
-        look: &Look,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<Scene> {
-        if cancelled() {
-            return None;
-        }
-        // Each element's box, round the points that may be its farthest, and where its solids are; a component's are made
-        // only if it shows.
-        let listed: Vec<_> = placed.iter().zip(boxes).collect();
-        let boxes: Vec<Boxed3> = in_order(&listed, |((id, _), b)| {
-            let e = m.elements.get(*id);
-            (look.shows(*id) && !matches!(e, Some(Element::Mass(_)))).then(|| {
-                let at = match e {
-                    Some(Element::Component(_)) => 0..0,
-                    _ => ranges.get(id).cloned().unwrap_or(0..0),
-                };
-                (*id, **b, at)
+        // Each paintable element's rule for naming the faces of its triangles; paint gives those it's laid on their material.
+        let rules: HashMap<Id, Rule> = m
+            .elements
+            .iter()
+            .filter_map(|(id, e)| match e {
+                Element::Wall(w) => Some((*id, Rule::Wall(Axis::of(w)))),
+                e if matches!(e.category(), "floor" | "roof" | "ceiling") => Some((*id, Rule::Slab)),
+                e if paint::faces(e.category()).contains(&"all") => Some((*id, Rule::Whole)),
+                _ => None,
             })
-        })
-        .into_iter()
-        .flatten()
-        .collect();
-        let own = |id: Id, at: &std::ops::Range<usize>| solids.painted(at.clone()).filter(move |s| s.owner() == id);
-        // The occluders drawn, as the picture draws them.
-        let (w, h) = (cam.width.clamp(1, MAX_SIDE) as usize, cam.height.clamp(1, MAX_SIDE) as usize);
-        let hides = |id: Id| {
-            matches!(
-                m.elements.get(id),
-                Some(
-                    Element::Wall(_)
-                        | Element::Floor(_)
-                        | Element::Roof(_)
-                        | Element::Ceiling(_)
-                        | Element::Door(_)
-                        | Element::Window(_)
-                        | Element::Column(_)
-                        | Element::StructuralColumn(_)
-                )
-            )
-        };
-        // Each box on the screen, once.
-        let project = cam.projector();
-        let screens: Vec<Option<[f64; 6]>> = in_order(&boxes, |(_, b, _)| b.as_ref().and_then(|b| Tiles::screen(&project, b)));
-        // The occluders nearest first, drawn in batches each twice the last; before each, those already behind what is
-        // drawn are left out: behind part of the depths, they are behind all of them, and the nearest at every pixel is
-        // what it would be with them.
-        let mut tiles = Tiles::of(vec![f32::NEG_INFINITY; w * h], w, h);
-        let nearest = |i: &usize| screens.get(*i).copied().flatten().map_or(f64::INFINITY, |s| s[5]);
-        let mut pending: Vec<usize> =
-            in_order(&boxes, |(id, ..)| hides(*id)).into_iter().enumerate().filter_map(|(i, hiding)| hiding.then_some(i)).collect();
-        pending.sort_by(|a, b| nearest(b).total_cmp(&nearest(a)).then(a.cmp(b)));
-        let (mut batch, mut hit, mut lit) = (256, vec![u32::MAX; w * h], vec![0.0; w * h]);
-        while !pending.is_empty() {
-            if cancelled() {
-                return None;
-            }
-            let rest = pending.split_off(batch.min(pending.len()));
-            let groups: Vec<&[usize]> = pending.chunks(TRIS_AT_ONCE).collect();
-            let made = in_order(&groups, |group| {
-                let mut tris = Vec::new();
-                for &i in *group {
-                    if cancelled() {
-                        return None;
-                    }
-                    let Some((id, _, at)) = boxes.get(i) else { continue };
-                    if tiles.may_show_on(clip, screens.get(i).and_then(Option::as_ref)) {
-                        for solid in own(*id, at).flat_map(|s| layered(m, s)) {
-                            solid.tris(&mut tris);
-                        }
-                    }
-                }
-                Some(tris)
-            });
-            let mut occluders = Vec::with_capacity(made.iter().flatten().map(Vec::len).sum());
-            for tris in made {
-                occluders.extend(tris?);
-            }
-            Scene::bare(occluders).raster_cancellable::<RASTER_BATCH>(
-                (cam, Some(clip), None),
-                (w, h),
-                |_| true,
-                None,
-                &|_| None,
-                (&mut tiles.depth, &mut hit, &mut lit),
-                cancelled,
-            );
-            tiles.refresh();
-            pending = rest.into_iter().filter(|i| tiles.may_show_on(clip, screens.get(*i).and_then(Option::as_ref))).collect();
-            batch *= 2;
-        }
-        // What can show, in the order of the elements.
-        let screened: Vec<_> = boxes.iter().zip(&screens).collect();
-        let kept: Vec<&Boxed3> =
-            in_order(&screened, |(b, s)| tiles.may_show_on(clip, s.as_ref()).then_some(*b)).into_iter().flatten().collect();
-        let groups: Vec<&[&Boxed3]> = kept.chunks(TRIS_AT_ONCE).collect();
-        let made = in_order(&groups, |group| {
-            let mut components = crate::component_geometry::Components::new(m);
-            let mut tris = Vec::new();
-            for (id, _, at) in group.iter().copied() {
-                if cancelled() {
-                    return None;
-                }
-                let made: Vec<Solid> = match m.elements.get(*id) {
-                    Some(e @ Element::Component(_)) => lazy_solids(m, *id, e, &mut components),
-                    // No solids in the list: a round run left until now, or one that has none, which makes none here.
-                    Some(e) if at.is_empty() && e.run().is_some() => lazy_solids(m, *id, e, &mut components),
-                    _ => own(*id, at).collect(),
-                };
-                for solid in made.into_iter().flat_map(|s| layered(m, s)) {
-                    solid.tris(&mut tris);
-                }
-            }
-            Some(tris)
-        });
-        let mut tris = Vec::with_capacity(made.iter().flatten().map(Vec::len).sum());
-        for part in made {
-            tris.extend(part?);
-        }
-        let rules: HashMap<Id, Rule> = rules_of(m, tris.iter().map(|t| t.owner));
-        let faces = in_order(&tris, |t| rules.get(&t.owner).map_or(FaceName::None, |r| FaceName::of(r.face(&t.p))));
-        if cancelled() {
-            return None;
-        }
-        let planes = planes(&tris).into_iter().map(plane_number).collect();
-        if cancelled() {
-            return None;
-        }
-        Some(Scene { planes, faces: Arc::new(faces), scans: scans_of(m), ..Scene::bare(tris) })
-    }
-
-    /// A scene of `tris` alone: no planes, faces, textures, smooth normals, levels or scans.
-    fn bare(tris: Vec<Tri>) -> Scene {
-        Scene {
-            tris: tris.into(),
-            planes: Vec::new(),
-            smooth: Vec::new(),
-            faces: Arc::new(Vec::new()),
-            skins: Vec::new(),
-            masses: BTreeSet::new(),
-            levels: Vec::new(),
-            level_lettering: Arc::default(),
-            scans: Vec::new(),
-            edges: OnceLock::new(),
-            placements: Vec::new(),
-            shapes: Vec::new(),
-            shape_keys: HashMap::new(),
-            spans: Vec::new(),
-            table: PlaneTable::default(),
-        }
-    }
-}
-
-/// The samplers of the textures among `tris` that `skins` hasn't yet.
-fn skins_for(m: &Model, skins: &mut [Option<Sampler>], tris: &[Tri]) {
-    let used: BTreeSet<u32> = tris.iter().map(Tri::texture).filter(|t| *t > 0).collect();
-    for id in used {
-        let found = m.materials.values().nth(id as usize - 1);
-        if let (Some(x), Some(slot @ None)) = (found, skins.get_mut(id as usize)) {
-            *slot = x.texture.as_ref().and_then(|t| Sampler::new(t, x.color, &m.images));
-        }
-    }
-}
-
-/// What a scene takes of the whole model, not of each element's triangles: the masses, each level's plane, and the scans. A
-/// level with no extent of its own spans the model's ([`Model::model_extent`]), found from the boxes round each element's
-/// triangles, `spans`, which hold the corners of its solids.
-#[allow(clippy::type_complexity)]
-fn whole_model(m: &Model, spans: &[Span]) -> (BTreeSet<Id>, Vec<(Id, String, [P3; 4])>, Vec<Scan>) {
-    let masses = m.elements.iter().filter(|(_, e)| matches!(e, Element::Mass(_))).map(|(id, _)| *id).collect();
-    let default = std::cell::OnceCell::new();
-    let extent = || m.model_extent_of(spans.iter().flat_map(|s| [P2(s.bounds[0][0], s.bounds[0][1]), P2(s.bounds[1][0], s.bounds[1][1])]));
-    let levels = m
-        .levels()
-        .into_iter()
-        .map(|(id, l)| {
-            let [lo, hi] = l.extent.unwrap_or_else(|| *default.get_or_init(extent));
-            let z = l.elevation;
-            (id, l.name.clone(), [[lo.0, lo.1, z], [hi.0, lo.1, z], [hi.0, hi.1, z], [lo.0, hi.1, z]])
-        })
-        .collect();
-    (masses, levels, scans_of(m))
-}
-
-/// The shapes and candidate placements available while making the scene.
-#[allow(clippy::type_complexity)]
-fn placement_shapes(
-    m: &Model,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<(Vec<Vec<[P3; 3]>>, HashMap<ShapeKey, usize>, HashMap<Id, crate::component_geometry::ComponentInstance>)> {
-    let shared = crate::component_geometry::SharedComponents::new(m, cancelled)?;
-    let mut shapes: Vec<Vec<[P3; 3]>> =
-        shared.shapes.iter().map(|pieces| pieces.iter().flat_map(|p| p.tris.iter().copied()).collect()).collect();
-    let mut keys: HashMap<ShapeKey, usize> = shared.keys.into_iter().map(|(k, n)| (ShapeKey::Family(k), n)).collect();
-    let mut copies: HashMap<Id, crate::component_geometry::ComponentInstance> = shared.instances.iter().map(|i| (i.owner, *i)).collect();
-    // Each round run a copy of one tube, a tube for each material, so a copy takes its shape's colour and texture.
-    let tube = crate::runs::unit_tube().0;
-    let mut tubes: HashMap<&str, usize> = HashMap::new();
-    for (n, (id, e)) in m.elements.iter().enumerate() {
-        if n % 4096 == 0 && cancelled() {
-            return None;
-        }
-        let (Some(t), Some(g)) = (m.run_type(e), m.run_geom(e)) else { continue };
-        if matches!(e, Element::CableCarrier(_)) || !g.round || t.profile.is_some() {
-            continue;
-        }
-        let shape = *tubes.entry(t.material.as_str()).or_insert_with(|| {
-            shapes.push(tube.clone());
-            keys.insert(ShapeKey::Tube(t.material.clone()), shapes.len() - 1);
-            shapes.len() - 1
-        });
-        let place = g.tube_place(*id, shape);
-        if place.solid() {
-            copies.insert(*id, place);
-        }
-    }
-    Some((shapes, keys, copies))
-}
-
-/// How many elements a thread makes the triangles of at a time.
-const TRIS_AT_ONCE: usize = 256;
-
-/// `f` of each item, in their order, on the render threads when there are enough to pay for it: the same list either way.
-fn in_order<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    match (items.len() >= 1000).then(render_pool).flatten() {
-        Some(pool) => {
-            use rayon::prelude::*;
-            pool.install(|| items.par_iter().map(&f).collect())
-        }
-        None => items.iter().map(f).collect(),
-    }
-}
-
-/// What a section's scene is made of, as `render::SectionWork` holds it: the model's solids but the components', where each
-/// element's are among them, and each element's farthest points ([`extremes`]).
-pub(crate) type Work<'a> = (&'a PreparedSolids, &'a HashMap<Id, std::ops::Range<usize>>, &'a [(Id, Vec<P3>)], &'a [Option<[P3; 2]>]);
-
-/// An element, the box round it (none where it isn't known) and where its solids are in the list (a component's are made
-/// only when it shows).
-type Boxed3 = (Id, Option<[P3; 2]>, std::ops::Range<usize>);
-
-/// The box round `points`, lowest corner and highest; none for no points.
-fn bounds(points: impl Iterator<Item = P3>) -> Option<[P3; 2]> {
-    points.fold(None, |b, p| {
-        Some(match b {
-            None => [p, p],
-            Some([lo, hi]) => [std::array::from_fn(|i| lo[i].min(p[i])), std::array::from_fn(|i| hi[i].max(p[i]))],
-        })
-    })
-}
-
-/// A picture's depth buffer as tiles of [`Tiles::SIDE`] px, each keeping its farthest depth: what an element must be nearer
-/// than somewhere to show.
-struct Tiles {
-    far: Vec<f32>,
-    depth: Vec<f32>,
-    across: usize,
-    w: usize,
-    h: usize,
-}
-
-impl Tiles {
-    const SIDE: usize = 8;
-    /// The most pixels an element is tested over one by one.
-    const PIXELS: usize = 1024;
-
-    fn of(depth: Vec<f32>, w: usize, h: usize) -> Tiles {
-        let across = w.div_ceil(Self::SIDE);
-        let mut far = vec![f32::INFINITY; across * h.div_ceil(Self::SIDE)];
-        for (k, d) in depth.iter().enumerate() {
-            let t = (k / w) / Self::SIDE * across + (k % w) / Self::SIDE;
-            if let Some(f) = far.get_mut(t) {
-                *f = f.min(*d);
+            .collect();
+        let faces: Vec<&'static str> = tris.iter().map(|t| rules.get(&t.owner).map_or("", |r| r.face(&t.p))).collect();
+        painted(m, &mut tris, &faces);
+        // The textures the scene uses, ready to look up, and what each textured triangle lies across.
+        let used: BTreeSet<u32> = tris.iter().map(|t| t.tex).filter(|t| *t > 0).collect();
+        let mut skins: Vec<Option<Sampler>> = vec![None; m.materials.len() + 1];
+        for id in used {
+            let found = m.materials.values().nth(id as usize - 1);
+            if let (Some(x), Some(slot)) = (found, skins.get_mut(id as usize)) {
+                *slot = x.texture.as_ref().and_then(|t| Sampler::new(t, x.color, &m.images));
             }
         }
-        Tiles { far, depth, across, w, h }
-    }
-
-    /// Box `b` through `project`: across, down and toward the camera, each lowest and highest; none where a corner isn't
-    /// of finite numbers.
-    fn screen(project: &Projector, b: &[P3; 2]) -> Option<[f64; 6]> {
-        let corners = (0..8).map(|k| [b[k & 1][0], b[(k >> 1) & 1][1], b[(k >> 2) & 1][2]]).map(|p| project.at(p));
-        let mut s = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
-        for (x, y, z) in corners {
-            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                return None;
-            }
-            s = [s[0].min(x), s[1].max(x), s[2].min(y), s[3].max(y), s[4].min(z), s[5].max(z)];
-        }
-        Some(s)
-    }
-
-    /// The farthest depth of each tile again, after more was drawn into the depths.
-    fn refresh(&mut self) {
-        self.far.iter_mut().for_each(|f| *f = f32::INFINITY);
-        for (k, d) in self.depth.iter().enumerate() {
-            let t = (k / self.w) / Self::SIDE * self.across + (k % self.w) / Self::SIDE;
-            if let Some(f) = self.far.get_mut(t) {
-                *f = f.min(*d);
-            }
-        }
-    }
-
-    /// Whether what lies in a box, `s` on the screen ([`Tiles::screen`]; none, and it may), may win a pixel of a picture
-    /// through `clip`: it lies in the picture, past the line and before the far clip, and somewhere nearer than the
-    /// farthest depth of a tile it covers. Depths are toward the camera, a pixel kept where a surface is nearer than what it
-    /// has; a margin covers the rounding of a triangle's depth from its corners' and of the depths kept as `f32`.
-    fn may_show_on(&self, clip: &Clip, s: Option<&[f64; 6]>) -> bool {
-        let Some(&[x0, x1, y0, y1, z0, z1]) = s else { return true };
-        let slack = |z: f64| 1e-3 + 1e-6 * z.abs();
-        // Outside the picture, or its crop; cut away before the line; past the far clip.
-        let (w, h) = (self.w as f64, self.h as f64);
-        if x1 < -1.0
-            || y1 < -1.0
-            || x0 > w + 1.0
-            || y0 > h + 1.0
-            || x1 < clip.x.0 - 1.0
-            || x0 > clip.x.1 + 1.0
-            || y1 < clip.y.0 - 1.0
-            || y0 > clip.y.1 + 1.0
-        {
-            return false;
-        }
-        if z0 > clip.near + slack(z0) || clip.far.is_some_and(|f| z1 < clip.near - f - slack(z1)) {
-            return false;
-        }
-        // The pixels whose middles it may cover (a pixel is drawn where its middle is in a triangle, to a hair): none, and it shows
-        // nowhere.
-        let first = |v: f64| (v - 0.5 - 1e-3).ceil().max(0.0);
-        let last = |v: f64, n: usize| (v - 0.5 + 1e-3).floor().min(n as f64 - 1.0);
-        let (px0, px1, py0, py1) = (first(x0), last(x1, self.w), first(y0), last(y1, self.h));
-        if px0 > px1 || py0 > py1 {
-            return false;
-        }
-        let (px0, px1, py0, py1) = (px0 as usize, px1 as usize, py0 as usize, py1 as usize);
-        let nearer = |f: f32| z1 + slack(z1) >= f64::from(f);
-        // By tile first: nearer than none of its tiles' farthest depths, it is behind everywhere.
-        let (tx0, tx1, ty0, ty1) = (px0 / Self::SIDE, px1 / Self::SIDE, py0 / Self::SIDE, py1 / Self::SIDE);
-        if !(ty0..=ty1).any(|ty| (tx0..=tx1).any(|tx| self.far.get(ty * self.across + tx).is_none_or(|f| nearer(*f)))) {
-            return false;
-        }
-        // Small, then pixel by pixel: a tile it touches may hold what it is behind and, beside it, what it isn't.
-        if (px1 - px0 + 1) * (py1 - py0 + 1) > Self::PIXELS {
-            return true;
-        }
-        (py0..=py1).any(|y| (px0..=px1).any(|x| self.depth.get(y * self.w + x).is_none_or(|d| nearer(*d))))
-    }
-}
-
-/// Each paintable element's rule for naming the faces of its triangles, of `owners`.
-fn rules_of(m: &Model, owners: impl Iterator<Item = Id>) -> HashMap<Id, Rule> {
-    let mut rules = HashMap::new();
-    for id in owners {
-        if rules.contains_key(&id) {
-            continue;
-        }
-        if let Some(r) = rule_of(m, id) {
-            rules.insert(id, r);
-        }
-    }
-    rules
-}
-
-fn rule_of(m: &Model, id: Id) -> Option<Rule> {
-    match m.elements.get(id) {
-        Some(Element::Wall(w)) => Some(Rule::Wall(Axis::of(w))),
-        Some(e) if matches!(e.category(), "floor" | "roof" | "ceiling") => Some(Rule::Slab),
-        Some(e) if paint::faces(e.category()).contains(&"all") => Some(Rule::Whole),
-        _ => None,
-    }
-}
-
-/// The scans the model's point clouds place.
-fn scans_of(m: &Model) -> Vec<Scan> {
-    m.rare("pointcloud")
-        .iter()
-        .filter_map(|id| {
-            let Some(Element::PointCloud(pc)) = m.elements.get(*id) else { return None };
-            let cloud = m.clouds.get(&pc.cloud)?;
-            let (points, colours) = (cloud.shared_points(), cloud.shared_colours());
-            let (lo, hi) = m.cloud_box(*id)?;
-            let corners = std::array::from_fn(|k| std::array::from_fn(|axis| if k >> axis & 1 == 0 { lo[axis] } else { hi[axis] }));
-            let (sin, cos) = pc.angle.to_radians().sin_cos();
-            let at = [pc.at.0, pc.at.1, m.elevation(pc.level) + pc.offset];
-            Some(Scan { owner: *id, points, colours, at, turn: (cos, sin), corners })
-        })
-        .collect()
-}
-
-impl Scene {
-    /// How many triangles `look` shows: the number [`facets`](Self::facets) yields.
-    pub(crate) fn shown(&self, look: &Look) -> usize {
-        let plain = look.is_plain();
-        self.tris.iter().filter(|t| (plain || look.shows(t.owner)) && look.forms_show(t.vis, false)).count()
-    }
-
-    /// The triangles `look` shows, in the scene's order and as a picture shades them, for a file to hold: what the card's mesh
-    /// is made of, less the textures and the edges.
-    pub(crate) fn facets<'a>(&'a self, look: &'a Look) -> impl Iterator<Item = Facet> + 'a {
-        let plain = look.is_plain();
-        self.tris.iter().enumerate().filter(move |(_, t)| (plain || look.shows(t.owner)) && look.forms_show(t.vis, false)).map(
-            move |(i, t)| {
-                let face = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-                let curve = self.smooth.get(i).and_then(Option::as_deref);
-                // A curve's corners shade across their facets; one that comes out to nothing takes the triangle's own.
-                let normals = std::array::from_fn(|k| {
-                    let n = curve.map_or(face, |n| unit(n[k]));
-                    if dot(n, n) > 0.5 { n } else { face }
-                });
-                Facet { owner: t.owner, corners: t.p, normals, color: look.surface(t.owner, t.color), clearness: t.alpha(look).min(100) }
-            },
-        )
+        let bases = tris.iter().map(|t| skins.get(t.tex as usize).is_some_and(Option::is_some).then(|| basis(t))).collect();
+        let (planes, smooth) = (planes(&tris), corner_normals(&tris));
+        let masses = m.elements.iter().filter(|(_, e)| matches!(e, Element::Mass(_))).map(|(id, _)| *id).collect();
+        let default = std::cell::OnceCell::new();
+        let levels = m
+            .levels()
+            .into_iter()
+            .map(|(id, l)| {
+                let [lo, hi] = l.extent.unwrap_or_else(|| *default.get_or_init(|| m.model_extent()));
+                let z = l.elevation;
+                (id, l.name.clone(), [[lo.0, lo.1, z], [hi.0, lo.1, z], [hi.0, hi.1, z], [lo.0, hi.1, z]])
+            })
+            .collect();
+        let scans = m
+            .elements
+            .iter()
+            .filter_map(|(id, e)| {
+                let Element::PointCloud(pc) = e else { return None };
+                let cloud = m.clouds.get(&pc.cloud)?;
+                let (points, colours) = (cloud.shared_points(), cloud.shared_colours());
+                let (lo, hi) = m.cloud_box(*id)?;
+                let corners = std::array::from_fn(|k| std::array::from_fn(|axis| if k >> axis & 1 == 0 { lo[axis] } else { hi[axis] }));
+                let (sin, cos) = pc.angle.to_radians().sin_cos();
+                let at = [pc.at.0, pc.at.1, m.elevation(pc.level) + pc.offset];
+                Some(Scan { owner: *id, points, colours, at, turn: (cos, sin), corners })
+            })
+            .collect();
+        Scene { tris, planes, smooth, faces: Arc::new(faces), skins, bases, masses, levels, scans, edges: OnceLock::new() }
     }
 
     /// A view of the whole model from `azimuth` and `elevation` (degrees), fitted into the picture.
@@ -2775,50 +946,23 @@ impl Scene {
         self.fit_in(azimuth, elevation, width, height, &Look::default())
     }
 
-    /// A view of what `look` shows of the model, fitted into the picture: built geometry and its levels,
-    /// with scans included only when no built geometry is shown.
+    /// A view of what `look` shows of the model, fitted into the picture.
     pub fn fit_in(&self, azimuth: f64, elevation: f64, width: u32, height: u32, look: &Look) -> Camera {
-        let cam = Camera { azimuth, elevation, scale: 1.0, target: [0.0; 3], width, height, lens: None };
-        self.fit_from(cam, look)
-    }
-
-    fn fitting_points<'a>(&'a self, look: &'a Look) -> impl Iterator<Item = P3> + 'a {
-        let built = self.tris.iter().any(|t| look.shows(t.owner));
-        let solids = self.tris.iter().filter(|t| look.shows(t.owner) && look.forms_show(t.vis, false)).flat_map(|t| t.p);
-        let levels = self.levels.iter().filter(|(id, ..)| look.shows(*id)).flat_map(|(.., c)| *c);
-        let scans = self.scans.iter().filter(move |s| !built && look.shows(s.owner)).flat_map(|s| s.corners);
-        solids.chain(levels).chain(scans)
-    }
-
-    /// What `look` shows of the model, fitted into `cam`'s picture from where it looks and through its lens: in perspective,
-    /// with the eye as far back as lets all of it in.
-    pub fn fit_from(&self, cam: Camera, look: &Look) -> Camera {
-        let fitted = self.fit_parallel(Camera { lens: None, ..cam }, look);
-        let Some(lens) = cam.lens else { return fitted };
-        let cam = Camera { lens: Some(lens), ..fitted };
-        let Some(f) = cam.focal() else { return cam };
-        // All of it within a ball round the target, and the ball within the narrower side of the picture.
-        let reach = self.fitting_points(look).map(|p| dot(sub(p, cam.target), sub(p, cam.target)).sqrt()).fold(0.0, f64::max);
-        let half = (f64::from(cam.width.min(cam.height)) / 2.0 - MARGIN).max(1.0);
-        let d = reach.max(1000.0) / (half / f).atan().sin().max(1e-9);
-        Camera { scale: (f / d).clamp(1e-6, 50.0), ..cam }
-    }
-
-    fn fit_parallel(&self, cam: Camera, look: &Look) -> Camera {
-        let (width, height) = (cam.width, cam.height);
-        let mut cam = Camera { elevation: cam.elevation.clamp(-89.0, 89.0), scale: 1.0, target: [0.0; 3], ..cam };
+        let mut cam = Camera { azimuth, elevation: elevation.clamp(-89.0, 89.0), scale: 1.0, target: [0.0; 3], width, height };
         let room = |px: u32| (f64::from(px) - 2.0 * MARGIN).max(1.0);
-        let Some((target, w, h)) = extent_of(&cam, || self.fitting_points(look)) else {
+        let solids = self.tris.iter().filter(|t| look.shows(t.owner)).flat_map(|t| t.p);
+        let levels = self.levels.iter().filter(|(id, ..)| look.shows(*id)).flat_map(|(.., c)| *c);
+        let scans = self.scans.iter().filter(|s| look.shows(s.owner)).flat_map(|s| s.corners);
+        let mut pts: Vec<P3> = solids.chain(levels).chain(scans).collect();
+        let Some((target, w, h)) = extent(&cam, &pts) else {
             cam.scale = room(width).min(room(height)) / 10_000.0;
             return cam;
         };
         cam.target = target;
         cam.scale = (room(width) / w.max(1000.0)).min(room(height) / h.max(1000.0)).clamp(1e-6, 50.0);
         // The levels' names take room at the scale that gives: fitted again with their heads.
-        let heads: Vec<P3> = self.level_heads(&cam).into_iter().filter(|h| look.shows(h.level)).flat_map(|h| h.corners).collect();
-        if !heads.is_empty()
-            && let Some((target, w, h)) = extent_of(&cam, || self.fitting_points(look).chain(heads.iter().copied()))
-        {
+        pts.extend(self.level_heads(&cam).into_iter().filter(|h| look.shows(h.level)).flat_map(|h| h.corners));
+        if let Some((target, w, h)) = extent(&cam, &pts) {
             cam.target = target;
             cam.scale = (room(width) / w.max(1000.0)).min(room(height) / h.max(1000.0)).clamp(1e-6, 50.0);
         }
@@ -2826,158 +970,8 @@ impl Scene {
     }
 
     /// Each level's head as `cam` sees it: see [`LevelHead`].
-    /// The elements a selection box between pixels `a` and `b` of the picture through `cam` picks, of those `look` shows: from
-    /// the left (`crossing` false) those wholly inside it, from the right those it touches too. As Revit's, it goes by where
-    /// the model is, not what's in front: what lies behind something else is boxed as well.
-    pub fn in_box(&self, cam: &Camera, a: (f64, f64), b: (f64, f64), crossing: bool, look: &Look) -> Vec<Id> {
-        let (lo, hi) = (P2(a.0.min(b.0), a.1.min(b.1)), P2(a.0.max(b.0), a.1.max(b.1)));
-        let inside = |q: P2| q.0 >= lo.0 && q.0 <= hi.0 && q.1 >= lo.1 && q.1 <= hi.1;
-        let corners = [lo, P2(hi.0, lo.1), hi, P2(lo.0, hi.1)];
-        // Whether triangle `t`, on screen, overlaps the box: a corner of either in the other, or an edge of each across.
-        let touches = |t: &[P2; 3]| {
-            t.iter().any(|q| inside(*q))
-                || corners.iter().any(|c| geom::contains(t, *c))
-                || geom::ring_edges(t).any(|(p, q)| {
-                    geom::ring_edges(&corners).any(|(c, d)| {
-                        geom::line_intersection(p, q, c, d).is_some_and(|x| {
-                            let on = |a: P2, b: P2| geom::dist_to_segment(x, a, b) <= 1e-9 * a.dist(b).max(1.0);
-                            on(p, q) && on(c, d)
-                        })
-                    })
-                })
-        };
-        // Each element: whether all of it is inside, and whether any of it is.
-        let mut seen: BTreeMap<Id, (bool, bool)> = BTreeMap::new();
-        for t in self.tris.iter().filter(|t| look.shows(t.owner) && look.forms_show(t.vis, false) && !crate::link::is_linked(t.owner)) {
-            let on = t.p.map(|p| {
-                let (x, y, _) = cam.project(p);
-                P2(x, y)
-            });
-            if on.iter().any(|q| !(q.0.is_finite() && q.1.is_finite())) {
-                continue;
-            }
-            let e = seen.entry(t.owner).or_insert((true, false));
-            *e = (e.0 && on.iter().all(|q| inside(*q)), e.1 || (crossing && touches(&on)) || on.iter().any(|q| inside(*q)));
-        }
-        // The levels, which are lines and a head over the picture rather than surfaces: by what of them is drawn, as Revit
-        // boxes them, the far edges of each plane and its head.
-        let shown = |id: Id| look.shows(id).then_some((Rgb(0, 0, 0), false));
-        for marks in level_marks(&self.levels, cam, &shown, &self.level_lettering) {
-            let head = marks.head.iter().copied();
-            let ends = marks.lines.iter().filter(|(_, w)| *w == 2).flat_map(|([a, b], _)| [*a, *b]);
-            let on: Vec<P2> = head
-                .chain(ends)
-                .map(|p| {
-                    let (x, y, _) = cam.project(p);
-                    P2(x, y)
-                })
-                .collect();
-            if on.is_empty() || on.iter().any(|q| !(q.0.is_finite() && q.1.is_finite())) {
-                continue;
-            }
-            let all = on.iter().all(|q| inside(*q));
-            let any = on.iter().any(|q| inside(*q)) || (crossing && on.chunks(2).any(|s| s.len() == 2 && touches(&[s[0], s[1], s[1]])));
-            seen.insert(marks.id, (all, any));
-        }
-        seen.into_iter().filter(|(_, (all, any))| if crossing { *any } else { *all }).map(|(id, _)| id).collect()
-    }
-
-    /// The triangle of what `look` shows nearest the camera at pixel `at`, and how near (as `project` says): none where
-    /// nothing is, or only what the section box cuts away.
-    fn hit(&self, cam: &Camera, at: (f64, f64), look: &Look) -> Option<(f64, usize)> {
-        let mut best: Option<(f64, usize)> = None;
-        for (i, t) in self
-            .tris
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| look.shows(t.owner) && look.forms_show(t.vis, false) && !crate::link::is_linked(t.owner))
-        {
-            let [a, b, c] = t.p.map(|p| cam.project(p));
-            let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-            if area.is_nan() || area.abs() <= 1e-12 {
-                continue;
-            }
-            // Its share of each corner at the pixel: all three at least none, it's inside.
-            let wa = ((b.0 - at.0) * (c.1 - at.1) - (b.1 - at.1) * (c.0 - at.0)) / area;
-            let wb = ((c.0 - at.0) * (a.1 - at.1) - (c.1 - at.1) * (a.0 - at.0)) / area;
-            let wc = 1.0 - wa - wb;
-            if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
-                continue;
-            }
-            let z = wa * a.2 + wb * b.2 + wc * c.2;
-            if z.is_finite() && best.is_none_or(|(d, _)| z > d) && kept(look, cam.at_depth(at, z)) {
-                best = Some((z, i));
-            }
-        }
-        best
-    }
-
-    /// The face of the model at pixel `at` through `cam`, of what `look` shows: where on it, which way it faces (toward the
-    /// camera), whose it is, and its triangles: those of the element lying in its plane. As a work plane is set on a surface.
-    pub fn face_at(&self, cam: &Camera, at: (f64, f64), look: &Look) -> Option<Face> {
-        let (z, i) = self.hit(cam, at, look)?;
-        let t = self.tris.get(i)?;
-        let n = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-        let (back, ..) = cam.axes();
-        let normal = if dot(n, back) < 0.0 { mul(n, -1.0) } else { n };
-        let plane = self.planes.get(i).copied();
-        let tris = self.tris.iter().zip(&self.planes).filter(|(o, k)| o.owner == t.owner && Some(**k) == plane).map(|(o, _)| o.p).collect();
-        Some(Face { at: cam.at_depth(at, z), normal, owner: t.owner, tris })
-    }
-
-    /// The corner of what `look` shows nearest pixel `at`, within `reach` pixels, that the camera sees (nothing nearer hides
-    /// it): what a picked point snaps to, as a dimension's ends snap to corners in plan.
-    pub fn corner_near(&self, cam: &Camera, at: (f64, f64), reach: f64, look: &Look) -> Option<P3> {
-        let mut near: Vec<(f64, P3)> = self
-            .tris
-            .iter()
-            .filter(|t| look.shows(t.owner) && look.forms_show(t.vis, false) && !crate::link::is_linked(t.owner))
-            .flat_map(|t| t.p)
-            .filter_map(|p| {
-                let (x, y, _) = cam.project(p);
-                let d = ((x - at.0).powi(2) + (y - at.1).powi(2)).sqrt();
-                (d <= reach).then_some((d, p))
-            })
-            .collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        near.dedup_by(|a, b| sub(a.1, b.1).iter().all(|v| v.abs() < TOL));
-        // Seen where what's in front at its pixel is it, or no nearer than it: to a millimetre, and a little more for
-        // the pixel's slant across a face seen edge on.
-        near.into_iter().take(16).map(|(_, p)| p).find(|p| {
-            let (x, y, z) = cam.project(*p);
-            kept(look, *p) && self.hit(cam, (x, y), look).is_none_or(|(d, _)| d <= z + 1.0 + 2.0 / cam.scale.max(1e-9))
-        })
-    }
-
-    /// The edge of what `look` shows that passes nearest pixel `at`, within `reach` pixels, where the camera sees it: its
-    /// ends, and its point nearest the pixel. What a dimension in a 3D view picks to measure square to.
-    pub fn edge_near(&self, cam: &Camera, at: (f64, f64), reach: f64, look: &Look) -> Option<([P3; 2], P3)> {
-        let mut near: Vec<(f64, [P3; 2], P3)> = self
-            .edges()
-            .iter()
-            .filter(|(i, _)| {
-                self.tris.get(*i).is_some_and(|t| look.forms_show(t.vis, false) && look.shows(t.owner) && !crate::link::is_linked(t.owner))
-            })
-            .filter_map(|&(_, [a, b])| {
-                let [a, b] = cam.in_front(a, b)?;
-                let ((ax, ay, _), (bx, by, _)) = (cam.project(a), cam.project(b));
-                let (dx, dy) = (bx - ax, by - ay);
-                let l = dx * dx + dy * dy;
-                let t = if l > 0.0 { (((at.0 - ax) * dx + (at.1 - ay) * dy) / l).clamp(0.0, 1.0) } else { 0.0 };
-                let d = (ax + dx * t - at.0).hypot(ay + dy * t - at.1);
-                (d.is_finite() && d <= reach).then(|| (d, [a, b], add(a, mul(sub(b, a), t))))
-            })
-            .collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // Seen where its point is: nothing nearer the camera there, as a corner is seen.
-        near.into_iter().take(16).map(|(_, e, p)| (e, p)).find(|(_, p)| {
-            let (x, y, z) = cam.project(*p);
-            kept(look, *p) && self.hit(cam, (x, y), look).is_none_or(|(d, _)| d <= z + 1.0 + 2.0 / cam.scale.max(1e-9))
-        })
-    }
-
     pub fn level_heads(&self, cam: &Camera) -> Vec<LevelHead> {
-        heads(&self.levels, cam, &self.level_lettering)
+        heads(&self.levels, cam)
     }
 
     /// The picture `cam` takes. Elements in `tints` show halfway to their tint, and their edges in it.
@@ -3013,20 +1007,6 @@ impl Scene {
         lights: &dyn Fn(usize) -> Option<[f64; 3]>,
         (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32]),
     ) {
-        self.raster_cancellable::<RASTER_BATCH>((cam, clip, cut), (w, h), keep, front, lights, (depth, hit, lit), &|| false);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn raster_cancellable<const BATCH: usize>(
-        &self,
-        (cam, clip, cut): (&Camera, Option<&Clip>, Option<&Boxed>),
-        (w, h): (usize, usize),
-        keep: impl Fn(&Tri) -> bool,
-        front: Option<&[f32]>,
-        lights: &dyn Fn(usize) -> Option<[f64; 3]>,
-        (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32]),
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) {
         // Project once, then bin in stable triangle order. Each job owns disjoint rows:
         // no locks, atomic depth writes, duplicate framebuffers, or depth-tie races.
         const ROWS: usize = 32;
@@ -3038,122 +1018,93 @@ impl Scene {
             y: (usize, usize),
             corners: Option<[f64; 3]>,
         }
-        let draw = |tris: &[Projected], bins: &[Vec<usize>], (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32])| {
-            if tris.is_empty() || cancelled() {
-                return;
+        let (back, right, up) = cam.axes();
+        let project = |p| {
+            let d = sub(p, cam.target);
+            (f64::from(cam.width) / 2.0 + dot(d, right) * cam.scale, f64::from(cam.height) / 2.0 - dot(d, up) * cam.scale, dot(d, back))
+        };
+        let mut tris = Vec::new();
+        let mut bins = vec![Vec::new(); h.div_ceil(ROWS)];
+        for (i, t) in self.tris.iter().enumerate() {
+            if !keep(t) || cut.is_some_and(|k| k.misses(t)) {
+                continue;
             }
-            let stripe = |band: usize, (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32])| {
-                let first = band * ROWS;
-                let end = (first + ROWS).min(h);
-                for &i in &bins[band] {
-                    if cancelled() {
-                        return;
-                    }
-                    let t = &tris[i];
-                    let [a, b, c] = t.p;
-                    for py in t.y.0.max(first)..=t.y.1.min(end - 1) {
-                        for px in t.x.0..=t.x.1 {
-                            let (x, y) = (px as f64 + 0.5, py as f64 + 0.5);
-                            let wa = ((b.0 - x) * (c.1 - y) - (b.1 - y) * (c.0 - x)) / t.area;
-                            let wb = ((c.0 - x) * (a.1 - y) - (c.1 - y) * (a.0 - x)) / t.area;
-                            let wc = 1.0 - wa - wb;
-                            if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
-                                continue;
-                            }
-                            let z = wa * a.2 + wb * b.2 + wc * c.2;
-                            if clip.is_some_and(|k| {
-                                z > k.near || k.far.is_some_and(|f| z < k.near - f) || x < k.x.0 || x > k.x.1 || y < k.y.0 || y > k.y.1
-                            }) || cut.is_some_and(|k| !k.keeps(x, y, z))
-                            {
-                                continue;
-                            }
-                            let z = z as f32;
-                            let global = py * w + px;
-                            if front.is_some_and(|f| f.get(global).is_some_and(|d| z <= *d)) {
-                                continue;
-                            }
-                            let k = (py - first) * w + px;
-                            if let (Some(d), Some(s)) = (depth.get_mut(k), hit.get_mut(k))
-                                && z > *d
-                            {
-                                (*d, *s) = (z, t.id);
-                                if let (Some([ka, kb, kc]), Some(slot)) = (t.corners, lit.get_mut(k)) {
-                                    *slot = (wa * ka + wb * kb + wc * kc) as f32;
-                                }
+            let [a, b, c] = t.p.map(project);
+            let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+            if area.is_nan() || area.abs() <= 1e-12 {
+                continue;
+            }
+            let (x0, x1) = (a.0.min(b.0).min(c.0), a.0.max(b.0).max(c.0));
+            let (y0, y1) = (a.1.min(b.1).min(c.1), a.1.max(b.1).max(c.1));
+            if !(x1 >= 0.0 && x0 < w as f64 && y1 >= 0.0 && y0 < h as f64) {
+                continue;
+            }
+            let x = (x0.max(0.0) as usize, x1.min(w as f64 - 1.0) as usize);
+            let y = (y0.max(0.0) as usize, y1.min(h as f64 - 1.0) as usize);
+            let n = tris.len();
+            tris.push(Projected { id: i as u32, p: [a, b, c], area, x, y, corners: lights(i) });
+            for bin in bins.iter_mut().take(y.1 / ROWS + 1).skip(y.0 / ROWS) {
+                bin.push(n);
+            }
+        }
+        let stripe = |band: usize, (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32])| {
+            let first = band * ROWS;
+            let end = (first + ROWS).min(h);
+            for &i in &bins[band] {
+                let t = &tris[i];
+                let [a, b, c] = t.p;
+                for py in t.y.0.max(first)..=t.y.1.min(end - 1) {
+                    for px in t.x.0..=t.x.1 {
+                        let (x, y) = (px as f64 + 0.5, py as f64 + 0.5);
+                        let wa = ((b.0 - x) * (c.1 - y) - (b.1 - y) * (c.0 - x)) / t.area;
+                        let wb = ((c.0 - x) * (a.1 - y) - (c.1 - y) * (a.0 - x)) / t.area;
+                        let wc = 1.0 - wa - wb;
+                        if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
+                            continue;
+                        }
+                        let z = wa * a.2 + wb * b.2 + wc * c.2;
+                        if clip.is_some_and(|k| {
+                            z > k.near || k.far.is_some_and(|f| z < k.near - f) || x < k.x.0 || x > k.x.1 || y < k.y.0 || y > k.y.1
+                        }) || cut.is_some_and(|k| !k.keeps(x, y, z))
+                        {
+                            continue;
+                        }
+                        let z = z as f32;
+                        let global = py * w + px;
+                        if front.is_some_and(|f| f.get(global).is_some_and(|d| z <= *d)) {
+                            continue;
+                        }
+                        let k = (py - first) * w + px;
+                        if let (Some(d), Some(s)) = (depth.get_mut(k), hit.get_mut(k))
+                            && z > *d
+                        {
+                            (*d, *s) = (z, t.id);
+                            if let (Some([ka, kb, kc]), Some(slot)) = (t.corners, lit.get_mut(k)) {
+                                *slot = (wa * ka + wb * kb + wc * kc) as f32;
                             }
                         }
                     }
                 }
-            };
-            // A persistent bounded pool; keep CPU capacity for input, autosave and the OS.
-            // If threads cannot be created (including restricted targets), render sequentially.
-            let pool = (w * h >= 256 * 256 && tris.len() >= 128).then(render_pool).flatten();
-            let size = w * ROWS;
-            if let Some(pool) = pool {
-                use rayon::prelude::*;
-                pool.install(|| {
-                    depth
-                        .par_chunks_mut(size)
-                        .zip(hit.par_chunks_mut(size))
-                        .zip(lit.par_chunks_mut(size))
-                        .enumerate()
-                        .for_each(|(i, ((d, h), l))| stripe(i, (d, h, l)))
-                });
-            } else {
-                for (i, ((d, h), l)) in depth.chunks_mut(size).zip(hit.chunks_mut(size)).zip(lit.chunks_mut(size)).enumerate() {
-                    stripe(i, (d, h, l));
-                }
             }
         };
-
-        // Reuse one batch in scene order so depth ties still keep the first triangle.
-        let project = cam.projector();
-        let mut tris = Vec::new();
-        let mut bins = vec![Vec::new(); h.div_ceil(ROWS)];
-        let mut triangles = self.tris.iter().enumerate();
-        loop {
-            let mut full = false;
-            for (i, t) in triangles.by_ref() {
-                if i % 256 == 0 && cancelled() {
-                    return;
-                }
-                if !keep(&t) || cut.is_some_and(|k| k.misses(&t)) {
-                    continue;
-                }
-                // In perspective, what is in front of the eye: a triangle, or the one or two its near part makes.
-                let (parts, count) = project.in_front(&t.p);
-                let lit = lights(i);
-                for part in parts.iter().take(count) {
-                    let [a, b, c] = weighed(&t.p, part).map(|p| project.at(p));
-                    let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-                    if area.is_nan() || area.abs() <= 1e-12 {
-                        continue;
-                    }
-                    let (x0, x1) = (a.0.min(b.0).min(c.0), a.0.max(b.0).max(c.0));
-                    let (y0, y1) = (a.1.min(b.1).min(c.1), a.1.max(b.1).max(c.1));
-                    if !(x1 >= 0.0 && x0 < w as f64 && y1 >= 0.0 && y0 < h as f64) {
-                        continue;
-                    }
-                    let x = (x0.max(0.0) as usize, x1.min(w as f64 - 1.0) as usize);
-                    let y = (y0.max(0.0) as usize, y1.min(h as f64 - 1.0) as usize);
-                    let corners = lit.map(|l| part.map(|w| w[0] * l[0] + w[1] * l[1] + w[2] * l[2]));
-                    let n = tris.len();
-                    tris.push(Projected { id: i as u32, p: [a, b, c], area, x, y, corners });
-                    for bin in bins.iter_mut().take(y.1 / ROWS + 1).skip(y.0 / ROWS) {
-                        bin.push(n);
-                    }
-                }
-                if tris.len() >= BATCH {
-                    full = true;
-                    break;
-                }
+        // A persistent bounded pool; keep CPU capacity for input, autosave and the OS.
+        // If threads cannot be created (including restricted targets), render sequentially.
+        let pool = (w * h >= 256 * 256 && tris.len() >= 128).then(render_pool).flatten();
+        let size = w * ROWS;
+        if let Some(pool) = pool {
+            use rayon::prelude::*;
+            pool.install(|| {
+                depth
+                    .par_chunks_mut(size)
+                    .zip(hit.par_chunks_mut(size))
+                    .zip(lit.par_chunks_mut(size))
+                    .enumerate()
+                    .for_each(|(i, ((d, h), l))| stripe(i, (d, h, l)))
+            });
+        } else {
+            for (i, ((d, h), l)) in depth.chunks_mut(size).zip(hit.chunks_mut(size)).zip(lit.chunks_mut(size)).enumerate() {
+                stripe(i, (d, h, l));
             }
-            draw(&tris, &bins, (depth, hit, lit));
-            if !full || cancelled() {
-                return;
-            }
-            tris.clear();
-            bins.iter_mut().for_each(Vec::clear);
         }
     }
 
@@ -3168,7 +1119,7 @@ impl Scene {
         (depth, hit, lit): (&mut [f32], &mut [u32], &mut [f32]),
     ) {
         for (i, t) in self.tris.iter().enumerate() {
-            if !keep(&t) || cut.is_some_and(|k| k.misses(&t)) {
+            if !keep(t) || cut.is_some_and(|k| k.misses(t)) {
                 continue;
             }
             let [a, b, c] = t.p.map(|p| cam.project(p));
@@ -3221,71 +1172,33 @@ impl Scene {
     /// The edges of the model's surfaces: where two meet at an angle (not in one plane, nor one curve) and where one ends,
     /// each as the triangle it is an edge of and its ends, in the order of their triangles.
     fn edges(&self) -> &[(usize, [P3; 2])] {
-        self.edges_cancellable(&|| false).unwrap_or_default()
-    }
-
-    /// [`edges`](Self::edges), abandoned for a superseded view: none then, and nothing kept, so the next to ask finds them.
-    pub(crate) fn edges_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Option<&[(usize, [P3; 2])]> {
-        if let Some(edges) = self.edges.get() {
-            return Some(edges);
-        }
-        if cancelled() {
-            return None;
-        }
-        // Each triangle's sides by their corners to a micron, as `facets` names them, sorted: a side's triangles lie together, in
-        // the triangles' order. A list and not a map, which on a large model is most of a wireframe's wait and many times the room.
-        let corner = |t: &Tri, k: usize| t.p.get(k % 3).copied().unwrap_or_default();
-        let q = |p: P3| p.map(|x| (x * 1e3).round() as i64);
-        let mut sides: Vec<([i64; 3], [i64; 3], usize)> = Vec::with_capacity(self.tris.len().saturating_mul(3));
-        for (i, t) in self.tris.iter().enumerate() {
-            if i % 8192 == 0 && cancelled() {
-                return None;
-            }
-            for k in 0..3 {
-                let (qa, qb) = (q(corner(&t, k)), q(corner(&t, k + 1)));
-                if qa != qb {
-                    sides.push((qa.min(qb), qa.max(qb), i * 3 + k));
+        self.edges.get_or_init(|| {
+            // Each edge by its corners to a micron, as `facets` names them: the triangles on it, and where on each.
+            let corner = |t: &Tri, k: usize| t.p.get(k % 3).copied().unwrap_or_default();
+            let q = |p: P3| p.map(|x| (x * 1e3).round() as i64);
+            type Corner = [i64; 3];
+            let mut on: HashMap<(Corner, Corner), Vec<(usize, usize)>> = HashMap::new();
+            for (i, t) in self.tris.iter().enumerate() {
+                for k in 0..3 {
+                    let (qa, qb) = (q(corner(t, k)), q(corner(t, k + 1)));
+                    if qa != qb {
+                        on.entry((qa.min(qb), qa.max(qb))).or_default().push((i, k));
+                    }
                 }
             }
-        }
-        if cancelled() {
-            return None;
-        }
-        let pool = (sides.len() >= 1 << 16).then(render_pool).flatten();
-        match pool {
-            Some(pool) => {
-                use rayon::prelude::*;
-                pool.install(|| sides.par_sort_unstable());
-            }
-            None => sides.sort_unstable(),
-        }
-        if cancelled() {
-            return None;
-        }
-        let plane = |side: usize| self.planes.get(side / 3).copied();
-        let mut edges: Vec<(usize, [P3; 2])> = sides
-            .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
-            .filter(|on| !matches!(on, [x, y] if plane(x.2) == plane(y.2)))
-            .filter_map(|on| {
-                let (i, k) = (on.first()?.2 / 3, on.first()?.2 % 3);
-                let t = self.tris.get(i)?;
-                Some((i, [corner(&t, k), corner(&t, k + 1)]))
-            })
-            .collect();
-        drop(sides);
-        if cancelled() {
-            return None;
-        }
-        let order =
-            |x: &(usize, [P3; 2]), y: &(usize, [P3; 2])| x.0.cmp(&y.0).then(x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal));
-        match pool {
-            Some(pool) => {
-                use rayon::prelude::*;
-                pool.install(|| edges.par_sort_by(order));
-            }
-            None => edges.sort_by(order),
-        }
-        Some(self.edges.get_or_init(|| edges))
+            let plane = |i: usize| self.planes.get(i).copied();
+            let mut edges: Vec<(usize, [P3; 2])> = on
+                .into_values()
+                .filter(|on| !matches!(on.as_slice(), [(x, _), (y, _)] if plane(*x) == plane(*y)))
+                .filter_map(|on| {
+                    let &(i, k) = on.first()?;
+                    let t = self.tris.get(i)?;
+                    Some((i, [corner(t, k), corner(t, k + 1)]))
+                })
+                .collect();
+            edges.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal)));
+            edges
+        })
     }
 
     /// The picture `cam` takes in wireframe: paper, and every edge of what `look` shows, in the colour it gives them (a
@@ -3297,18 +1210,20 @@ impl Scene {
         let mut hit = vec![u32::MAX; w * h];
         for tinted in [false, true] {
             for &(i, [a, b]) in self.edges() {
-                let Some(owner) = self
-                    .tris
-                    .get(i)
-                    .filter(|t| look.forms_show(t.vis, false))
-                    .map(|t| t.owner)
-                    .filter(|o| look.shows(*o) && tints.contains_key(o) == tinted)
-                else {
+                let Some(owner) = self.tris.get(i).map(|t| t.owner).filter(|o| look.shows(*o) && tints.contains_key(o) == tinted) else {
                     continue;
                 };
                 let Rgb(r, g, bl) = tints.get(&owner).copied().unwrap_or_else(|| look.edge(owner, EDGE));
-                let Some((p, q)) = wire_line(cam, look.section_box(), [a, b], (w, h)) else { continue };
-                for (x, y) in wire_pixels(p, q) {
+                let Some([a, b]) = look.section_box().map_or(Some([a, b]), |bx| within(a, b, bx)) else { continue };
+                let (pa, pb) = (cam.project(a), cam.project(b));
+                if ![pa.0, pa.1, pb.0, pb.1].iter().all(|x| x.is_finite()) {
+                    continue;
+                }
+                let Some((p, q)) = clip(P2(pa.0, pa.1), P2(pb.0, pb.1), P2(0.0, 0.0), P2(w as f64, h as f64)) else { continue };
+                let steps = (p.dist(q).ceil() as usize).max(1);
+                for k in 0..=steps {
+                    let t = k as f64 / steps as f64;
+                    let (x, y) = ((p.0 + (q.0 - p.0) * t).floor() as i64, (p.1 + (q.1 - p.1) * t).floor() as i64);
                     for (dx, dy) in (-2..=2).flat_map(|dx| (-2..=2).map(move |dy| (dx, dy))) {
                         let (px, py) = (x + dx, y + dy);
                         if (0..w as i64).contains(&px) && (0..h as i64).contains(&py) {
@@ -3330,12 +1245,9 @@ impl Scene {
             width: w as u32,
             height: h as u32,
             rgba,
-            hit: Arc::new(hit),
-            depth: Arc::new(Vec::new()),
-            owners: Arc::new(self.tris.iter().map(|t| t.owner).collect()),
+            hit,
+            owners: self.tris.iter().map(|t| t.owner).collect(),
             faces: Arc::clone(&self.faces),
-            opaque_hit: None,
-            section_paint: None,
         }
     }
 
@@ -3356,6 +1268,8 @@ impl Scene {
         }
         let mut dots = vec![PAPER; w * h];
         let step = every(kept.iter().map(|(_, s)| s.points.len()).sum());
+        let grey = Rgb(crate::cloud::GREY, crate::cloud::GREY, crate::cloud::GREY);
+        let half = DOT as f64 / 2.0;
         for (n, scan) in kept {
             let slot = (self.tris.len() + n) as u32;
             for (i, p) in scan.points.iter().enumerate().step_by(step) {
@@ -3369,9 +1283,14 @@ impl Scene {
                 }) {
                     continue;
                 }
-                let Some((x0, y0)) = dot_at((x, y, z), (w, h)) else { continue };
-                let colour = scan.colour(i, plain, look);
+                let (x0, y0) = ((x - half).round(), (y - half).round());
+                if !(x0 > -(DOT as f64) && y0 > -(DOT as f64) && x0 < w as f64 && y0 < h as f64 && z.is_finite()) {
+                    continue;
+                }
+                let base = scan.colours.as_ref().and_then(|c| c.get(i)).map_or(grey, |c| Rgb(c[0], c[1], c[2]));
+                let colour = if plain { base } else { look.surface(scan.owner, base) };
                 let z = z as f32;
+                let (x0, y0) = (x0 as i64, y0 as i64);
                 for py in y0.max(0)..(y0 + DOT as i64).min(h as i64) {
                     for px in x0.max(0)..(x0 + DOT as i64).min(w as i64) {
                         let k = py as usize * w + px as usize;
@@ -3388,20 +1307,6 @@ impl Scene {
     }
 
     fn picture(&self, cam: &Camera, clip: Option<&Clip>, tints: &[(Id, Rgb)], look: &Look) -> Image {
-        self.picture_cancellable(cam, clip, tints, look, &|| false)
-    }
-
-    pub(crate) fn picture_cancellable(
-        &self,
-        cam: &Camera,
-        clip: Option<&Clip>,
-        tints: &[(Id, Rgb)],
-        look: &Look,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Image {
-        if cancelled() {
-            return Image::empty();
-        }
         // A section's picture is hidden line, whatever the view says.
         let style = if clip.is_some() { VisualStyle::HiddenLine } else { look.style() };
         if style == VisualStyle::Wireframe {
@@ -3411,9 +1316,6 @@ impl Scene {
         let plain = look.is_plain();
         let (w, h) = (cam.width.clamp(1, MAX_SIDE) as usize, cam.height.clamp(1, MAX_SIDE) as usize);
         let (back, right, up) = cam.axes();
-        // The side of a face the camera sees: in perspective, the side the eye is on.
-        let eye = cam.eye();
-        let toward = |p: P3| eye.map_or(back, |e| sub(e, p));
         // Lit from over the viewer's left shoulder; a face turned away from the light keeps 62%.
         let light = unit(add(add(mul(right, -0.35), mul(up, 0.55)), mul(back, 0.75)));
         let lit = |n: P3| 0.62 + 0.38 * dot(n, light).max(0.0);
@@ -3425,19 +1327,17 @@ impl Scene {
         let colour = |t: &Tri| if plain { t.color } else { look.surface(t.owner, t.color) };
         // A curve's corners are lit by their own normals, and its pixels take the blend of the three;
         // the faces of a section are paper.
-        let smooth: &[Option<Arc<[P3; 3]>>] = if flat { &[] } else { &self.smooth };
+        let smooth: &[Option<Box<[P3; 3]>>] = if flat { &[] } else { &self.smooth };
         // How lit each corner of a curve is: its normals turned to the viewer as its face is.
         let corner_light = |i: usize| {
             let (t, n) = (self.tris.get(i)?, smooth.get(i)?.as_deref()?);
             let face = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-            Some(n.map(|n| lit(if dot(face, toward(t.p[0])) < 0.0 { mul(n, -1.0) } else { n })))
+            Some(n.map(|n| lit(if dot(face, back) < 0.0 { mul(n, -1.0) } else { n })))
         };
         // What the view sees through is drawn over what lies behind it, after the opaque surfaces: the
         // nearest of them at each pixel, where nothing opaque is nearer. (Not in a section's hidden line.)
-        let see_through = |t: &Tri| !flat && t.alpha(look) > 0;
-        let shown = |t: &Tri| {
-            ((plain || look.shows(t.owner)) && look.forms_show(t.vis, false)) && !(clip.is_some() && self.masses.contains(&t.owner))
-        };
+        let see_through = |t: &Tri| !flat && !plain && look.transparency(t.owner) > 0;
+        let shown = |t: &Tri| (plain || look.shows(t.owner)) && !(clip.is_some() && self.masses.contains(&t.owner));
         let mut depth = vec![f32::NEG_INFINITY; w * h];
         let mut hit = vec![u32::MAX; w * h];
         let mut curve_lit = vec![0.0; w * h];
@@ -3445,33 +1345,13 @@ impl Scene {
         // A 3D view's section box keeps what lies inside it; a section has its own clip.
         let cut = look.section_box().filter(|_| clip.is_none()).map(|b| Boxed::new(cam, b));
         let cut = cut.as_ref();
-        self.raster_cancellable::<RASTER_BATCH>(
-            (cam, clip, cut),
-            (w, h),
-            opaque,
-            None,
-            &corner_light,
-            (&mut depth, &mut hit, &mut curve_lit),
-            cancelled,
-        );
-        if cancelled() {
-            return Image::empty();
-        }
-        // The view's edges, silhouettes and ambient shadows, from the opaque surfaces' depths before a scan's dots are in them;
-        // a section's picture draws as ever. Hidden Line draws its edges whatever the view says.
-        let display = if clip.is_some() { DisplayOptions::default() } else { look.display() };
-        let shadows = display.ambient_shadows.then(|| ambient(&depth, (w, h), cam));
-        let outlined = (display.silhouette > 0).then(|| {
-            let plane = |k: usize| hit.get(k).and_then(|t| self.planes.get(*t as usize)).copied();
-            outlines(&depth, &plane, (w, h), cam, display.silhouette.min(MAX_SILHOUETTE))
-        });
-        let edges = display.edges || flat;
+        self.raster((cam, clip, cut), (w, h), opaque, None, &corner_light, (&mut depth, &mut hit, &mut curve_lit));
         // The scans' points, each a dot in its colour where nothing opaque is nearer; in a section's picture, those between its
         // line and its far clip. A pixel a point shows holds its scan's slot, after the triangles', and the point's colour.
         let first = self.tris.len();
         let dots = self.dots((cam, clip, cut), (w, h), |s| plain || look.shows(s.owner), plain, look, (&mut depth, &mut hit));
         // Only a picture with something in it to see through needs the second pass, and its buffers.
-        let through_any = self.tris.par_any_unplaced(|t| shown(&t) && see_through(&t));
+        let through_any = !plain && self.tris.iter().any(|t| shown(t) && see_through(t));
         let (mut seen, mut seen_lit, mut near) = (Vec::new(), Vec::new(), Vec::new());
         if through_any {
             near = vec![f32::NEG_INFINITY; w * h];
@@ -3480,11 +1360,15 @@ impl Scene {
             self.raster((cam, clip, cut), (w, h), clear, Some(&depth), &corner_light, (&mut near, &mut seen, &mut seen_lit));
         }
         // How lit each triangle is, as its face turns to the light; and its flat colour, which a section's is the paper's.
-        let light: Vec<f64> = self.tris.par_map(|_, t| {
-            let n = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-            lit(if dot(n, toward(t.p[0])) < 0.0 { mul(n, -1.0) } else { n })
-        });
-        let shade: Vec<Rgb> = self.tris.par_map_unplaced(|i, t| if flat { PAPER } else { paint(colour(&t), light[i]) });
+        let light: Vec<f64> = self
+            .tris
+            .iter()
+            .map(|t| {
+                let n = unit(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
+                lit(if dot(n, back) < 0.0 { mul(n, -1.0) } else { n })
+            })
+            .collect();
+        let shade: Vec<Rgb> = self.tris.iter().zip(&light).map(|(t, l)| if flat { PAPER } else { paint(colour(t), *l) }).collect();
         // A textured triangle's colour at pixel `k`, where its surface lies `z` toward the camera: the texture at that point of
         // its plane, for a pixel's width of it. None for any other, or where the view colours it its own way, or in a section.
         let texturing = !flat && self.skins.iter().any(Option::is_some);
@@ -3494,14 +1378,14 @@ impl Scene {
                 return None;
             }
             let tri = self.tris.get(t)?;
-            let sampler = self.skins.get(tri.texture() as usize)?.as_ref()?;
-            if !plain && colour(&tri) != tri.color {
+            let sampler = self.skins.get(tri.tex as usize)?.as_ref()?;
+            if !plain && colour(tri) != tri.color {
                 return None;
             }
-            let [across, up] = basis(&tri);
+            let [across, up] = (*self.bases.get(t)?).as_ref()?;
             let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
-            let at = cam.point_at((x, y), f64::from(z));
-            Some(sampler.at(dot(at, across), dot(at, up), foot))
+            let at = add(cam.unproject((x, y)), mul(back, f64::from(z)));
+            Some(sampler.at(dot(at, *across), dot(at, *up), foot))
         };
         // What triangle `t` shows at pixel `k`, whose surface is `depths` there: a curve's, the blend of its corners' lighting; a
         // flat face's, its own shade; a texture's colour lit as the face is.
@@ -3512,7 +1396,7 @@ impl Scene {
             Some(match (skin, corners) {
                 (Some(c), Some(l)) => paint(c, f64::from(*l)),
                 (Some(c), None) => paint(c, *light.get(t)?),
-                (None, Some(l)) => paint(colour(&tri), f64::from(*l)),
+                (None, Some(l)) => paint(colour(tri), f64::from(*l)),
                 (None, None) => *shade.get(t)?,
             })
         };
@@ -3525,31 +1409,28 @@ impl Scene {
             let scan = self.scans.get((*hit.get(k)? as usize).checked_sub(first)?)?;
             Some((scan.owner, *dots.get(k)?))
         };
-        let pixel = |k: usize, tints: &BTreeMap<Id, Rgb>| {
+        let pixel = |k: usize| {
+            let (px, py) = (k % w, k / w);
+            let here = plane(k);
             // A surface's edge is where it meets another surface or nothing; a point is not one.
-            let outline = outlined.as_ref().is_some_and(|o| o.get(k) == Some(&true));
-            let edge = dot(k).is_none() && (outline || (edges && edge_at(k, (w, h), &plane, &|n| dot(n).is_some())));
-            let owner_at = |k: usize| tri(k).and_then(|t| self.tris.owner(t));
+            let differs = |n: usize| dot(n).is_none() && plane(n) != here;
+            let edge = dot(k).is_none() && ((px + 1 < w && differs(k + 1)) || (py + 1 < h && differs(k + w)));
+            let owner_at = |k: usize| tri(k).and_then(|t| self.tris.get(t)).map(|t| t.owner);
             let tint = owner_at(k).and_then(|o| tints.get(&o));
             // An edge is drawn in the colour the view gives the edges of what it bounds.
             let edge_of = || [k, k + 1, k + w].into_iter().find_map(owner_at).map_or(EDGE, |o| look.edge(o, EDGE));
             let c = match (edge, dot(k), tri(k).and_then(|t| shaded(t, k, &curve_lit, &depth))) {
                 (_, Some((owner, c)), _) => tints.get(&owner).map_or(c, |t| mix(c, *t)),
                 (true, ..) => tint.copied().unwrap_or_else(edge_of),
-                (false, _, Some(s)) => {
-                    let s = shadows.as_ref().and_then(|v| v.get(k)).map_or(s, |l| paint(s, f64::from(*l)));
-                    tint.map_or(s, |c| mix(s, *c))
-                }
+                (false, _, Some(s)) => tint.map_or(s, |c| mix(s, *c)),
                 (false, _, None) => PAPER,
             };
             // Over it, the nearest surface seen through, as much of it as the view lets show (and a
             // tinted one always a little, or selecting it would show nothing).
-            let c = match through(k)
-                .and_then(|t| Some((shaded(t, k, &seen_lit, &near)?, self.tris.get(t)?.owner, self.tris.get(t)?.alpha(look))))
-            {
-                Some((s, owner, alpha)) => {
+            let c = match through(k).and_then(|t| Some((shaded(t, k, &seen_lit, &near)?, self.tris.get(t)?.owner))) {
+                Some((s, owner)) => {
                     let tint = tints.get(&owner);
-                    let weight = 1.0 - f64::from(alpha) / 100.0;
+                    let weight = 1.0 - f64::from(look.transparency(owner)) / 100.0;
                     blend(c, tint.map_or(s, |c| mix(s, *c)), if tint.is_some() { weight.max(0.35) } else { weight })
                 }
                 None => c,
@@ -3558,11 +1439,8 @@ impl Scene {
         };
         let mut rgba = vec![0; w * h * 4];
         let fill = |offset: usize, bytes: &mut [u8]| {
-            if cancelled() {
-                return;
-            }
             for (i, out) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                out.copy_from_slice(&pixel(offset + i, &tints));
+                out.copy_from_slice(&pixel(offset + i));
             }
         };
         if let Some(pool) = (w * h >= 256 * 256).then(render_pool).flatten() {
@@ -3573,38 +1451,29 @@ impl Scene {
             fill(0, &mut rgba);
         }
 
-        // Sections are opaque hidden-line pictures, including glass. Retain only their
-        // untinted paint and edge mask; picking already retains ownership. No scene is held.
-        let section_paint = clip.map(|_| {
-            let base = if tints.is_empty() {
-                rgba.clone()
-            } else {
-                let empty = BTreeMap::new();
-                (0..w * h).flat_map(|k| pixel(k, &empty)).collect()
-            };
-            let edges = (0..w * h).map(|k| dot(k).is_none() && edge_at(k, (w, h), &plane, &|n| dot(n).is_some())).collect();
-            SectionPaint { base, edges }
-        });
-
         // What a pixel shows, for picking: a surface seen through is the one in front.
-        let opaque_hit = through_any.then(|| {
-            for (front, back) in seen.iter_mut().zip(&hit) {
-                if *front == u32::MAX {
-                    *front = *back;
-                }
-            }
-            Arc::new(std::mem::replace(&mut hit, seen))
-        });
+        if through_any {
+            hit = hit.iter().zip(&seen).map(|(h, s)| if *s == u32::MAX { *h } else { *s }).collect();
+        }
         let mut owners: Vec<Id> = self.tris.iter().map(|t| t.owner).chain(self.scans.iter().map(|s| s.owner)).collect();
         // Over it, each level's plane outlined where nothing nearer hides it (not in a section's picture,
         // which draws its own), picked as the level.
         // Unselected, the two edges nearer the camera are left out, as in Revit; selected, all four.
         // Its head goes past the far edges' right end: its name lettered, all of it picking the level.
         if clip.is_none() {
+            let slack = 1.5 / cam.scale.max(1e-9);
             let color = |id: Id| (plain || look.shows(id)).then(|| tints.get(&id).map_or((look.edge(id, DATUM), false), |c| (*c, true)));
             // A section box leaves out a level whose plane is above or below it, and cuts the rest to its sides.
-            let levels = cut.map_or_else(|| self.levels.clone(), |k| levels_in(&self.levels, (k.lo, k.hi)));
-            for marks in level_marks(&levels, cam, &color, &self.level_lettering) {
+            let levels: Vec<(Id, String, [P3; 4])> = match cut {
+                Some(k) => self
+                    .levels
+                    .iter()
+                    .filter(|(.., c)| (k.lo[2]..=k.hi[2]).contains(&c[0][2]))
+                    .map(|(id, name, c)| (*id, name.clone(), c.map(|p| [p[0].clamp(k.lo[0], k.hi[0]), p[1].clamp(k.lo[1], k.hi[1]), p[2]])))
+                    .collect(),
+                None => self.levels.clone(),
+            };
+            for marks in level_marks(&levels, cam, &color) {
                 let (c, slot) = (marks.color, owners.len() as u32);
                 owners.push(marks.id);
                 let mut paint = |k: usize| {
@@ -3614,22 +1483,18 @@ impl Scene {
                     }
                 };
                 for ([a, b], wide) in &marks.lines {
-                    outline((cam.project(*a), cam.project(*b)), (w, h), *wide, &|z| cam.slack(1.5, z), &depth, &mut paint);
+                    outline((cam.project(*a), cam.project(*b)), (w, h), *wide, slack, &depth, &mut paint);
                 }
-                // The rest of the head picks the level too, unpainted: where all of it is in front of the eye.
+                // The rest of the head picks the level too, unpainted.
                 let ring: Vec<P2> = marks.head.iter().map(|p| cam.project(*p)).map(|(x, y, _)| P2(x, y)).collect();
-                if !ring.iter().all(|q| q.0.is_finite() && q.1.is_finite()) {
-                    continue;
-                }
                 let z = marks.head.iter().map(|p| cam.project(*p).2).sum::<f64>() / 4.0;
-                let slack = cam.slack(1.5, z);
                 let (lo, hi) = ring.iter().fold((P2(f64::MAX, f64::MAX), P2(f64::MIN, f64::MIN)), |(lo, hi), q| {
                     (P2(lo.0.min(q.0), lo.1.min(q.1)), P2(hi.0.max(q.0), hi.1.max(q.1)))
                 });
                 let (x0, x1) = (lo.0.max(0.0).floor() as usize, hi.0.min(w as f64 - 1.0).max(0.0) as usize);
                 let (y0, y1) = (lo.1.max(0.0).floor() as usize, hi.1.min(h as f64 - 1.0).max(0.0) as usize);
-                for py in y0..=y1.min(y0.saturating_add(4 * MAX_SIDE as usize)) {
-                    for px in x0..=x1.min(x0.saturating_add(4 * MAX_SIDE as usize)) {
+                for py in y0..=y1.min(y0 + 4 * MAX_SIDE as usize) {
+                    for px in x0..=x1.min(x0 + 4 * MAX_SIDE as usize) {
                         let k = py * w + px;
                         if geom::contains(&ring, P2(px as f64 + 0.5, py as f64 + 0.5))
                             && depth.get(k).is_some_and(|d| f64::from(*d) <= z + slack)
@@ -3641,49 +1506,12 @@ impl Scene {
                 }
             }
         }
-        Image {
-            width: w as u32,
-            height: h as u32,
-            rgba,
-            hit: Arc::new(hit),
-            depth: Arc::new(depth),
-            owners: Arc::new(owners),
-            faces: Arc::clone(&self.faces),
-            opaque_hit,
-            section_paint: section_paint.map(Arc::new),
-        }
+        Image { width: w as u32, height: h as u32, rgba, hit, owners, faces: Arc::clone(&self.faces) }
     }
-}
-
-struct LevelLettering {
-    width: f32,
-    lines: Vec<Vec<(f32, f32)>>,
-}
-
-fn level_lettering(m: &Model, levels: &[(Id, String, [P3; 4])]) -> HashMap<Id, LevelLettering> {
-    if !m.spds_enabled() {
-        return HashMap::new();
-    }
-    let mut ty = m.spds_lettering();
-    ty.size = f64::from(HEAD_TEXT);
-    levels
-        .iter()
-        .map(|(id, name, _)| {
-            let layout = crate::text::layout(&ty, name, &crate::text::styles(&ty, name, false, &[]));
-            let drawn = layout.drawn();
-            let mut lines = crate::font::Letters::Rings(drawn.fill.into_iter().flatten().collect()).lines();
-            lines.extend(drawn.strokes.into_iter().map(|(line, _)| line));
-            for (x, y) in lines.iter_mut().flatten() {
-                *x += HEAD_PAD;
-                *y += HEAD_PAD;
-            }
-            (*id, LevelLettering { width: layout.width as f32, lines })
-        })
-        .collect()
 }
 
 /// Each of `levels`' heads as `cam` sees it: see [`LevelHead`].
-fn heads(levels: &[(Id, String, [P3; 4])], cam: &Camera, lettering: &HashMap<Id, LevelLettering>) -> Vec<LevelHead> {
+fn heads(levels: &[(Id, String, [P3; 4])], cam: &Camera) -> Vec<LevelHead> {
     let px = 1.0 / cam.scale.max(1e-9);
     levels
         .iter()
@@ -3693,8 +1521,7 @@ fn heads(levels: &[(Id, String, [P3; 4])], cam: &Camera, lettering: &HashMap<Id,
             // The far edges' outer ends: the one further right.
             let end = if cam.project(sides[0]).0 >= cam.project(sides[1]).0 { sides[0] } else { sides[1] };
             let d = unit(sub(end, far));
-            let width = lettering.get(id).map_or_else(|| crate::font::width(name, HEAD_TEXT), |l| l.width);
-            let (w, h) = (f64::from(width + 2.0 * HEAD_PAD) * px, f64::from(HEAD_TEXT + 2.0 * HEAD_PAD) * px);
+            let (w, h) = (f64::from(crate::font::width(name, HEAD_TEXT) + 2.0 * HEAD_PAD) * px, f64::from(HEAD_TEXT + 2.0 * HEAD_PAD) * px);
             let foot = add(end, mul(d, 2.0 * f64::from(HEAD_PAD) * px));
             let up = [0.0, 0.0, h];
             let corners = [foot, add(foot, mul(d, w)), add(add(foot, mul(d, w)), up), add(foot, up)];
@@ -3715,42 +1542,25 @@ pub struct LevelMarks {
 /// The marks of each of `levels` that `color` gives a colour (and whether it is selected: all four edges, not the far two).
 /// Unselected, the two edges nearer the camera are left out, as in Revit. The head goes past the far edges' right end:
 /// its name lettered.
-fn level_marks(
-    levels: &[(Id, String, [P3; 4])],
-    cam: &Camera,
-    color: &dyn Fn(Id) -> Option<(Rgb, bool)>,
-    lettering: &HashMap<Id, LevelLettering>,
-) -> Vec<LevelMarks> {
+fn level_marks(levels: &[(Id, String, [P3; 4])], cam: &Camera, color: &dyn Fn(Id) -> Option<(Rgb, bool)>) -> Vec<LevelMarks> {
     let mut marks = Vec::new();
-    for ((id, _, corners), head) in levels.iter().zip(heads(levels, cam, lettering)) {
+    for ((id, _, corners), head) in levels.iter().zip(heads(levels, cam)) {
         let Some((color, selected)) = color(*id) else { continue };
         let near = nearest(cam, corners);
         let mut lines = Vec::new();
         for (i, (a, b)) in corners.iter().zip(corners.iter().cycle().skip(1)).enumerate() {
-            if (selected || (i != near && (i + 1) % 4 != near))
-                && let Some(seen) = cam.in_front(*a, *b)
-            {
-                lines.push((seen, 2));
+            if selected || (i != near && (i + 1) % 4 != near) {
+                lines.push(([*a, *b], 2));
             }
         }
         let [foot, along, ..] = head.corners;
         let (d, px) = (unit(sub(along, foot)), 1.0 / cam.scale.max(1e-9));
         let height = f64::from(HEAD_TEXT + 2.0 * HEAD_PAD);
         let to3 = |(x, y): (f32, f32)| add(add(foot, mul(d, f64::from(x) * px)), [0.0, 0.0, (height - f64::from(y)) * px]);
-        let default_lines;
-        let strokes = match lettering.get(id) {
-            Some(l) => &l.lines,
-            None => {
-                default_lines = crate::font::letters(&head.name, HEAD_PAD, HEAD_PAD + HEAD_TEXT, HEAD_TEXT).lines();
-                &default_lines
-            }
-        };
-        for stroke in strokes {
+        for stroke in crate::font::letters(&head.name, HEAD_PAD, HEAD_PAD + HEAD_TEXT, HEAD_TEXT).lines() {
             for seg in stroke.windows(2) {
-                if let [a, b] = seg
-                    && let Some(seen) = cam.in_front(to3(*a), to3(*b))
-                {
-                    lines.push((seen, 1));
+                if let [a, b] = seg {
+                    lines.push(([to3(*a), to3(*b)], 1));
                 }
             }
         }
@@ -3765,12 +1575,12 @@ fn nearest(cam: &Camera, corners: &[P3; 4]) -> usize {
 }
 
 /// The pixels of a `w` x `h` picture a line from `a` to `b` (each a pixel and its nearness)
-/// covers, `wide` (1 or 2) px wide, where nothing in `depth` lies more than `slack` gives (for its nearness) nearer: each to `paint`.
+/// covers, `wide` (1 or 2) px wide, where nothing in `depth` lies more than `slack` mm nearer: each to `paint`.
 fn outline(
     (a, b): ((f64, f64, f64), (f64, f64, f64)),
     (w, h): (usize, usize),
     wide: u8,
-    slack: &dyn Fn(f64) -> f64,
+    slack: f64,
     depth: &[f32],
     mut paint: impl FnMut(usize),
 ) {
@@ -3789,7 +1599,7 @@ fn outline(
                 continue;
             }
             let k = py as usize * w + px as usize;
-            if depth.get(k).is_some_and(|d| f64::from(*d) <= z + slack(z)) {
+            if depth.get(k).is_some_and(|d| f64::from(*d) <= z + slack) {
                 paint(k);
             }
         }
@@ -3807,9 +1617,8 @@ pub struct Clip {
     pub y: (f64, f64),
 }
 
-/// A 3D view's section box as `cam` sees it: what of a pixel's depth, or of the model, it keeps. In a parallel view, the
-/// model point a pixel shows at a depth is the same sum for every pixel; in perspective, that sum gives the point on the plane
-/// through the target, and the point is along the line from the eye through it.
+/// A 3D view's section box as `cam` sees it: what of a pixel's depth, or of the model, it keeps. The view is square on, so the
+/// model point a pixel shows at a depth is the same sum for every pixel.
 pub(crate) struct Boxed {
     lo: P3,
     hi: P3,
@@ -3818,8 +1627,6 @@ pub(crate) struct Boxed {
     dx: P3,
     dy: P3,
     dz: P3,
-    /// In perspective, the eye and how far it is from the target.
-    eye: Option<(P3, f64)>,
 }
 
 impl Boxed {
@@ -3828,7 +1635,7 @@ impl Boxed {
         let k = 1.0 / cam.scale.max(1e-12);
         let (w, h) = (f64::from(cam.width) / 2.0, f64::from(cam.height) / 2.0);
         let o = add(cam.target, sub(mul(up, h * k), mul(right, w * k)));
-        Boxed { lo, hi, o, dx: mul(right, k), dy: mul(up, -k), dz: back, eye: cam.eye().zip(cam.eye_distance()) }
+        Boxed { lo, hi, o, dx: mul(right, k), dy: mul(up, -k), dz: back }
     }
 
     /// Whether model point `p` lies in the box.
@@ -3838,33 +1645,13 @@ impl Boxed {
 
     /// Whether what pixel `(x, y)` shows at depth `z` lies in the box.
     fn keeps(&self, x: f64, y: f64, z: f64) -> bool {
-        match self.eye {
-            None => self.holds(std::array::from_fn(|i| self.o[i] + self.dx[i] * x + self.dy[i] * y + self.dz[i] * z)),
-            Some((eye, d)) => {
-                let k = d / (z + d);
-                self.holds(std::array::from_fn(|i| eye[i] + (self.o[i] + self.dx[i] * x + self.dy[i] * y - eye[i]) * k))
-            }
-        }
+        self.holds(std::array::from_fn(|i| self.o[i] + self.dx[i] * x + self.dy[i] * y + self.dz[i] * z))
     }
 
     /// Whether triangle `t` lies wholly outside one of the box's planes, so none of it is kept.
     fn misses(&self, t: &Tri) -> bool {
-        self.misses_corners(&t.p)
+        (0..3).any(|i| t.p.iter().all(|p| p[i] < self.lo[i]) || t.p.iter().all(|p| p[i] > self.hi[i]))
     }
-
-    /// Whether the triangle with these corners lies wholly outside one of the box's planes.
-    fn misses_corners(&self, corners: &[P3; 3]) -> bool {
-        (0..3).any(|i| corners.iter().all(|p| p[i] < self.lo[i]) || corners.iter().all(|p| p[i] > self.hi[i]))
-    }
-}
-
-/// What a section box from `lo` to `hi` keeps of `levels`: those whose plane lies within its height, cut to its sides.
-fn levels_in(levels: &[(Id, String, [P3; 4])], (lo, hi): (P3, P3)) -> Vec<(Id, String, [P3; 4])> {
-    levels
-        .iter()
-        .filter(|(.., c)| (lo[2]..=hi[2]).contains(&c[0][2]))
-        .map(|(id, name, c)| (*id, name.clone(), c.map(|p| [p[0].clamp(lo[0], hi[0]), p[1].clamp(lo[1], hi[1]), p[2]])))
-        .collect()
 }
 
 /// The middle of each face of section box `(lo, hi)`, where its grips are: west, east, south, north, bottom and top.
@@ -3898,28 +1685,6 @@ pub fn move_box_face((mut lo, mut hi): (P3, P3), k: usize, by: f64) -> (P3, P3) 
     (lo, hi)
 }
 
-/// What a wireframe draws of the edge from `a` to `b` in a picture of `(w, h)` pixels: its ends in the picture, what lies
-/// outside the section box, behind the eye and off the picture cut away.
-fn wire_line(cam: &Camera, section_box: Option<(P3, P3)>, [a, b]: [P3; 2], (w, h): (usize, usize)) -> Option<(P2, P2)> {
-    let [a, b] = section_box.map_or(Some([a, b]), |bx| within(a, b, bx))?;
-    let [a, b] = cam.in_front(a, b)?;
-    let (pa, pb) = (cam.project(a), cam.project(b));
-    if ![pa.0, pa.1, pb.0, pb.1].iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    clip(P2(pa.0, pa.1), P2(pb.0, pb.1), P2(0.0, 0.0), P2(w as f64, h as f64))
-}
-
-/// The pixels a wireframe's line from `p` to `q` steps through, a step no longer than a pixel. The card's `fs_wire` takes the
-/// same steps.
-fn wire_pixels(p: P2, q: P2) -> impl Iterator<Item = (i64, i64)> {
-    let steps = (p.dist(q).ceil() as usize).max(1);
-    (0..=steps).map(move |k| {
-        let t = k as f64 / steps as f64;
-        ((p.0 + (q.0 - p.0) * t).floor() as i64, (p.1 + (q.1 - p.1) * t).floor() as i64)
-    })
-}
-
 /// What of the line from `a` to `b` lies within the box from `lo` to `hi`, if any (Liang and Barsky's clipping).
 fn within(a: P3, b: P3, (lo, hi): (P3, P3)) -> Option<[P3; 2]> {
     let d = sub(b, a);
@@ -3946,21 +1711,15 @@ fn within(a: P3, b: P3, (lo, hi): (P3, P3)) -> Option<[P3; 2]> {
 /// Where `pts` lie as `cam` looks at them: the point in their middle, and how far they spread
 /// across the picture and up it, mm.
 fn extent(cam: &Camera, pts: &[P3]) -> Option<(P3, f64, f64)> {
-    extent_of(cam, || pts.iter().copied())
-}
-
-/// Fit a replayable sequence without retaining all of its points.
-fn extent_of<I: Iterator<Item = P3>>(cam: &Camera, pts: impl Fn() -> I) -> Option<(P3, f64, f64)> {
-    let mut points = pts();
-    let first = points.next()?;
-    let (lo, hi) = std::iter::once(first).chain(points).fold((first, first), |(lo, hi), p| {
+    let first = *pts.first()?;
+    let (lo, hi) = pts.iter().fold((first, first), |(lo, hi), p| {
         ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
     });
     let middle = mul(add(lo, hi), 0.5);
     let (_, right, up) = cam.axes();
     let (mut x, mut y) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
-    for p in pts() {
-        let d = sub(p, middle);
+    for p in pts {
+        let d = sub(*p, middle);
         let (px, py) = (dot(d, right), dot(d, up));
         (x, y) = ((x.0.min(px), x.1.max(px)), (y.0.min(py), y.1.max(py)));
     }
@@ -3975,24 +1734,13 @@ pub fn camera(m: &Model, azimuth: f64, elevation: f64, scale: f64, room: f64) ->
 
 /// [`camera`] for what `look` shows of the model.
 pub fn camera_in(m: &Model, azimuth: f64, elevation: f64, scale: f64, room: f64, look: &Look) -> Camera {
-    let mut cam = Camera { azimuth, elevation: elevation.clamp(-89.0, 89.0), scale, target: [0.0; 3], width: 1, height: 1, lens: None };
+    let mut cam = Camera { azimuth, elevation: elevation.clamp(-89.0, 89.0), scale, target: [0.0; 3], width: 1, height: 1 };
     let pts: Vec<P3> = solids(m).iter().filter(|s| look.shows(s.owner())).flat_map(Solid::corners).collect();
     if let Some((target, w, h)) = extent(&cam, &pts) {
         let side = |d: f64| (d * scale + 2.0 * room).ceil().clamp(1.0, f64::from(MAX_SIDE)) as u32;
         (cam.target, cam.width, cam.height) = (target, side(w), side(h));
     }
     cam
-}
-
-/// The camera view `v` is drawn through, as large as [`camera_in`] fits it at `scale` and `room` px clear: from the view's
-/// own eye and target through its lens when it has a camera (Revit's Camera tool), else fitted over the model as the default
-/// 3D view is. A camera view on a sheet keeps the picture the fit gives, so it fills its frame the same way.
-pub fn camera_of(m: &Model, v: &crate::model::View3D, scale: f64, room: f64, look: &Look) -> Camera {
-    let fitted = camera_in(m, v.azimuth, v.elevation, scale, room, look);
-    match (v.camera, v.lens()) {
-        (Some(cam), Some(lens)) => Camera::at(cam.eye, cam.target, lens, fitted.width, fitted.height),
-        _ => fitted,
-    }
 }
 
 /// Each element's top over plan point `p`: the highest top of its solids standing over it.
@@ -4004,95 +1752,6 @@ pub(crate) fn tops_at(m: &Model, p: P2) -> BTreeMap<Id, f64> {
         *top = f64::max(*top, z);
     }
     tops
-}
-
-/// Each pixel's value from `at`, over all `w * h` of them: on the render pool for a big picture.
-fn per_pixel<T: Copy + Send + Sync>((w, h): (usize, usize), empty: T, at: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
-    let mut out = vec![empty; w * h];
-    let fill = |offset: usize, out: &mut [T]| out.iter_mut().enumerate().for_each(|(i, o)| *o = at(offset + i));
-    if let Some(pool) = (w * h >= 256 * 256).then(render_pool).flatten() {
-        use rayon::prelude::*;
-        const PIXELS: usize = 8192;
-        pool.install(|| out.par_chunks_mut(PIXELS).enumerate().for_each(|(i, o)| fill(i * PIXELS, o)));
-    } else {
-        fill(0, &mut out);
-    }
-    out
-}
-
-/// How lit each pixel of a picture is under ambient shadows (1 for not at all), from its `depth`: nearness as `cam` projects
-/// it, nothing negative infinity. A pixel the surfaces round it rise toward the eye from, on both sides, is in a corner, and as
-/// dark as they rise, in pixels' worth of depth a pixel across. Over a plane the depth runs straight, so the pixels across from
-/// each other are as near on average as the one between them: a flat face takes no shadow, nor does an edge that stands out.
-fn ambient(depth: &[f32], (w, h): (usize, usize), cam: &Camera) -> Vec<f32> {
-    let at = |x: i64, y: i64| -> Option<f64> {
-        let inside = x >= 0 && y >= 0 && x < w as i64 && y < h as i64;
-        inside.then(|| depth.get(y as usize * w + x as usize)).flatten().map(|d| f64::from(*d)).filter(|d| d.is_finite())
-    };
-    per_pixel((w, h), 1.0, &|k| {
-        let (x, y) = ((k % w) as i64, (k / w) as i64);
-        let Some(z) = at(x, y) else { return 1.0 };
-        let px = cam.slack(1.0, z);
-        let (mut sum, mut n) = (0.0, 0.0);
-        for (dx, dy) in AMBIENT.map(|(dx, dy)| (i64::from(dx), i64::from(dy))) {
-            let (Some(a), Some(b)) = (at(x + dx, y + dy), at(x - dx, y - dy)) else { continue };
-            let unit = px * ((dx * dx + dy * dy) as f64).sqrt();
-            if !unit.is_finite() || unit <= 0.0 || (a - z).abs() > AMBIENT_REACH * unit || (b - z).abs() > AMBIENT_REACH * unit {
-                continue;
-            }
-            sum += ((a + b) / 2.0 - z) / unit;
-            n += 1.0;
-        }
-        if n == 0.0 { 1.0 } else { (1.0 - AMBIENT_DARK * (sum / n).clamp(0.0, 1.0)) as f32 }
-    })
-}
-
-/// Where a picture draws a silhouette `width` px wide, from its `depth` (as [`ambient`] reads it) and the `plane` each pixel
-/// shows: wherever two neighbouring pixels are one on a surface and one on nothing, or on two surfaces [`OUTLINE_GAP`] pixels'
-/// worth apart in depth, each pixel whose square `width + 1` across (from `width / 2` before it) holds both is outlined. So a
-/// straight outline is `width` px wide, about the line between what stands in front and what is behind.
-fn outlines(depth: &[f32], plane: &dyn Fn(usize) -> Option<u32>, (w, h): (usize, usize), cam: &Camera, width: u32) -> Vec<bool> {
-    let near = |k: usize| depth.get(k).copied().filter(|d| d.is_finite());
-    let gap = |k: usize, n: usize| match (near(k), near(n)) {
-        (Some(a), Some(b)) => plane(k) != plane(n) && f64::from((a - b).abs()) > cam.slack(OUTLINE_GAP, f64::from(a.max(b))),
-        (a, b) => a.is_some() != b.is_some(),
-    };
-    let across: Vec<bool> = (0..w * h).map(|k| k % w + 1 < w && gap(k, k + 1)).collect();
-    let down: Vec<bool> = (0..w * h).map(|k| k / w + 1 < h && gap(k, k + w)).collect();
-    // Whether `mask` holds anywhere `lo..=hi` from each pixel, along a row or down a column.
-    let spread = |mask: &[bool], (lo, hi): (i64, i64), along: bool| -> Vec<bool> {
-        (0..w * h)
-            .map(|k| {
-                let (x, y) = ((k % w) as i64, (k / w) as i64);
-                (lo..=hi).any(|d| {
-                    let (qx, qy) = if along { (x + d, y) } else { (x, y + d) };
-                    qx >= 0 && qy >= 0 && qx < w as i64 && qy < h as i64 && mask.get(qy as usize * w + qx as usize) == Some(&true)
-                })
-            })
-            .collect()
-    };
-    let (a, b) = (i64::from(width / 2), i64::from(width - width / 2));
-    let across = spread(&spread(&across, (-a, b - 1), true), (-a, b), false);
-    let down = spread(&spread(&down, (-a, b), true), (-a, b - 1), false);
-    across.iter().zip(&down).map(|(x, y)| *x || *y).collect()
-}
-
-/// Whether pixel `k` of a `w` by `h` picture is on an edge, as each pixel's `plane` (none: nothing there) and whether a scan's
-/// point is drawn there (`dot`, never an edge's neighbour) say: where its plane changes to the pixel's right or below it. And a
-/// surface two pixels across between others (a face seen nearly edge on, a door leaf's top under its head) is edge throughout:
-/// otherwise its own colour shows between its two lines a pixel here and there, as a broken line. `gpu.wgsl`'s `edge_at` is
-/// the same rule.
-fn edge_at(k: usize, (w, h): (usize, usize), plane: &dyn Fn(usize) -> Option<u32>, dot: &dyn Fn(usize) -> bool) -> bool {
-    let (px, py) = (k % w, k / w);
-    let here = plane(k);
-    let differs = |n: usize| !dot(n) && plane(n) != here;
-    if (px + 1 < w && differs(k + 1)) || (py + 1 < h && differs(k + w)) {
-        return true;
-    }
-    let same = |n: usize| !dot(n) && plane(n) == here;
-    here.is_some()
-        && ((px >= 1 && px + 2 < w && differs(k - 1) && same(k + 1) && differs(k + 2))
-            || (py >= 1 && py + 2 < h && differs(k - w) && same(k + w) && differs(k + 2 * w)))
 }
 
 /// `a`, and `b` over it: `b` as much as `weight` (0 to 1) says.
@@ -4107,16 +1766,6 @@ fn mix(a: Rgb, b: Rgb) -> Rgb {
     Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
-/// The width of the film a lens's focal length is given for, mm: a 35 mm camera's, whose frame is 36 mm across.
-pub const FILM: f64 = 36.0;
-/// The lens a 3D view is first seen through in perspective, mm.
-pub const LENS: f64 = 35.0;
-/// The shortest and longest lenses a perspective view takes, mm.
-pub const MIN_LENS: f64 = 10.0;
-pub const MAX_LENS: f64 = 600.0;
-/// How far in front of the eye a perspective picture begins, mm: what is nearer is cut away, on the processor and the card.
-pub const NEAR: f64 = 10.0;
-
 /// Where the 3D view looks from, and how much of the model its picture holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
@@ -4124,271 +1773,37 @@ pub struct Camera {
     pub azimuth: f64,
     /// Degrees above the horizon it looks down from, within ±89.
     pub elevation: f64,
-    /// Pixels per mm: at the target, in perspective.
+    /// Pixels per mm.
     pub scale: f64,
     /// The model point in the middle of the picture.
     pub target: P3,
     pub width: u32,
     pub height: u32,
-    /// In perspective, the focal length of the lens it looks through: mm on a 35 mm camera, whose film ([`FILM`]) is the
-    /// picture's width. None for a parallel (axonometric) view. The eye stands back from the target as far as makes `scale`
-    /// true there, so orbiting turns it about the target, panning carries both, and zooming walks it in.
-    pub lens: Option<f64>,
-}
-
-/// A camera's projection, its axes worked out once for the many points of a picture.
-#[derive(Clone, Copy)]
-pub(crate) struct Projector {
-    back: P3,
-    right: P3,
-    up: P3,
-    target: P3,
-    middle: (f64, f64),
-    scale: f64,
-    /// In perspective: the focal length in px, and how far the eye is from the target, mm.
-    eye: Option<(f64, f64)>,
-}
-
-impl Projector {
-    /// The pixel `p` shows at, and how near the camera it is (larger is nearer): mm toward the camera from the target in a
-    /// parallel view; in perspective, `d² / a - d` for a point `a` in front of an eye `d` from the target, which is as near as
-    /// that is at the target and, as `1 / a` is, runs straight across the picture of a plane. Behind the eye, not a number.
-    fn at(&self, p: P3) -> (f64, f64, f64) {
-        let d = sub(p, self.target);
-        let (x, y, z) = (dot(d, self.right), dot(d, self.up), dot(d, self.back));
-        match self.eye {
-            None => (self.middle.0 + x * self.scale, self.middle.1 - y * self.scale, z),
-            Some((f, e)) => {
-                let ahead = e - z;
-                if ahead.is_nan() || ahead <= 0.0 {
-                    return (f64::NAN, f64::NAN, f64::NEG_INFINITY);
-                }
-                (self.middle.0 + x * f / ahead, self.middle.1 - y * f / ahead, e * e / ahead - e)
-            }
-        }
-    }
-
-    /// How far in front of the eye `p` is, mm; infinitely, in a parallel view.
-    fn ahead(&self, p: P3) -> f64 {
-        self.eye.map_or(f64::INFINITY, |(_, e)| e - dot(sub(p, self.target), self.back))
-    }
-
-    /// The parts of triangle `p` at least [`NEAR`] in front of the eye, each as the weights of its corners on `p`'s: the
-    /// triangle itself where it all is, none where none of it is.
-    fn in_front(&self, p: &[P3; 3]) -> ([[P3; 3]; 2], usize) {
-        const ONE: [P3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let ahead = p.map(|q| self.ahead(q) - NEAR);
-        if ahead.iter().all(|a| *a >= 0.0) {
-            return ([ONE, ONE], 1);
-        }
-        // Sutherland and Hodgman's clipping, to one plane: three corners in, four at most out.
-        let mut ring: [P3; 4] = [[0.0; 3]; 4];
-        let mut n = 0;
-        for k in 0..3 {
-            let (j, a, b) = ((k + 1) % 3, ahead[k], ahead[(k + 1) % 3]);
-            if a >= 0.0 {
-                ring[n.min(3)] = ONE[k];
-                n += 1;
-            }
-            if (a >= 0.0) != (b >= 0.0) && (a - b).abs() > 0.0 {
-                let t = a / (a - b);
-                ring[n.min(3)] = std::array::from_fn(|i| ONE[k][i] * (1.0 - t) + ONE[j][i] * t);
-                n += 1;
-            }
-        }
-        match n {
-            3 => ([[ring[0], ring[1], ring[2]], ONE], 1),
-            4 => ([[ring[0], ring[1], ring[2]], [ring[0], ring[2], ring[3]]], 2),
-            _ => ([ONE, ONE], 0),
-        }
-    }
-}
-
-/// The points weights `w` give on triangle `p`'s corners.
-pub(crate) fn weighed(p: &[P3; 3], w: &[P3; 3]) -> [P3; 3] {
-    w.map(|w| std::array::from_fn(|i| w[0] * p[0][i] + w[1] * p[1][i] + w[2] * p[2][i]))
 }
 
 impl Camera {
     /// Toward the camera, and the picture's right and up, in the model.
-    pub(crate) fn axes(&self) -> (P3, P3, P3) {
+    fn axes(&self) -> (P3, P3, P3) {
         let (a, e) = (self.azimuth.to_radians(), self.elevation.clamp(-89.0, 89.0).to_radians());
         let back = [e.cos() * a.cos(), e.cos() * a.sin(), e.sin()];
         let right = [-a.sin(), a.cos(), 0.0];
         (back, right, cross(back, right))
     }
 
-    pub(crate) fn projector(&self) -> Projector {
-        let (back, right, up) = self.axes();
-        let eye = self.focal().zip(self.eye_distance());
-        let middle = (f64::from(self.width) / 2.0, f64::from(self.height) / 2.0);
-        Projector { back, right, up, target: self.target, middle, scale: self.scale, eye }
-    }
-
-    /// In perspective, the lens's focal length in px.
-    fn focal(&self) -> Option<f64> {
-        let lens = self.lens.filter(|l| l.is_finite() && *l > 0.0)?;
-        Some(f64::from(self.width.max(1)) * lens / FILM)
-    }
-
-    /// In perspective, how far the eye is from the target, mm.
-    pub fn eye_distance(&self) -> Option<f64> {
-        Some(self.focal()? / self.scale.max(1e-12))
-    }
-
-    /// In perspective, where the eye is.
-    pub fn eye(&self) -> Option<P3> {
-        let (back, ..) = self.axes();
-        Some(add(self.target, mul(back, self.eye_distance()?)))
-    }
-
-    /// In perspective, how high the eye is, mm.
-    pub fn eye_elevation(&self) -> Option<f64> {
-        Some(self.eye()?[2])
-    }
-
-    /// The eye raised or lowered to height `z` (in perspective; a parallel view is as it was), looking at the same target from
-    /// as far across the plan: it looks down, or up, the more for it.
-    pub fn with_eye_elevation(self, z: f64) -> Camera {
-        let (Some(eye), Some(f)) = (self.eye(), self.focal()) else { return self };
-        if !z.is_finite() {
-            return self;
-        }
-        let across = (eye[0] - self.target[0]).hypot(eye[1] - self.target[1]).max(1e-6);
-        let elevation = (z - self.target[2]).atan2(across).to_degrees().clamp(-89.0, 89.0);
-        let d = across / elevation.to_radians().cos();
-        Camera { elevation, scale: (f / d).clamp(1e-6, 50.0), ..self }
-    }
-
-    /// The picture made `width` by `height` px, through `lens` (none for a parallel view). In perspective the eye stays where
-    /// it stood, so a wider picture or a longer lens takes in less round the target; a parallel view keeps its scale, and
-    /// one turned to perspective keeps it at the target.
-    pub fn sized(self, width: u32, height: u32, lens: Option<f64>) -> Camera {
-        let next = Camera { width, height, lens, ..self };
-        match (self.eye_distance(), next.focal()) {
-            (Some(d), Some(f)) => Camera { scale: (f / d).clamp(1e-6, 50.0), ..next },
-            _ => next,
-        }
-    }
-
-    /// The camera that stands at `eye`, looking at `target`, through `lens`, into a picture `width` by `height` px: the
-    /// exact view of [`ViewCamera`](crate::model::ViewCamera) (its eye and target), so `eye()` is `eye` and `target` is
-    /// `target` — the render path for a camera view. Its azimuth and elevation are the direction from the eye to the
-    /// target, as [`axes`](Self::axes) reads them.
-    pub fn at(eye: P3, target: P3, lens: f64, width: u32, height: u32) -> Camera {
-        let lens = lens.clamp(MIN_LENS, MAX_LENS);
-        let back = sub(eye, target);
-        let d = dot(back, back).sqrt().max(1e-9);
-        let back = mul(back, 1.0 / d);
-        // The angle of `back`, as axes() rebuilds it: up within ±89°, and round from east.
-        let elevation = back[2].clamp(-1.0, 1.0).asin().to_degrees().clamp(-89.0, 89.0);
-        let azimuth = back[1].atan2(back[0]).to_degrees();
-        let f = f64::from(width.max(1)) * lens / FILM;
-        let scale = (f / d).clamp(1e-6, 50.0);
-        Camera { azimuth, elevation, scale, target, width, height, lens: Some(lens) }
-    }
-
-    /// The pixel `p` shows at, and how near the camera it is (larger is nearer): mm toward the camera from the target in a
-    /// parallel view, and as near as that at the target in perspective (where it is `d² / a - d` for a point `a` in front of
-    /// an eye `d` from the target, which runs straight across the picture of a plane). Behind the eye, not a number.
+    /// The pixel `p` shows at, and how near the camera it is (larger is nearer).
     pub fn project(&self, p: P3) -> (f64, f64, f64) {
-        self.projector().at(p)
-    }
-
-    /// The model point that pixel `(x, y)` shows at nearness `z`, as [`project`](Self::project) gives it.
-    pub fn point_at(&self, (x, y): (f64, f64), z: f64) -> P3 {
-        let (back, ..) = self.axes();
-        let p = self.unproject((x, y));
-        match (self.eye(), self.eye_distance()) {
-            (Some(eye), Some(d)) => add(eye, mul(sub(p, eye), d / (z + d))),
-            _ => add(p, mul(back, z)),
-        }
-    }
-
-    /// Toward the camera from `p`: from anywhere the same way in a parallel view, toward the eye in perspective.
-    pub fn toward(&self, p: P3) -> P3 {
-        match self.eye() {
-            Some(eye) => sub(eye, p),
-            None => self.axes().0,
-        }
-    }
-
-    /// What of the line from `a` to `b` is at least [`NEAR`] in front of the eye: all of it in a parallel view.
-    pub fn in_front(&self, a: P3, b: P3) -> Option<[P3; 2]> {
-        let k = self.projector();
-        let (da, db) = (k.ahead(a) - NEAR, k.ahead(b) - NEAR);
-        match (da >= 0.0, db >= 0.0) {
-            (true, true) => Some([a, b]),
-            (false, false) => None,
-            _ => {
-                let cut = add(a, mul(sub(b, a), da / (da - db)));
-                Some(if da >= 0.0 { [a, cut] } else { [cut, b] })
-            }
-        }
-    }
-
-    /// How much nearer, in nearness as [`project`](Self::project) gives it, a surface may be than a line at nearness `z` and
-    /// leave it showing: `px` pixels' worth, which in perspective is less the further off it is.
-    pub fn slack(&self, px: f64, z: f64) -> f64 {
-        let base = px / self.scale.max(1e-9);
-        match self.eye_distance() {
-            Some(d) => base * (1.0 + z / d).max(0.0),
-            None => base,
-        }
+        let (back, right, up) = self.axes();
+        let d = sub(p, self.target);
+        (f64::from(self.width) / 2.0 + dot(d, right) * self.scale, f64::from(self.height) / 2.0 - dot(d, up) * self.scale, dot(d, back))
     }
 
     /// The point at pixel `(x, y)` on the horizontal plane at height `z`; none where the view is
-    /// level with it, or in perspective where the plane is behind the eye there.
+    /// level with it.
     pub fn on_plane(&self, at: (f64, f64), z: f64) -> Option<P3> {
-        self.on_axis_plane(at, 2, z)
-    }
-
-    /// Intersect the cursor ray with the plane whose coordinate on `axis` is fixed.
-    pub fn on_axis_plane(&self, at: (f64, f64), axis: usize, coordinate: f64) -> Option<P3> {
         let (back, ..) = self.axes();
         let p = self.unproject(at);
-        let (from, along) = match self.eye() {
-            Some(eye) => (eye, unit(sub(p, eye))),
-            None => (p, back),
-        };
-        let rate = *along.get(axis)?;
-        let t = (coordinate - from[axis]) / rate;
-        (rate.abs() > 1e-9 && t.is_finite() && (self.lens.is_none() || t > 0.0)).then(|| add(from, mul(along, t)))
-    }
-
-    /// The point at pixel `(x, y)` on `plane`, level or sloped; none where the view runs along it, or in perspective where it
-    /// is behind the eye there.
-    pub fn on_slope(&self, at: (f64, f64), plane: Plane) -> Option<P3> {
-        let (back, ..) = self.axes();
-        let p = self.unproject(at);
-        let (from, along) = match self.eye() {
-            Some(eye) => (eye, unit(sub(p, eye))),
-            None => (p, back),
-        };
-        // Along the ray, the height left over the plane falls by `rate` a mm.
-        let rate = along[2] - plane.g.0 * along[0] - plane.g.1 * along[1];
-        let t = (plane.at(P2(from[0], from[1])) - from[2]) / rate;
-        (rate.abs() > 1e-9 && t.is_finite() && (self.lens.is_none() || t > 0.0)).then(|| add(from, mul(along, t)))
-    }
-
-    /// The model point at pixel `at`, `z` toward the camera from the plane through the target (as `project` says it).
-    pub fn at_depth(&self, at: (f64, f64), z: f64) -> P3 {
-        let (back, ..) = self.axes();
-        add(self.unproject(at), mul(back, z))
-    }
-
-    /// The point at pixel `(x, y)` on the plane through `origin` square to `normal`; none where the view is edge-on to it, or
-    /// in perspective where the plane is behind the eye there.
-    pub fn on(&self, at: (f64, f64), origin: P3, normal: P3) -> Option<P3> {
-        let (back, ..) = self.axes();
-        let p = self.unproject(at);
-        let (from, along) = match self.eye() {
-            Some(eye) => (eye, unit(sub(p, eye))),
-            None => (p, back),
-        };
-        let facing = dot(along, normal);
-        let t = dot(sub(origin, from), normal) / facing;
-        (facing.abs() > 1e-9 && t.is_finite() && (self.lens.is_none() || t > 0.0)).then(|| add(from, mul(along, t)))
+        let t = (z - p[2]) / back[2];
+        (back[2].abs() > 1e-9 && t.is_finite()).then(|| add(p, mul(back, t)))
     }
 
     /// The model point at pixel `(x, y)` on the plane through the target, square to the view.
@@ -4405,56 +1820,23 @@ impl Camera {
         Camera { azimuth: if a > 180.0 { a - 360.0 } else { a }, elevation: (self.elevation + up).clamp(-89.0, 89.0), ..self }
     }
 
-    /// Moved so the model point under pixel `from` comes under pixel `to`: in perspective, the point on the plane through
-    /// the target.
+    /// Moved so the model point under pixel `from` comes under pixel `to`.
     pub fn pan(self, from: (f64, f64), to: (f64, f64)) -> Camera {
         Camera { target: add(self.target, sub(self.unproject(from), self.unproject(to))), ..self }
     }
 
-    /// Zoomed by `factor` about pixel `at`, which keeps its model point (in perspective, on the plane through the target,
-    /// which the eye walks toward).
+    /// Zoomed by `factor` about pixel `at`, which keeps its model point.
     pub fn zoom(self, factor: f64, at: (f64, f64)) -> Camera {
         let p = self.unproject(at);
         let zoomed = Camera { scale: (self.scale * factor).clamp(1e-6, 50.0), ..self };
         zoomed.pan(zoomed.project_xy(p), at)
     }
 
-    /// Turned as [`orbit`](Self::orbit) turns it, but about `pivot` rather than the target: the whole camera turns round
-    /// `pivot` as its axes turn, so `pivot` stays on the pixel it showed at, in perspective too.
-    pub fn orbit_about(self, around: f64, up: f64, pivot: P3) -> Camera {
-        let turned = self.orbit(around, up);
-        let ((b0, r0, u0), (b1, r1, u1)) = (self.axes(), turned.axes());
-        let v = sub(self.target, pivot);
-        let target = add(pivot, add(add(mul(b1, dot(v, b0)), mul(r1, dot(v, r0))), mul(u1, dot(v, u0))));
-        if target.iter().all(|x| x.is_finite()) { Camera { target, ..turned } } else { turned }
-    }
-
-    /// Zoomed by `factor` toward `pivot`, which stays on the pixel it showed at: everything closes in on it, the target and
-    /// (in perspective) the eye, as [`zoom`](Self::zoom) closes in on the point on the plane through the target.
-    pub fn zoom_about(self, factor: f64, pivot: P3) -> Camera {
-        let scale = (self.scale * factor).clamp(1e-6, 50.0);
-        let k = scale / self.scale;
-        let target = add(pivot, mul(sub(self.target, pivot), 1.0 / k));
-        if k.is_finite() && k > 0.0 && target.iter().all(|x| x.is_finite()) { Camera { scale, target, ..self } } else { self }
-    }
-
-    /// How far, mm, a drag on the picture from pixel `from` to pixel `to` moves model point `at` along the model's axis `axis`
-    /// (0 for x, 1 for y, 2 for z): the drag's part along that axis as the picture shows it there. None where the axis points
-    /// at the camera.
-    pub fn along(&self, axis: usize, at: P3, from: (f64, f64), to: (f64, f64)) -> Option<f64> {
+    /// How far, mm, a drag on the picture from pixel `from` to pixel `to` moves a point along the model's axis `axis` (0 for
+    /// x, 1 for y, 2 for z): the drag's part along that axis as the picture shows it. None where the axis points at the camera.
+    pub fn along(&self, axis: usize, from: (f64, f64), to: (f64, f64)) -> Option<f64> {
         let unit: P3 = std::array::from_fn(|i| if i == axis { 1.0 } else { 0.0 });
-        // In perspective, a mm along the axis shows shorter the further off it is: the point on the axis through `at` nearest
-        // the line from the eye through each pixel, so what is dragged stays under the pointer.
-        if let Some(eye) = self.eye() {
-            let on_axis = |q: (f64, f64)| {
-                let ray = sub(self.unproject(q), eye);
-                let (b, c, w) = (dot(unit, ray), dot(ray, ray), sub(at, eye));
-                let square = c - b * b;
-                (axis < 3 && square > 1e-9 * c).then(|| (b * dot(ray, w) - c * dot(unit, w)) / square)
-            };
-            return Some(on_axis(to)? - on_axis(from)?).filter(|d| d.is_finite());
-        }
-        let (o, e) = (self.project_xy(at), self.project_xy(add(at, unit)));
+        let (o, e) = (self.project_xy([0.0; 3]), self.project_xy(unit));
         let (dx, dy) = (e.0 - o.0, e.1 - o.1);
         let shown = dx * dx + dy * dy;
         // Less than a twentieth of a pixel for 100 m: square to the picture.
@@ -4467,279 +1849,22 @@ impl Camera {
     }
 }
 
-/// `cam` with its eye in the middle of `m`'s plan, 1.6 m up, a metre from its target and looking level through a 20 mm lens:
-/// for tests of what a camera inside a building sees.
-#[doc(hidden)]
-pub fn inside(m: &Model, cam: Camera) -> Camera {
-    let (lo, hi) = m.model_box().unwrap_or(([0.0; 3], [0.0; 3]));
-    let cam = Camera { elevation: 0.0, lens: Some(20.0), ..cam };
-    let (back, ..) = cam.axes();
-    let middle = [(lo[0] + hi[0]) / 2.0 - back[0] * 1000.0, (lo[1] + hi[1]) / 2.0 - back[1] * 1000.0, 1600.0];
-    let f = cam.focal().unwrap_or(1.0);
-    Camera { target: middle, scale: f / 1000.0, ..cam }
-}
-
-/// A rectangle of a plane drawn into a 3D picture as a work plane is shown, and its patch (`Image::draw_marks`, and the card's
-/// `fs_marks`): from `lo` to `hi` along its `axes` (across it and up it, unit and square to each other) from `origin`,
-/// filled with `fill`, grid lines `step` apart through `origin` (none for 0) in `grid`, and its outline `edge_width` pixels
-/// wide inside it in `edge`. Each colour is premultiplied red, green, blue and alpha, laid over what is there. It is depth
-/// tested as a surface is: hidden where an opaque surface stands nearer the camera, by more than half a pixel's worth (so
-/// a face it lies on, a level's floor top, doesn't hide it), and seen through its fill elsewhere.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlaneMark {
-    pub origin: P3,
-    pub axes: (P3, P3),
-    pub lo: (f64, f64),
-    pub hi: (f64, f64),
-    pub step: f64,
-    pub fill: [u8; 4],
-    pub grid: [u8; 4],
-    pub edge: [u8; 4],
-    pub edge_width: f64,
-}
-
-/// How much nearer than a mark, in pixels' worth of depth, a surface must be to hide it: the card's `MARK_SLACK`.
-pub const MARK_SLACK: f64 = 0.5;
-
-/// `c` laid over `under`, both premultiplied and 0 to 255, unclamped: the card blends a pixel's marks so, then lays them over
-/// the picture once.
-fn laid(c: [f32; 4], under: [f32; 4]) -> [f32; 4] {
-    let keep = 1.0 - c[3] / 255.0;
-    std::array::from_fn(|i| c[i] + under[i] * keep)
-}
-
-/// Mark `m` laid over what `acc` holds of the marks before it at each pixel (`width` by `height`), hidden where `depth`
-/// (nearness, as [`Camera::project`] gives it; none for a picture with no surfaces) says an opaque surface is nearer.
-fn paint_mark(acc: &mut [[f32; 4]], depth: &[f32], (w, h): (usize, usize), cam: &Camera, m: &PlaneMark) {
-    let (across, up) = m.axes;
-    let normal = unit(cross(across, up));
-    if acc.len() < w * h {
-        return;
-    }
-    // Where each pixel's ray meets the plane, in its axes, and how near the camera that is.
-    let at: Vec<Option<(f64, f64, f64)>> = (0..w * h)
-        .map(|k| {
-            let p = cam.on(((k % w) as f64 + 0.5, (k / w) as f64 + 0.5), m.origin, normal)?;
-            let d = sub(p, m.origin);
-            Some((dot(d, across), dot(d, up), cam.project(p).2))
-        })
-        .collect();
-    let float = |c: [u8; 4]| c.map(f32::from);
-    let near = |v: f64, mark: f64, reach: f64| (v - mark).abs() <= reach;
-    let (lo, hi) = (m.lo, m.hi);
-    for k in 0..w * h {
-        let Some((u, v, z)) = at[k] else { continue };
-        if u < lo.0 || u > hi.0 || v < lo.1 || v > hi.1 {
-            continue;
-        }
-        if depth.get(k).is_some_and(|s| s.is_finite() && f64::from(*s) > z + cam.slack(MARK_SLACK, z)) {
-            continue;
-        }
-        // How far the plane runs across a pixel here: half that either side of a line is that line's pixel.
-        let next = |j: usize| at.get(j).copied().flatten();
-        let (mut fu, mut fv) = (0.0f64, 0.0f64);
-        for (ok, j) in [(k % w + 1 < w, k + 1), (k / w + 1 < h, k + w)] {
-            if let Some((u2, v2, _)) = next(j).filter(|_| ok) {
-                (fu, fv) = (fu.max((u2 - u).abs()), fv.max((v2 - v).abs()));
-            }
-        }
-        let r = fu.max(fv) / 2.0;
-        let e = 2.0 * r * m.edge_width;
-        let mut c = float(m.fill);
-        if near(u, lo.0, e) || near(u, hi.0, e) || near(v, lo.1, e) || near(v, hi.1, e) {
-            c = laid(float(m.edge), c);
-        } else if m.step > 0.0 && (near(u, (u / m.step).round() * m.step, r) || near(v, (v / m.step).round() * m.step, r)) {
-            c = laid(float(m.grid), c);
-        }
-        acc[k] = laid(c, acc[k]);
-    }
-}
-
 /// A picture of the 3D view: its pixels, and which element each one shows.
-#[derive(Clone)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
     /// Row by row: red, green, blue and alpha.
     pub rgba: Vec<u8>,
-    /// Each pixel's triangle (`u32::MAX` for none), how near the camera the opaque surface there is (none in a wireframe),
-    /// and each triangle's element.
-    hit: Arc<Vec<u32>>,
-    depth: Arc<Vec<f32>>,
-    owners: Arc<Vec<Id>>,
-    faces: Arc<Vec<FaceName>>,
-    opaque_hit: Option<Arc<Vec<u32>>>,
-    section_paint: Option<Arc<SectionPaint>>,
-}
-
-struct SectionPaint {
-    base: Vec<u8>,
-    edges: Vec<bool>,
+    /// Each pixel's triangle (`u32::MAX` for none), and each triangle's element.
+    hit: Vec<u32>,
+    owners: Vec<Id>,
+    faces: Arc<Vec<&'static str>>,
 }
 
 impl Image {
-    fn empty() -> Self {
-        Self {
-            width: 1,
-            height: 1,
-            rgba: vec![255; 4],
-            hit: Arc::new(vec![u32::MAX]),
-            depth: Arc::new(Vec::new()),
-            owners: Arc::new(Vec::new()),
-            faces: Arc::new(Vec::new()),
-            opaque_hit: None,
-            section_paint: None,
-        }
-    }
-
-    /// Repaint a section's hover/selection without rebuilding geometry or visibility.
-    /// Returns false for other images, whose shaded transparency needs a different compositor.
-    /// Picking, face information and coverage remain those of the original image.
-    pub fn retint_section(&mut self, tints: &[(Id, Rgb)]) -> bool {
-        let Some(paint) = &self.section_paint else { return false };
-        self.rgba.clone_from(&paint.base);
-        let tints: BTreeMap<Id, Rgb> = tints.iter().copied().collect();
-        for (k, px) in self.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let tint = self.hit.get(k).and_then(|t| self.owners.get(*t as usize)).and_then(|o| tints.get(o));
-            if let Some(tint) = tint {
-                let c = if paint.edges.get(k).copied().unwrap_or(false) { *tint } else { mix(Rgb(px[0], px[1], px[2]), *tint) };
-                px[..3].copy_from_slice(&[c.0, c.1, c.2]);
-            }
-        }
-        true
-    }
-
     fn index(&self, x: f64, y: f64) -> Option<usize> {
         let (w, h) = (f64::from(self.width), f64::from(self.height));
         (x >= 0.0 && y >= 0.0 && x < w && y < h).then(|| y as usize * self.width as usize + x as usize)
-    }
-
-    /// Whether it is `other` to the pixel: its colours, and what each pixel picks, its face, and whether it's covered.
-    #[cfg(test)]
-    pub(crate) fn same_as(&self, other: &Image) -> Result<(), String> {
-        if (self.width, self.height) != (other.width, other.height) {
-            return Err(format!("{}x{} against {}x{}", self.width, self.height, other.width, other.height));
-        }
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let (fx, fy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-                let k = 4 * (y as usize * self.width as usize + x as usize);
-                let (a, b) = (self.rgba.get(k..k + 4), other.rgba.get(k..k + 4));
-                let mine = (a, self.pick(fx, fy), self.face(fx, fy), self.covered(fx, fy));
-                let theirs = (b, other.pick(fx, fy), other.face(fx, fy), other.covered(fx, fy));
-                if mine != theirs {
-                    return Err(format!("pixel ({x}, {y}): {mine:?} against {theirs:?}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// A plane drawn into the picture taken through `cam`, as a work plane is shown: the patch of it from `lo` to `hi` (along
-    /// `across` and `up` from `origin`, unit and square to each other) tinted, with grid lines `step` apart through `origin`
-    /// and its outline, a pixel wide wherever it is seen. Each colour is premultiplied red, green, blue and alpha, laid over
-    /// what is there. Only where no opaque surface stands nearer the camera than the plane: a form in front of it hides it,
-    /// one behind it is seen through its tint ([`PlaneMark`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_plane(
-        &mut self,
-        cam: &Camera,
-        origin: P3,
-        axes: (P3, P3),
-        (lo, hi): ((f64, f64), (f64, f64)),
-        step: f64,
-        fill: [u8; 4],
-        grid: [u8; 4],
-        edge: [u8; 4],
-    ) {
-        self.draw_marks(cam, &[PlaneMark { origin, axes, lo, hi, step, fill, grid, edge, edge_width: 1.0 }]);
-    }
-
-    /// `marks` drawn into the picture taken through `cam`, one over another, each where no opaque surface stands nearer.
-    pub fn draw_marks(&mut self, cam: &Camera, marks: &[PlaneMark]) {
-        let mut rgba = std::mem::take(&mut self.rgba);
-        self.mark(&mut rgba, cam, marks);
-        self.rgba = rgba;
-    }
-
-    /// `marks` drawn over `rgba` (red, green, blue and alpha, as big as this picture: this picture's pixels as they are
-    /// shown), as [`draw_marks`](Self::draw_marks) draws them into it, hidden where this picture's opaque surfaces are nearer.
-    pub fn mark(&self, rgba: &mut [u8], cam: &Camera, marks: &[PlaneMark]) {
-        let (w, h) = (self.width as usize, self.height as usize);
-        let mut acc = vec![[0.0f32; 4]; w * h];
-        for m in marks {
-            paint_mark(&mut acc, &self.depth, (w, h), cam, m);
-        }
-        // All of a pixel's marks laid over it at once, as the card blends them.
-        for (px, c) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&acc).filter(|(_, c)| c[3] > 0.0 || c[..3].iter().any(|v| *v > 0.0)) {
-            let under = [f32::from(px[0]), f32::from(px[1]), f32::from(px[2]), 255.0];
-            let out = laid(*c, under);
-            for i in 0..3 {
-                px[i] = out[i].round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-
-    /// The line from `a` to `b` drawn into the picture taken through `cam`, `width` pixels wide in `color` (premultiplied red,
-    /// green, blue and alpha, laid over what is there), where no opaque surface stands nearer than it by more than
-    /// [`MARK_SLACK`] pixels' worth: a line a form stands in front of is hidden there, as a mark is.
-    pub fn draw_line(&mut self, cam: &Camera, [a, b]: [P3; 2], width: f64, color: [u8; 4]) {
-        let (w, h) = (self.width as usize, self.height as usize);
-        let Some([a, b]) = cam.in_front(a, b) else { return };
-        let (pa, pb) = (cam.project(a), cam.project(b));
-        if ![pa.0, pa.1, pb.0, pb.1].iter().all(|v| v.is_finite()) {
-            return;
-        }
-        // A step at most half a pixel along it on screen, each step's point found along the line in the model.
-        let long = ((pb.0 - pa.0).hypot(pb.1 - pa.1) * 2.0).ceil().min(1e5) as usize + 1;
-        let reach = (width / 2.0).max(0.5);
-        let mut done = vec![false; w * h];
-        for i in 0..=long {
-            let t = i as f64 / long as f64;
-            let (x, y, z) = cam.project(add(a, mul(sub(b, a), t)));
-            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                continue;
-            }
-            let (x0, x1) = ((x - reach).floor().max(0.0) as usize, ((x + reach).ceil().max(0.0) as usize).min(w));
-            let (y0, y1) = ((y - reach).floor().max(0.0) as usize, ((y + reach).ceil().max(0.0) as usize).min(h));
-            for py in y0..y1 {
-                for px in x0..x1 {
-                    let k = py * w + px;
-                    let (cx, cy) = (px as f64 + 0.5, py as f64 + 0.5);
-                    if done[k] || (cx - x).abs() > reach || (cy - y).abs() > reach {
-                        continue;
-                    }
-                    if self.depth.get(k).is_some_and(|s| s.is_finite() && f64::from(*s) > z + cam.slack(MARK_SLACK, z)) {
-                        continue;
-                    }
-                    done[k] = true;
-                    let keep = 1.0 - f32::from(color[3]) / 255.0;
-                    for (v, c) in self.rgba[4 * k..4 * k + 3].iter_mut().zip(color) {
-                        *v = (f32::from(c) + f32::from(*v) * keep).round().min(255.0) as u8;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Whether a pixel is covered by model geometry, including linked elements and meshes
-    /// without named faces. Canvas backgrounds may show through only where this is false.
-    pub fn covered(&self, x: f64, y: f64) -> bool {
-        self.index(x, y).and_then(|i| self.hit.get(i)).is_some_and(|t| *t != u32::MAX)
-    }
-
-    /// The point of the model's surface the pixel at `(x, y)` shows, through `cam`, the camera it was taken through: the
-    /// nearest opaque surface there. None where nothing is, and in a wireframe, which has no surfaces.
-    pub fn point(&self, cam: &Camera, x: f64, y: f64) -> Option<P3> {
-        let z = *self.depth.get(self.index(x, y)?)?;
-        (z.is_finite()).then(|| cam.at_depth((x.floor() + 0.5, y.floor() + 0.5), f64::from(z)))
-    }
-
-    /// First solid object visible through translucent faces.
-    pub fn pick_opaque(&self, x: f64, y: f64) -> Option<Id> {
-        let Some(opaque) = &self.opaque_hit else { return self.pick(x, y) };
-        let t = *opaque.get(self.index(x, y)?)?;
-        self.owners.get(t as usize).copied().filter(|id| !crate::link::is_linked(*id))
     }
 
     /// The element the pixel at `(x, y)` shows.
@@ -4752,7 +1877,7 @@ impl Image {
     /// `bottom` for a floor's, a roof's or a ceiling's, `all` for another's; none where it's on no face that can be painted.
     pub fn face(&self, x: f64, y: f64) -> Option<&'static str> {
         let t = *self.hit.get(self.index(x, y)?)?;
-        self.faces.get(t as usize).copied().map(FaceName::name).filter(|f| !f.is_empty())
+        self.faces.get(t as usize).copied().filter(|f| !f.is_empty())
     }
 
     /// The elements the picture shows in the box from pixel `a` to `b`: those it shows only
@@ -4791,431 +1916,9 @@ impl Image {
     }
 }
 
-/// A shaped floor's handles in the 3D view: its points and corners, in plan and in the model; and its edges, as plan pairs.
-pub type ShapeHandles = (Vec<(P2, P3)>, Vec<(P2, P2)>);
-
-/// A floor's shape as the 3D view edits it: each of its shape's points and its outline's and openings' corners, in plan and
-/// where its top is there; and the edges between them (split lines, the outline's and the openings'), as pairs of those.
-pub fn shape_handles(m: &Model, f: &crate::model::Floor) -> ShapeHandles {
-    let faces = m.floor_faces(f);
-    let top = |q: P2| {
-        let near = |r: &[P2]| geom::contains(r, q) || geom::ring_edges(r).any(|(a, b)| geom::dist_to_segment(q, a, b) <= crate::model::TOL);
-        faces.iter().find(|(r, _)| near(r)).map_or_else(|| m.floor_top(f).at(q), |(_, plane)| plane.at(q))
-    };
-    let rings = || std::iter::once(&f.boundary).chain(&f.openings);
-    let mut handles: Vec<(P2, P3)> = Vec::new();
-    for q in f.shape.points.iter().map(|p| p.at).chain(rings().flatten().copied()) {
-        if !handles.iter().any(|(h, _)| h.dist(q) <= crate::model::TOL) {
-            handles.push((q, [q.0, q.1, top(q)]));
-        }
-    }
-    let edges = f.shape.lines.iter().map(|l| (l.a, l.b)).chain(rings().flat_map(|r| geom::ring_edges(r))).collect();
-    (handles, edges)
-}
-
-/// Where a shape snap lands in plan, the edge it's on (in plan, or in the model) to light up, and which it was.
-pub type PlanSnap = (P2, Option<(P2, P2)>, ShapeSnap);
-pub type ModelSnap = (P2, Option<[P3; 2]>, ShapeSnap);
-
-/// What a shape snap found, by priority: a point or corner, an edge's middle, or the nearest point along an edge. (Its
-/// edges meet only at its points, being one triangulation's, so an intersection is always an endpoint.)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShapeSnap {
-    Endpoint,
-    Midpoint,
-    Nearest,
-}
-
-/// Where Add Point or Add Split Line snaps near plan point `q` on floor `f`'s top in a plan, within `reach` mm: the nearest
-/// point or corner; else the middle of an edge (its outline's, an opening's, a split line, or a crease between its planes);
-/// else the nearest point on the nearest edge; with the edge to light up, and which it was. None away from them all.
-pub fn shape_snap_plan(m: &Model, f: &crate::model::Floor, q: P2, reach: f64) -> Option<PlanSnap> {
-    let (handles, mut edges) = shape_handles(m, f);
-    if let Some((c, _)) = handles.iter().map(|(c, _)| (*c, c.dist(q))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)) {
-        return Some((c, None, ShapeSnap::Endpoint));
-    }
-    edges.extend(m.shape_creases(f).into_iter().map(|[a, b]| (P2(a[0], a[1]), P2(b[0], b[1]))));
-    let mid = |(a, b): (P2, P2)| (a + b) * 0.5;
-    if let Some(&e) = edges.iter().filter(|e| mid(**e).dist(q) <= reach).min_by(|x, y| mid(**x).dist(q).total_cmp(&mid(**y).dist(q))) {
-        return Some((mid(e), Some(e), ShapeSnap::Midpoint));
-    }
-    let (a, b) = edges
-        .into_iter()
-        .map(|(a, b)| (a, b, geom::dist_to_segment(q, a, b)))
-        .filter(|(.., d)| *d <= reach)
-        .min_by(|x, y| x.2.total_cmp(&y.2))
-        .map(|(a, b, _)| (a, b))?;
-    let t = geom::param_on_segment(q, a, b).clamp(0.0, 1.0);
-    Some((a + (b - a) * t, Some((a, b)), ShapeSnap::Nearest))
-}
-
-/// Where Add Point or Add Split Line snaps near pixel `at` on floor `f`'s top in the 3D view through `cam`, within `reach`
-/// pixels, as in a plan (`shape_snap_plan`): the nearest point or corner; else an edge's middle; else the point under the
-/// cursor on the nearest edge; with that edge in the model to light up, and which it was. None away from them all.
-pub fn shape_snap_3d(m: &Model, f: &crate::model::Floor, cam: &Camera, at: (f64, f64), reach: f64) -> Option<ModelSnap> {
-    let (handles, edges) = shape_handles(m, f);
-    let q = P2(at.0, at.1);
-    let shown = |p: P3| {
-        let (x, y, z) = cam.project(p);
-        (x.is_finite() && y.is_finite() && z.is_finite()).then_some(P2(x, y))
-    };
-    let corner =
-        handles.iter().filter_map(|(c, p)| Some((*c, shown(*p)?.dist(q)))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((c, _)) = corner {
-        return Some((c, None, ShapeSnap::Endpoint));
-    }
-    // The edges in the model: the creases between its planes (its outline's and openings' edges among them), and its split
-    // lines, where its top is.
-    let height = |p: P2| m.floor_top(f).at(p) + m.shape_height(f, p);
-    let lift = |p: P2| [p.0, p.1, height(p)];
-    let mut lines: Vec<[P3; 2]> = m.shape_creases(f);
-    lines.extend(edges.iter().map(|&(a, b)| [lift(a), lift(b)]));
-    let lerp = |[a, b]: [P3; 2], t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-    let mid_off = |e: [P3; 2]| shown(lerp(e, 0.5)).map_or(f64::INFINITY, |s| s.dist(q));
-    if let Some(&e) = lines.iter().filter(|e| mid_off(**e) <= reach).min_by(|x, y| mid_off(**x).total_cmp(&mid_off(**y))) {
-        let p = lerp(e, 0.5);
-        return Some((P2(p[0], p[1]), Some(e), ShapeSnap::Midpoint));
-    }
-    let off = |e: [P3; 2], t: f64| shown(lerp(e, t)).map_or(f64::INFINITY, |s| s.dist(q));
-    // Along an edge, how far its picture lies from the cursor falls then rises, even in perspective: narrowed down to it.
-    let nearest = |e: [P3; 2]| {
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..60 {
-            let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-            if off(e, a) < off(e, b) { hi = b } else { lo = a }
-        }
-        let t = (lo + hi) / 2.0;
-        (t, off(e, t))
-    };
-    let (e, t, _) = lines
-        .into_iter()
-        .map(|e| {
-            let (t, d) = nearest(e);
-            (e, t, d)
-        })
-        .filter(|(.., d)| *d <= reach)
-        .min_by(|a, b| a.2.total_cmp(&b.2))?;
-    let p = lerp(e, t);
-    Some((P2(p[0], p[1]), Some(e), ShapeSnap::Nearest))
-}
-
-/// Where pixel `at` meets floor `f`'s top in the 3D view through `cam`, in plan: on the nearest of its planes there.
-pub fn on_floor_top(m: &Model, f: &crate::model::Floor, cam: &Camera, at: (f64, f64)) -> Option<P2> {
-    let mut best: Option<(f64, P2)> = None;
-    for (ring, plane) in m.floor_faces(f) {
-        let Some(p) = cam.on_slope(at, plane) else { continue };
-        let q = P2(p[0], p[1]);
-        let inside = geom::contains(&ring, q) || geom::ring_edges(&ring).any(|(a, b)| geom::dist_to_segment(q, a, b) <= crate::model::TOL);
-        let near = cam.project(p).2;
-        if inside && near.is_finite() && best.is_none_or(|(n, _)| near > n) {
-            best = Some((near, q));
-        }
-    }
-    best.map(|(_, q)| q)
-}
-
-/// What of floor `f`'s shape a click at plan point `q` picks in a plan, within `reach` mm, as `Floor::shape_pick` does, its
-/// folding lines among its edges (`Model::shape_folds`): the nearest point or corner; else both ends of the nearest edge.
-pub fn shape_pick_plan(m: &Model, f: &crate::model::Floor, q: P2, reach: f64) -> Vec<P2> {
-    let picked = f.shape_pick(q, reach);
-    if picked.len() == 1 {
-        return picked;
-    }
-    let off = |(a, b): &(P2, P2)| geom::dist_to_segment(q, *a, *b);
-    let fold = m.shape_folds(f).into_iter().filter(|e| off(e) <= reach).min_by(|x, y| off(x).total_cmp(&off(y)));
-    let edge = match *picked.as_slice() {
-        [a, b] => Some((a, b)),
-        _ => None,
-    };
-    match (edge, fold) {
-        (Some(e), Some(g)) if off(&g) < off(&e) => vec![g.0, g.1],
-        (None, Some(g)) => vec![g.0, g.1],
-        _ => picked,
-    }
-}
-
-/// What of floor `f`'s shape a click at pixel `at` picks in the 3D view through `cam`, as `Floor::shape_pick` does in plan,
-/// within `reach` pixels: the nearest point or corner; else both ends of the nearest edge; else nothing.
-pub fn shape_pick_3d(m: &Model, f: &crate::model::Floor, cam: &Camera, at: (f64, f64), reach: f64) -> Vec<P2> {
-    let (handles, mut edges) = shape_handles(m, f);
-    edges.extend(m.shape_folds(f));
-    let q = P2(at.0, at.1);
-    let shown = |p: P3| {
-        let (x, y, z) = cam.project(p);
-        (x.is_finite() && y.is_finite() && z.is_finite()).then_some(P2(x, y))
-    };
-    let near = handles.iter().filter_map(|(plan, p)| Some((*plan, shown(*p)?.dist(q)))).filter(|(_, d)| *d <= reach);
-    if let Some((plan, _)) = near.min_by(|a, b| a.1.total_cmp(&b.1)) {
-        return vec![plan];
-    }
-    let lift = |plan: P2| handles.iter().find(|(h, _)| h.dist(plan) <= crate::model::TOL).map(|(_, p)| *p);
-    let off = |(a, b): &(P2, P2)| Some(geom::dist_to_segment(q, shown(lift(*a)?)?, shown(lift(*b)?)?));
-    edges
-        .iter()
-        .filter_map(|e| Some((*e, off(e)?)))
-        .filter(|(_, d)| *d <= reach)
-        .min_by(|x, y| x.1.total_cmp(&y.1))
-        .map_or_else(Vec::new, |((a, b), _)| vec![a, b])
-}
-
-/// A surface the line of sight through a pixel meets: the element it is of, the point it meets it at, and the surface's unit
-/// normal, turned toward the camera. What the 3D view orbits about and zooms toward, and what its tools draw on (`workplane`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Surface {
-    pub id: Id,
-    pub at: P3,
-    pub normal: P3,
-}
-
-/// Where the line of sight through pixel `at` meets the plane of triangle `p`, element `id`'s: in perspective, in front of the eye.
-pub(crate) fn surface_of(cam: &Camera, at: (f64, f64), id: Id, p: &[P3; 3]) -> Option<Surface> {
-    let n = unit(cross(sub(p[1], p[0]), sub(p[2], p[0])));
-    let on = cam.unproject(at);
-    let eye = cam.eye();
-    let (from, along) = match eye {
-        Some(eye) => (eye, unit(sub(on, eye))),
-        None => (on, mul(cam.axes().0, -1.0)),
-    };
-    let facing = dot(along, n);
-    let t = dot(sub(p[0], from), n) / facing;
-    let normal = if facing > 0.0 { mul(n, -1.0) } else { n };
-    (facing.abs() > 1e-9 && t.is_finite() && (eye.is_none() || t > 0.0)).then(|| Surface { id, at: add(from, mul(along, t)), normal })
-}
-
-/// Where the line of sight through pixel `at` meets level `id`'s plane, of `levels` (each a level, its name and its plane's corners).
-pub(crate) fn on_level(levels: &[(Id, String, [P3; 4])], cam: &Camera, at: (f64, f64), id: Id) -> Option<Surface> {
-    let (.., c) = levels.iter().find(|(l, ..)| *l == id)?;
-    surface_of(cam, at, id, &[c[0], c[1], c[2]])
-}
-
-impl Scene {
-    /// The surface pixel `at` of `image`, a picture of this scene through `cam`, shows: a triangle's, or a level's plane where it
-    /// shows the level's mark; none where it shows nothing, or a scan's point.
-    pub fn surface_in(&self, image: &Image, cam: &Camera, at: (f64, f64)) -> Option<Surface> {
-        let t = *image.hit.get(image.index(at.0, at.1)?)? as usize;
-        match self.tris.get(t) {
-            Some(tri) => surface_of(cam, at, tri.owner, &tri.p),
-            None => on_level(&self.levels, cam, at, *image.owners.get(t)?),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn stage4_along_slope_mount_preserves_square_section_and_detach() {
-        let mut s = crate::engine::Session::new();
-        let host = s
-            .execute("floor", &serde_json::json!({"boundary":[[0,0],[6000,0],[6000,4000],[0,4000]],"slope":35,"arrow":[[0,0],[6000,0]]}))
-            .unwrap()["id"]
-            .clone();
-        let id = s
-            .execute(
-                "cable_carrier",
-                &serde_json::json!({"points":[[1000,1000],[3000,1000]],"offset":1000,"end_offset":2400,"type":"Tray 100 x 50"}),
-            )
-            .unwrap()["ids"][0]
-            .as_u64()
-            .unwrap();
-        let legacy = s.model.run_geom(s.model.elements.get(id).unwrap()).unwrap();
-        let before = s.model.to_json().unwrap();
-        let mut old_file: serde_json::Value = serde_json::from_str(&before).unwrap();
-        old_file["format"] = serde_json::json!(18);
-        let (migrated, omitted) = crate::model::Model::read(&old_file.to_string()).unwrap();
-        assert!(omitted.is_empty());
-        assert_eq!(migrated.run_geom(migrated.elements.get(id).unwrap()).unwrap(), legacy);
-        s.execute("run_mount", &serde_json::json!({"id":id,"host":host,"face":"top"})).unwrap();
-        let mounted = s.model.run_geom(s.model.elements.get(id).unwrap()).unwrap();
-        assert!(mounted.roll.abs() < 1e-9, "this case must exercise the zero-roll branch");
-        let check = |model: &crate::model::Model| {
-            let g = model.run_geom(model.elements.get(id).unwrap()).unwrap();
-            let expected: Vec<_> = g.box_triangles().into_iter().flatten().collect();
-            let scene = super::Scene::new(model);
-            let actual: Vec<_> = scene.tris.iter().filter(|t| t.owner == id).flat_map(|t| t.p).collect();
-            assert!(!actual.is_empty());
-            for axis in 0..3 {
-                let low = expected.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
-                let high = expected.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
-                let actual_low = actual.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
-                let actual_high = actual.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
-                assert!(
-                    (actual_low - low).abs() < 1e-6 && (actual_high - high).abs() < 1e-6,
-                    "axis {axis}: Scene [{actual_low},{actual_high}], section [{low},{high}]"
-                );
-                if axis == 2 {
-                    let (z0, z1) = g.z_span();
-                    assert!((z0 - low).abs() < 1e-6 && (z1 - high).abs() < 1e-6);
-                } else {
-                    let footprint = g.footprint();
-                    let coord = |p: &crate::geom::P2| if axis == 0 { p.0 } else { p.1 };
-                    assert!((footprint.iter().map(coord).fold(f64::INFINITY, f64::min) - low).abs() < 1e-6);
-                    assert!((footprint.iter().map(coord).fold(f64::NEG_INFINITY, f64::max) - high).abs() < 1e-6);
-                }
-            }
-            g
-        };
-        check(&s.model);
-        s.execute("run_mount", &serde_json::json!({"id":id,"host":null})).unwrap();
-        assert_eq!(check(&s.model), mounted);
-        let saved = s.model.to_json().unwrap();
-        let (loaded, omitted) = crate::model::Model::read(&saved).unwrap();
-        assert!(omitted.is_empty());
-        assert_eq!(check(&loaded), mounted);
-        s.execute("undo", &serde_json::json!({})).unwrap();
-        s.execute("delete", &serde_json::json!({"ids":[host]})).unwrap();
-        assert_eq!(check(&s.model), mounted);
-        s.execute("undo", &serde_json::json!({})).unwrap();
-        s.execute("undo", &serde_json::json!({})).unwrap();
-        assert_eq!(s.model.to_json().unwrap(), before);
-        assert_eq!(s.model.run_geom(s.model.elements.get(id).unwrap()).unwrap(), legacy);
-    }
-
-    #[test]
-    fn stage4_mounted_rectangular_scene_has_the_physical_section() {
-        let mut session = crate::engine::Session::new();
-        let wall = session.execute("wall", &serde_json::json!({"points":[[0,0],[8000,0]]})).unwrap()["ids"][0].clone();
-        let carrier = session
-            .execute("cable_carrier", &serde_json::json!({"points":[[3000,-500],[5000,-500]],"offset":1500,"type":"Tray 100 x 50"}))
-            .unwrap()["ids"][0]
-            .as_u64()
-            .unwrap();
-        session.execute("run_mount", &serde_json::json!({"id":carrier,"host":wall,"face":"interior"})).unwrap();
-        let scene = super::Scene::new(&session.model);
-        let vertices: Vec<_> = scene.tris.iter().filter(|t| t.owner == carrier).flat_map(|t| t.p).collect();
-        assert!(!vertices.is_empty());
-        assert!(vertices.iter().all(|p| p[1] >= -150.000001 && p[1] <= -99.999999 && p[2] >= 1449.999999 && p[2] <= 1550.000001));
-    }
-
     use super::*;
-
-    #[test]
-    fn stage41_camera_projects_and_picks_each_work_plane() {
-        let camera = Camera { azimuth: -45.0, elevation: 30.0, scale: 0.15, target: [0.0; 3], width: 800, height: 600, lens: None };
-        let point = [1200.0, 450.0, 2600.0];
-        let (x, y, _) = camera.project(point);
-        for axis in 0..3 {
-            let picked = camera.on_axis_plane((x, y), axis, point[axis]).unwrap();
-            let error = sub(picked, point);
-            assert!(dot(error, error) < 1e-16);
-        }
-        let front = Camera { azimuth: 0.0, elevation: 0.0, ..camera };
-        assert!(front.on_axis_plane((x, y), 2, point[2]).is_none());
-    }
-
-    #[test]
-    fn stage4_surface_patch_detects_openings_even_with_all_corners_supported() {
-        let s = house();
-        let mut scene = Scene::new(&s.model);
-        let hit = scene.surface_hit(100002, [5000.0, -1000.0, 1500.0], [0.0, 1.0, 0.0], 2000.0).unwrap().unwrap();
-        let patch = |x0, x1, z0, z1| [[x0, -100.0, z0], [x1, -100.0, z0], [x1, -100.0, z1], [x0, -100.0, z1]];
-        assert!(scene.supports_patch(&hit, patch(4000.0, 5000.0, 500.0, 2500.0)).unwrap());
-        assert!(!scene.supports_patch(&hit, patch(1500.0, 2500.0, 500.0, 2500.0)).unwrap());
-        for point in patch(1500.0, 2500.0, 500.0, 2500.0) {
-            assert!(scene.surface_hit(hit.host, [point[0], -1000.0, point[2]], [0.0, 1.0, 0.0], 2000.0).unwrap().is_some());
-        }
-        assert!(
-            scene
-                .supports_patch(
-                    &hit,
-                    [[4000.0, -100.0, 1500.0], [4500.0, -100.0, 2000.0], [5000.0, -100.0, 1500.0], [4500.0, -100.0, 1000.0]]
-                )
-                .unwrap()
-        );
-        assert!(!scene.supports_patch(&hit, patch(-500.0, 500.0, 500.0, 2500.0)).unwrap());
-        assert!(scene.supports_patch(&hit, patch(4000.0, 4000.0, 500.0, 2500.0)).is_err());
-        let mut displaced = patch(4000.0, 5000.0, 500.0, 2500.0);
-        displaced[0][1] += 1.0;
-        assert!(scene.supports_patch(&hit, displaced).is_err());
-        let invalid_normal = SurfaceHit { normal: [0.0; 3], ..hit.clone() };
-        assert!(scene.supports_patch(&invalid_normal, patch(4000.0, 5000.0, 500.0, 2500.0)).is_err());
-        // Overlaps must not compensate for the missing surface inside the opening.
-        let count = scene.tris.len();
-        for i in 0..count {
-            if let Some(tri) = scene.tris.get(i) {
-                scene.tris.push(tri);
-            }
-            let face = scene.faces[i];
-            Arc::make_mut(&mut scene.faces).push(face);
-        }
-        assert!(!scene.supports_patch(&hit, patch(1500.0, 2500.0, 500.0, 2500.0)).unwrap());
-    }
-
-    #[test]
-    fn stage4_surface_ray_respects_wall_faces_openings_and_distance() {
-        let s = house();
-        let scene = Scene::new(&s.model);
-        let hit = scene.surface_hit(100002, [5000.0, -1000.0, 1500.0], [0.0, 7.0, 0.0], 2000.0).unwrap().unwrap();
-        assert_eq!(hit.host, 100002);
-        assert_eq!(hit.face, "interior");
-        assert_eq!(hit.point, [5000.0, -100.0, 1500.0]);
-        assert_eq!(hit.normal, [0.0, -1.0, 0.0]);
-        assert!((hit.distance - 900.0).abs() < 1e-8);
-        assert!(scene.surface_hit(100002, [5000.0, -1000.0, 1500.0], [0.0, 1.0, 0.0], 899.0).unwrap().is_none());
-        assert!(scene.surface_hit(100002, [2000.0, -1000.0, 1000.0], [0.0, 1.0, 0.0], 2000.0).unwrap().is_none());
-        assert!(scene.surface_hit(100002, [9000.0, -1000.0, 1000.0], [0.0, 1.0, 0.0], 2000.0).unwrap().is_none());
-        let inside = scene.surface_hit(100002, [5000.0, 1000.0, 1500.0], [0.0, -1.0, 0.0], 2000.0).unwrap().unwrap();
-        assert_eq!(inside.face, "exterior");
-        assert!(dot(sub(inside.normal, [0.0, 1.0, 0.0]), sub(inside.normal, [0.0, 1.0, 0.0])) < 1e-20);
-        let floor = scene.surface_hit(100008, [5000.0, 3000.0, 1000.0], [0.0, 0.0, -1.0], 2000.0).unwrap().unwrap();
-        assert_eq!(floor.face, "top");
-        assert!((floor.normal[2] - 1.0).abs() < 1e-10);
-        for (origin, direction, reach) in [
-            ([f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], 1000.0),
-            ([0.0; 3], [0.0; 3], 1000.0),
-            ([0.0; 3], [0.0, f64::INFINITY, 0.0], 1000.0),
-            ([0.0; 3], [0.0, 1.0, 0.0], -1.0),
-        ] {
-            assert!(scene.surface_hit(100002, origin, direction, reach).is_err());
-        }
-    }
-
-    #[test]
-    fn a_sections_scene_holds_what_can_show_and_its_picture_is_the_whole_scenes() {
-        use crate::sample::tower::{Drawings, Plate, drawn};
-        let m = drawn(Plate::SMALL, 3, Drawings { annotation: false, sheets: true }).unwrap();
-        let whole = Scene::new(&m);
-        let (solids, placed, boxes) = solids_and_extremes(&m);
-        let solids = PreparedSolids::Owned(solids);
-        let mut ranges: HashMap<Id, std::ops::Range<usize>> = HashMap::new();
-        for (i, s) in solids.iter().enumerate() {
-            ranges.entry(s.owner()).and_modify(|r| r.end = i + 1).or_insert(i..i + 1);
-        }
-        for name in ["North Elevation", "South Elevation", "East Elevation", "West Elevation", "Section A"] {
-            let id = m
-                .elements
-                .iter()
-                .find_map(|(id, e)| matches!(e, Element::Section(v) | Element::Elevation(v) if v.name == name).then_some(*id))
-                .unwrap();
-            let view = crate::render::section_fit(&m, id, 900, 600);
-            let (cam, clip) = crate::render::section_camera(&m, id, view).unwrap();
-            let look = Look::of(&m, id);
-            let lean = Scene::section(&m, (&solids, &ranges, &placed, &boxes), &cam, &clip, &look);
-            lean.cut_in(&cam, &clip, &[], &look).same_as(&whole.cut_in(&cam, &clip, &[], &look)).unwrap();
-            // The furniture behind the facade, and the rooms' services, are left out.
-            assert!(lean.tris.len() * 4 < whole.tris.len(), "{name}: {} of {} triangles", lean.tris.len(), whole.tris.len());
-        }
-    }
-
-    #[test]
-    fn background_coverage_includes_geometry_without_a_named_face() {
-        let image = Image {
-            width: 2,
-            height: 1,
-            rgba: vec![255; 8],
-            hit: Arc::new(vec![0, u32::MAX]),
-            depth: Arc::new(vec![1.0, f32::INFINITY]),
-            owners: Arc::new(vec![Id::MAX]),
-            faces: Arc::new(vec![FaceName::None]),
-            opaque_hit: None,
-            section_paint: None,
-        };
-        assert!(image.covered(0.0, 0.0));
-        assert_eq!(image.face(0.0, 0.0), None);
-        assert_eq!(image.pick(0.0, 0.0), None, "linked geometry is covered even though it cannot be picked");
-        assert!(!image.covered(1.0, 0.0));
-        assert!(!image.covered(-1.0, 0.0));
-        assert!(!image.covered(2.0, 0.0));
-    }
 
     #[test]
     fn a_picture_draws_every_point_up_to_its_budget_and_an_even_share_past_it() {
@@ -5257,15 +1960,7 @@ mod tests {
                     let keep = |t: &Tri| !t.owner.is_multiple_of(3);
                     let light = |i| Some([0.65 + (i % 7) as f64 * 0.01, 0.75, 0.95]);
                     scene.raster_reference((&cam, clipping, None), (w, h), keep, front, &light, (&mut rd, &mut rh, &mut rl));
-                    scene.raster_cancellable::<128>(
-                        (&cam, clipping, None),
-                        (w, h),
-                        keep,
-                        front,
-                        &light,
-                        (&mut d, &mut hit, &mut l),
-                        &|| false,
-                    );
+                    scene.raster((&cam, clipping, None), (w, h), keep, front, &light, (&mut d, &mut hit, &mut l));
                     assert_eq!(d, rd, "depth {w}x{h}");
                     assert_eq!(hit, rh, "picking {w}x{h}");
                     assert_eq!(l, rl, "lighting {w}x{h}");
@@ -5276,7 +1971,7 @@ mod tests {
 
     #[test]
     fn coplanar_triangles_share_a_plane_and_degenerate_ones_each_their_own() {
-        let tri = |p: [P3; 3]| Tri { p, owner: 1, color: EDGE, tex: 0, curve: None, vis: 0 };
+        let tri = |p: [P3; 3]| Tri { p, owner: 1, color: EDGE, tex: 0, curve: None };
         // A face's triangles a micron off its plane, as a file rounds them, are one plane;
         // triangles with no area are each their own, and many of them stay quick.
         let mut tris: Vec<Tri> = (0..200)
@@ -5314,16 +2009,7 @@ mod tests {
 
     #[test]
     fn a_meshs_facets_that_turn_little_read_as_one_surface_and_its_creases_keep_their_edges() {
-        let mesh = |owner, tris: Vec<[P3; 3]>| Solid::Mesh {
-            owner,
-            color: EDGE,
-            tex: 0,
-            caps: tris.len(),
-            round: false,
-            cut: false,
-            tris,
-            vis: 0,
-        };
+        let mesh = |owner, tris: Vec<[P3; 3]>| Solid::Mesh { owner, color: EDGE, tex: 0, caps: tris.len(), round: false, cut: false, tris };
         // Each cylinder's planes: its sides one surface where they turn 20° or less at their edges,
         // else a plane to each side; and a plane to each cap, however many triangles make it.
         for (n, planes_of) in [(4, 6), (8, 10), (16, 18), (20, 3), (24, 3), (64, 3)] {
@@ -5370,38 +2056,6 @@ mod tests {
         )
         .unwrap();
         s
-    }
-
-    #[test]
-    fn the_batch_scene_matches_the_flat_scene() {
-        let mut s = house();
-        s.script(
-            r##"material {"name":"White","color":"#fcfafa"}
-                paint {"ids":[100002],"face":"exterior","material":"White"}
-                wall {"points":[[10000,0],[16000,0]],"arc":90}"##,
-        )
-        .unwrap();
-        let m = &s.model;
-        let mut flat = Vec::new();
-        for solid in solids(m).into_iter().flat_map(|s| layered(m, s)) {
-            solid.tris(&mut flat);
-        }
-        let spans = spans_of(flat.iter().copied());
-        for span in &spans {
-            local_curves(&mut flat[span.at.clone()]);
-        }
-        let rules = rules_of(m, spans.iter().map(|s| s.id));
-        let faces: Vec<_> = flat.iter().map(|t| rules.get(&t.owner).map_or("", |r| r.face(&t.p))).collect();
-        painted(m, &mut flat, &faces);
-        let mut table = PlaneTable::default();
-        let planes: Vec<_> = flat.iter().map(|t| plane_number(table.assign(t))).collect();
-        let scene = Scene::new(m);
-        assert!(flat.iter().any(|t| t.curve.is_some()));
-        assert_eq!(scene.spans, spans);
-        assert!(scene.faces.iter().map(|f| f.name()).eq(faces));
-        assert_eq!(scene.planes, planes);
-        assert_eq!(scene.smooth, corner_normals(&flat));
-        assert_eq!(scene.tris.iter().collect::<Vec<_>>(), flat);
     }
 
     fn view(s: &Session) -> (Camera, Image) {
@@ -5478,8 +2132,7 @@ mod tests {
     fn a_curves_corners_take_the_normals_of_the_surface_they_are_on() {
         let n = 24;
         let mut out = Vec::new();
-        Solid::Mesh { owner: 1, color: EDGE, tex: 0, caps: 0, round: false, cut: false, tris: cylinder(n, 200.0, 450.0), vis: 0 }
-            .tris(&mut out);
+        Solid::Mesh { owner: 1, color: EDGE, tex: 0, caps: 0, round: false, cut: false, tris: cylinder(n, 200.0, 450.0) }.tris(&mut out);
         let normals = corner_normals(&out);
         // Its caps are flat faces: none. Each corner of its sides points straight out from the axis, the top
         // ones as the bottom ones (two triangles meet at some corners, one at others).
@@ -5498,13 +2151,13 @@ mod tests {
         let mut roofed = cylinder(n, 200.0, 450.0);
         roofed.extend((0..n).map(|k| [ring(k), ring(k + 1), [0.0, 0.0, 850.0]]));
         let mut out = Vec::new();
-        Solid::Mesh { owner: 1, color: EDGE, tex: 0, caps: 0, round: false, cut: false, tris: roofed, vis: 0 }.tris(&mut out);
+        Solid::Mesh { owner: 1, color: EDGE, tex: 0, caps: 0, round: false, cut: false, tris: roofed }.tris(&mut out);
         let normals = corner_normals(&out);
         let normal = |i: usize| normals[i].as_deref().unwrap();
         assert!((2 * n..4 * n).all(|i| normal(i).iter().all(|v| v[2].abs() < 1e-9)));
         assert!((4 * n..5 * n).all(|i| normal(i)[0][2] > 0.4 && normal(i)[1][2] > 0.4 && normal(i)[2][2] > 1.0 - 1e-9));
         // Triangles with corners that aren't numbers, or no area, have none, and don't crash it.
-        let odd = |p: [P3; 3]| Tri { p, owner: 1, color: EDGE, tex: 0, curve: Some((1, 0)), vis: 0 };
+        let odd = |p: [P3; 3]| Tri { p, owner: 1, color: EDGE, tex: 0, curve: Some((1, 0)) };
         let odd = [
             odd([[f64::NAN; 3]; 3]),
             odd([[f64::INFINITY; 3]; 3]),
@@ -5641,43 +2294,6 @@ mod tests {
         s
     }
 
-    #[test]
-    fn a_glass_layer_lets_what_is_behind_a_wall_show_through_in_a_plain_view() {
-        let build = |layer: &str, columns: bool| {
-            let mut s = Session::new();
-            s.script(&format!(
-                r#"type {{"category": "wall", "name": "Curtain", "layers": [{{"function": "structure", "material": "{layer}", "thickness": 100}}]}}
-                   wall {{"points": [[0,0],[8000,0]], "type": "Curtain"}}"#
-            ))
-            .unwrap();
-            if columns {
-                s.script("column {\"at\": [3500, -900]}\ncolumn {\"at\": [3500, 900]}").unwrap();
-            }
-            s
-        };
-        let (glass, plain_wall) = (build("Glass", true), build("Concrete block", true));
-        // One camera for all four, so the pictures line up.
-        let cam = Scene::new(&glass.model).fit(AZIMUTH, ELEVATION, 400, 300);
-        let render = |s: &Session| {
-            let img = Scene::new(&s.model).render(&cam, &[]);
-            let wall = s.model.elements.iter().find(|(_, e)| matches!(e, Element::Wall(_))).map(|(id, _)| *id);
-            (img, wall)
-        };
-        let (g, gw) = render(&glass);
-        let (o, ow) = render(&plain_wall);
-        let (g0, _) = render(&build("Glass", false));
-        let (o0, _) = render(&build("Concrete block", false));
-        let covered =
-            |img: &Image, wall| (0..400 * 300).filter(|i| img.pick((i % 400) as f64, (i / 400) as f64) == wall).collect::<Vec<_>>();
-        let differs =
-            |a: &Image, b: &Image, px: &[usize]| px.iter().filter(|i| a.rgba[**i * 4..**i * 4 + 3] != b.rgba[**i * 4..**i * 4 + 3]).count();
-        let (gc, oc) = (covered(&g, gw), covered(&o, ow));
-        assert!(gc.len() > 300 && oc.len() > 300);
-        assert!(differs(&g, &g0, &gc) > 50, "a column behind the glass shows through it");
-        let (seen, not) = (differs(&g, &g0, &gc), differs(&o, &o0, &oc));
-        assert!(not * 10 < seen, "and not through an opaque wall: {not} against {seen} pixels");
-    }
-
     /// A height in the middle of a brick course (each 75 mm), up a wall.
     const COURSE: f64 = 1537.5;
 
@@ -5809,8 +2425,8 @@ mod tests {
         let timber = s.model.materials["Timber"].color;
         assert_eq!(before.tris.len(), after.tris.len());
         let (mut painted, mut kept) = (0, 0);
-        for (i, (a, b)) in before.tris.iter().zip(after.tris.iter()).enumerate() {
-            if a.owner == 100004 && after.faces[i].name() == "exterior" {
+        for (i, (a, b)) in before.tris.iter().zip(&after.tris).enumerate() {
+            if a.owner == 100004 && after.faces[i] == "exterior" {
                 assert_eq!(b.color, Rgb(timber[0], timber[1], timber[2]), "triangle {i}");
                 painted += 1;
             } else {
@@ -5818,7 +2434,7 @@ mod tests {
                     (a.color, a.tex),
                     (b.color, b.tex),
                     "triangle {i}: the {:?} face of {} keeps what it was",
-                    after.faces[i].name(),
+                    after.faces[i],
                     a.owner
                 );
                 kept += usize::from(a.owner == 100004);
@@ -5890,326 +2506,6 @@ mod tests {
     }
 
     #[test]
-    fn a_perspective_camera_sees_the_nearer_of_two_like_things_larger_and_orbits_pans_and_zooms_as_ever() {
-        let s = house();
-        let scene = Scene::new(&s.model);
-        let flat = scene.fit(AZIMUTH, ELEVATION, 400, 300);
-        let cam = scene.fit_from(Camera { lens: Some(LENS), ..flat }, &Look::default());
-        // All the house is in the picture, and the eye stands back from the target as far as the lens and scale say.
-        for (x, y) in [(0.0, 0.0), (8000.0, 0.0), (8000.0, 6000.0), (0.0, 6000.0)] {
-            for z in [0.0, 3000.0] {
-                let (px, py) = at(&cam, [x, y, z]);
-                assert!((0.0..400.0).contains(&px) && (0.0..300.0).contains(&py), "[{x}, {y}, {z}] at {px}, {py}");
-            }
-        }
-        let d = cam.eye_distance().unwrap();
-        assert!((d - 400.0 * LENS / FILM / cam.scale).abs() < 1e-6);
-        assert_eq!(flat.eye_distance(), None, "a parallel view has no eye");
-        // The south-east corner is nearer the eye than the north-west one: its 3 m of height is longer in the picture.
-        let tall = |x: f64, y: f64| at(&cam, [x, y, 0.0]).1 - at(&cam, [x, y, 3000.0]).1;
-        assert!(tall(8000.0, 0.0) > tall(0.0, 6000.0) * 1.1, "{} {}", tall(8000.0, 0.0), tall(0.0, 6000.0));
-        let even = |x: f64, y: f64| at(&flat, [x, y, 0.0]).1 - at(&flat, [x, y, 3000.0]).1;
-        assert!((even(8000.0, 0.0) - even(0.0, 6000.0)).abs() < 1e-9, "parallel, they are as long");
-        // Nearer is larger in depth, and a pixel's depth gives back the point it shows.
-        let (near, far) = (cam.project([8000.0, 0.0, 0.0]), cam.project([0.0, 6000.0, 0.0]));
-        assert!(near.2 > far.2);
-        let back = cam.point_at((near.0, near.1), near.2);
-        assert!(dist(back, [8000.0, 0.0, 0.0]) < 1e-6, "{back:?}");
-        // Behind the eye, nothing.
-        let behind = add(cam.eye().unwrap(), mul(sub(cam.eye().unwrap(), cam.target), 0.5));
-        assert!(cam.project(behind).0.is_nan());
-        // Orbit, pan and zoom as a parallel view does: the target in the middle, the point under the cursor kept.
-        let turned = cam.orbit(90.0, 10.0);
-        let (x, y) = at(&turned, turned.target);
-        assert!((x - 200.0).abs() < 1e-9 && (y - 150.0).abs() < 1e-9);
-        assert!((turned.eye_distance().unwrap() - d).abs() < 1e-9, "orbiting keeps the eye as far off");
-        let p = cam.unproject((100.0, 80.0));
-        let (x, y) = at(&cam.pan((100.0, 80.0), (150.0, 120.0)), p);
-        assert!((x - 150.0).abs() < 1e-6 && (y - 120.0).abs() < 1e-6);
-        let zoomed = cam.zoom(2.0, (100.0, 80.0));
-        let (x, y) = at(&zoomed, p);
-        assert!((x - 100.0).abs() < 1e-6 && (y - 80.0).abs() < 1e-6);
-        assert!((zoomed.eye_distance().unwrap() - d / 2.0).abs() < 1e-6, "zooming in walks the eye in");
-        // A wider picture or a longer lens leaves the eye where it stood.
-        for next in [cam.sized(800, 300, Some(LENS)), cam.sized(400, 300, Some(85.0))] {
-            assert!(dist(next.eye().unwrap(), cam.eye().unwrap()) < 1e-6);
-        }
-        assert_eq!(cam.sized(400, 300, None).eye(), None, "back to parallel");
-        assert_eq!(flat.sized(400, 300, Some(LENS)).scale, flat.scale, "into perspective, the target keeps its scale");
-        // The eye raised to 1.6 m: the target stays, and the eye is that high, as far across the plan from it.
-        let low = cam.with_eye_elevation(1600.0);
-        let eye = low.eye().unwrap();
-        assert!((eye[2] - 1600.0).abs() < 1e-6 && dist(low.target, cam.target) < 1e-9, "{eye:?}");
-        let across = |c: &Camera| (c.eye().unwrap()[0] - c.target[0]).hypot(c.eye().unwrap()[1] - c.target[1]);
-        assert!((across(&low) - across(&cam)).abs() < 1e-6);
-        assert_eq!(low.eye_elevation(), Some(eye[2]));
-        // A drag from a point's picture to another's moves it along an axis by as far as they are apart, however foreshortened.
-        let (a, b) = ([8000.0, 0.0, 3000.0], [8000.0, 0.0, 500.0]);
-        let moved = cam.along(2, a, at(&cam, a), at(&cam, b)).unwrap();
-        assert!((moved + 2500.0).abs() < 1e-6, "{moved}");
-        let moved = cam.along(1, a, at(&cam, a), at(&cam, [8000.0, 4000.0, 3000.0])).unwrap();
-        assert!((moved - 4000.0).abs() < 1e-6, "{moved}");
-    }
-
-    #[test]
-    fn a_3d_view_is_turned_to_perspective_through_a_lens_and_back_and_renders_so() {
-        use serde_json::json;
-        let mut s = house();
-        let lens = |s: &Session| match s.model.default_3d().and_then(|v| s.model.elements.get(v)) {
-            Some(Element::View3D(v)) => v.perspective.filter(|p| p.on).map(|p| p.lens),
-            _ => None,
-        };
-        assert_eq!(lens(&s), None, "parallel to begin with");
-        let r = s.execute("perspective", &json!({})).unwrap();
-        assert_eq!((r["on"].as_bool(), r["lens"].as_f64()), (Some(true), Some(LENS)));
-        assert_eq!(lens(&s), Some(LENS));
-        s.execute("perspective", &json!({"lens": 50})).unwrap();
-        assert_eq!(lens(&s), Some(50.0));
-        // A lens no camera has, or a view that isn't 3D, is refused and changes nothing.
-        for bad in [json!({"lens": 2}), json!({"lens": 5000}), json!({"lens": "long"}), json!({"on": "yes"}), json!({"view": "Level 1"})] {
-            assert!(s.execute("perspective", &bad).is_err(), "{bad}");
-        }
-        assert_eq!(lens(&s), Some(50.0));
-        // The 3D view renders as its camera sees it, and from as high as the eye is put.
-        let png = |r: &serde_json::Value| r["pngBase64"].as_str().map(str::len);
-        let seen = s.execute("render", &json!({"view": "{3D}", "width": 200, "height": 150})).unwrap();
-        assert_eq!(seen["lens"].as_f64(), Some(50.0));
-        let low = s.execute("render", &json!({"view": "{3D}", "width": 200, "height": 150, "eye_elevation": 1600})).unwrap();
-        assert!((low["eye_elevation"].as_f64().unwrap() - 1600.0).abs() < 1e-6);
-        assert_ne!(png(&seen), png(&low));
-        // Turned off, it keeps its lens for when it's turned on again.
-        let r = s.execute("perspective", &json!({"on": false})).unwrap();
-        assert_eq!((r["on"].as_bool(), r["lens"].as_f64()), (Some(false), Some(50.0)));
-        assert_eq!(lens(&s), None);
-        let flat = s.execute("render", &json!({"view": "{3D}", "width": 200, "height": 150})).unwrap();
-        assert!(flat["lens"].is_null() && flat["eye_elevation"].is_null());
-        assert!(s.execute("render", &json!({"view": "{3D}", "eye_elevation": 1600})).is_err(), "a parallel view has no eye");
-        s.execute("perspective", &json!({"on": true})).unwrap();
-        assert_eq!(lens(&s), Some(50.0));
-        // It is the view's, and saved with it.
-        let reopened = crate::model::Model::read(&s.model.to_json().unwrap()).unwrap().0;
-        assert!(
-            matches!(reopened.default_3d().and_then(|v| reopened.elements.get(v)), Some(Element::View3D(v)) if v.perspective.is_some())
-        );
-    }
-
-    fn dist(a: P3, b: P3) -> f64 {
-        dot(sub(a, b), sub(a, b)).sqrt()
-    }
-
-    /// The `camera` command: it creates a named perspective 3D view from an eye and a target, changes an
-    /// existing one, and reads a camera back, as MCP and the desktop use it.
-    #[test]
-    fn a_camera_command_makes_and_reads_a_camera_view_from_an_eye_and_a_target() {
-        use serde_json::json;
-        let mut s = house();
-        // The camera and the lit lens of the view named `name`, if it is a 3D view with one.
-        let camera = |s: &Session, name: &str| -> Option<(crate::model::ViewCamera, Option<f64>)> {
-            s.model.elements.iter().find_map(|(_, e)| match e {
-                Element::View3D(v) if v.name == name => Some((v.camera?, v.perspective.filter(|p| p.on).map(|p| p.lens))),
-                _ => None,
-            })
-        };
-        // Creation: a new view stands where the eye looks at the target, in perspective, named by number.
-        let eye = [-5000.0, -4000.0, 1600.0];
-        let target = [4000.0, 3000.0, 1200.0];
-        let r = s.execute("camera", &json!({"eye": eye, "target": target})).unwrap();
-        let id = r["id"].as_u64().unwrap();
-        assert_eq!(r["name"].as_str(), Some("Camera 1"));
-        assert_eq!((r["eye"].clone(), r["target"].clone()), (json!(eye), json!(target)));
-        assert_eq!((r["lens"].as_f64(), r["perspective"].as_bool()), (Some(LENS), Some(true)));
-        assert_eq!(camera(&s, "Camera 1").map(|(_, l)| l), Some(Some(LENS)));
-        assert!(matches!(s.model.elements.get(id), Some(Element::View3D(v)) if v.name == "Camera 1"));
-        // A second camera is named after the first's.
-        let r2 = s.execute("camera", &json!({"eye": [0.0, -8000.0, 1700.0], "target": [4000.0, 3000.0, 1000.0], "lens": 24})).unwrap();
-        assert_eq!(r2["name"].as_str(), Some("Camera 2"));
-        assert_eq!(r2["lens"].as_f64(), Some(24.0));
-        // Changing a view's camera keeps its id and its number.
-        let moved = s.execute("camera", &json!({"view": "Camera 1", "eye": [-6000.0, -5000.0, 2000.0], "target": target})).unwrap();
-        assert_eq!(moved["view"].as_u64(), Some(id));
-        assert_eq!(camera(&s, "Camera 1").map(|(c, _)| c.eye), Some([-6000.0, -5000.0, 2000.0]));
-        // Its lens (its angle of view) changes on the same view, keeping its id and its points.
-        let relensed =
-            s.execute("camera", &json!({"view": "Camera 1", "eye": [-6000.0, -5000.0, 2000.0], "target": target, "lens": 50})).unwrap();
-        assert_eq!((relensed["view"].as_u64(), relensed["lens"].as_f64()), (Some(id), Some(50.0)));
-        assert_eq!(camera(&s, "Camera 1").map(|(c, l)| (c.eye, l)), Some(([-6000.0, -5000.0, 2000.0], Some(50.0))));
-        // Reading the default `{3D}` before it was ever made: no camera, not in perspective, and reading made nothing.
-        let before = s.execute("camera", &json!({"view": "{3D}"})).unwrap();
-        assert_eq!(
-            (before["eye"].clone(), before["target"].clone(), before["perspective"].clone()),
-            (json!(null), json!(null), json!(false))
-        );
-        assert!(s.model.default_3d().is_none(), "reading made nothing");
-        // A lens alone on a view with no camera yet has no points to keep: refused, and it makes nothing.
-        assert!(s.execute("camera", &json!({"view": "{3D}", "lens": 50})).is_err());
-        assert!(s.model.default_3d().is_none(), "a refused change made nothing");
-        // The default 3D view can be given a camera too, by name.
-        s.execute("camera", &json!({"view": "{3D}", "eye": [0.0, -12000.0, 9000.0], "target": [4000.0, 3000.0, 1500.0]})).unwrap();
-        assert!(matches!(s.model.default_3d().and_then(|v| s.model.elements.get(v)), Some(Element::View3D(v)) if v.camera.is_some()));
-        // Reading: the camera comes back with its lens; a view without one says so.
-        let read = s.execute("camera", &json!({"view": "Camera 1"})).unwrap();
-        assert_eq!((read["eye"].clone(), read["target"].clone()), (json!([-6000.0, -5000.0, 2000.0]), json!(target)));
-        assert_eq!((read["lens"].as_f64(), read["perspective"].as_bool()), (Some(50.0), Some(true)));
-        // A lens alone is a change, not a read: it keeps the eye and the target.
-        let relensed_only = s.execute("camera", &json!({"view": "Camera 1", "lens": 80})).unwrap();
-        assert_eq!(
-            (relensed_only["eye"].clone(), relensed_only["target"].clone(), relensed_only["lens"].as_f64()),
-            (json!([-6000.0, -5000.0, 2000.0]), json!(target), Some(80.0))
-        );
-        // A point alone moves just that point; the other stays where the camera had it.
-        let eyed_only = s.execute("camera", &json!({"view": "Camera 1", "eye": [-7000.0, -4000.0, 2100.0]})).unwrap();
-        assert_eq!(eyed_only["target"], json!(target));
-        assert_eq!(camera(&s, "Camera 1").map(|(c, l)| (c.eye, l)), Some(([-7000.0, -4000.0, 2100.0], Some(80.0))));
-        // Changed camera, still read back.
-        let plain = s.execute("camera", &json!({"view": "Camera 2"})).unwrap();
-        assert_eq!(plain["eye"], json!([0.0, -8000.0, 1700.0]));
-        // The built camera's eye and target are the ones given (the render path uses them).
-        let built = Camera::at(eye, target, LENS, 400, 300);
-        assert!((built.eye().unwrap()[0] - eye[0]).abs() < 1e-6 && dist(built.eye().unwrap(), eye) < 1e-6, "{:?}", built.eye());
-        assert_eq!(built.target, target);
-        assert_eq!(built.lens, Some(LENS));
-        // It is saved with the project and read back.
-        let reopened = crate::model::Model::read(&s.model.to_json().unwrap()).unwrap().0;
-        let again = reopened.elements.iter().find(|(_, e)| matches!(e, Element::View3D(v) if v.name == "Camera 1"));
-        assert!(again.is_some_and(|(_, e)| matches!(e, Element::View3D(v) if v.camera.is_some())), "the camera is saved");
-    }
-
-    /// What the `camera` command refuses: an eye at the target, bad coordinates, a lens no camera has, a view that
-    /// isn't 3D, and a missing eye or target when one is asked for.
-    #[test]
-    fn the_camera_command_refuses_what_no_camera_would_be() {
-        use serde_json::json;
-        let mut s = house();
-        let eye = [0.0, -8000.0, 1600.0];
-        let target = [4000.0, 3000.0, 1200.0];
-        for bad in [
-            json!({"eye": eye, "target": eye}),
-            json!({"eye": eye}),
-            json!({"target": target}),
-            json!({"eye": [f64::MAX, 0.0, 0.0], "target": target}),
-            json!({"eye": "far", "target": target}),
-            json!({"eye": [0.0, -8000.0], "target": target}),
-            json!({"eye": eye, "target": target, "lens": 2}),
-            json!({"eye": eye, "target": target, "lens": 5000}),
-            json!({"view": "Level 1", "eye": eye, "target": target}),
-            json!({"view": "nowhere", "eye": eye, "target": target}),
-        ] {
-            assert!(s.execute("camera", &bad).is_err(), "{bad}");
-        }
-        // A changed view stays as it was after a refused change.
-        s.execute("camera", &json!({"eye": eye, "target": target})).unwrap();
-        s.execute("camera", &json!({"view": "Camera 1", "eye": [1000.0, -9000.0, 1700.0], "target": target})).unwrap();
-        assert!(s.execute("camera", &json!({"view": "Camera 1", "eye": eye, "target": eye})).is_err());
-        assert!(
-            matches!(
-                s.model.elements.iter().find(|(_, e)| matches!(e, Element::View3D(v) if v.name == "Camera 1")),
-                Some((_, Element::View3D(v))) if v.camera == Some(crate::model::ViewCamera { eye: [1000.0, -9000.0, 1700.0], target })
-            ),
-            "the refused change left the camera alone"
-        );
-    }
-
-    /// A camera view renders from its own eye through its lens, and its picture differs from the default's.
-    #[test]
-    fn a_camera_view_renders_from_where_its_camera_stands() {
-        use serde_json::json;
-        let mut s = house();
-        s.execute("camera", &json!({"eye": [-5000.0, -4000.0, 1600.0], "target": [4000.0, 3000.0, 1200.0]})).unwrap();
-        let png = |r: &serde_json::Value| r["pngBase64"].as_str().map(str::len);
-        let named = s.execute("render", &json!({"view": "Camera 1", "width": 300, "height": 200})).unwrap();
-        assert_eq!(named["kind"].as_str(), Some("3D view"));
-        assert_eq!(named["eye"], json!([-5000.0, -4000.0, 1600.0]));
-        assert_eq!(named["lens"].as_f64(), Some(LENS));
-        assert!(png(&named).is_some());
-        // The default 3D view, fitted over the model, looks different.
-        let flat = s.execute("render", &json!({"view": "{3D}", "width": 300, "height": 200})).unwrap();
-        assert_ne!(png(&named), png(&flat));
-        // Rendering the camera again is stable.
-        let again = s.execute("render", &json!({"view": "Camera 1", "width": 300, "height": 200})).unwrap();
-        assert_eq!(png(&named), png(&again));
-        // A camera view renders through its lens, and asks for a usable picture.
-        assert!(s.execute("render", &json!({"view": "Camera 1", "width": 5})).is_ok());
-    }
-
-    /// A camera stands on its level's plan: its mark is drawn there and picks as the view; another level's plan doesn't show it.
-    #[test]
-    fn a_camera_shows_on_its_levels_plan_and_a_pick_there_finds_it() {
-        use serde_json::json;
-        let mut s = house();
-        let r = s.execute("camera", &json!({"eye": [12000.0, 3000.0, 1600.0], "target": [4000.0, 3000.0, 1200.0]})).unwrap();
-        let id = r["id"].as_u64().unwrap();
-        let d = crate::render::plan(&s.model, 100000, 900, 700);
-        assert!(d.owners.iter().flatten().any(|o| *o == id), "its mark is on Level 1's plan");
-        assert_eq!(d.pick(d.view.px(P2(12000.0, 3000.0)), 8.0), Some(id), "a pick at its eye finds the view");
-        // Level 2's plan doesn't show it: the camera stands on Level 1.
-        let up = crate::render::plan(&s.model, 100001, 900, 700);
-        assert!(!up.owners.iter().flatten().any(|o| *o == id), "not on another level's plan");
-        // Raised through Level 2's mark, it stands on Level 2's plan at once: the level follows the eye.
-        s.execute("camera", &json!({"view": "Camera 1", "eye": [12000.0, 3000.0, 4000.0]})).unwrap();
-        assert!(!crate::render::plan(&s.model, 100000, 900, 700).owners.iter().flatten().any(|o| *o == id), "gone from Level 1");
-        assert!(
-            crate::render::plan(&s.model, 100001, 900, 700).owners.iter().flatten().any(|o| *o == id),
-            "its mark follows its eye to Level 2"
-        );
-    }
-
-    /// Moving or mirroring a camera's mark on the plan takes the camera as a whole (each point keeping its height); a view
-    /// with no camera of its own still has no place in plan.
-    #[test]
-    fn a_camera_view_moves_on_the_plan_as_a_whole() {
-        use serde_json::json;
-        let mut s = house();
-        let r = s.execute("camera", &json!({"eye": [1500.0, -2200.0, 1600.0], "target": [5000.0, 3000.0, 1200.0]})).unwrap();
-        let id = r["id"].as_u64().unwrap();
-        let cam = |s: &Session| match s.model.elements.get(id) {
-            Some(Element::View3D(v)) => v.camera,
-            _ => None,
-        };
-        // Dragged east and north: both points go, each keeping its height.
-        s.execute("move", &json!({"ids": [id], "by": [2000.0, 500.0]})).unwrap();
-        assert_eq!(
-            cam(&s),
-            Some(crate::model::ViewCamera { eye: [3500.0, -1700.0, 1600.0], target: [7000.0, 3500.0, 1200.0] }),
-            "the mark drags the camera with it"
-        );
-        assert_eq!(s.model.check(), Ok(()));
-        // Mirrored over the east-west line: it looks back the other way, still at its heights.
-        s.execute("mirror", &json!({"ids": [id], "axis": [[0.0, 0.0], [1000.0, 0.0]]})).unwrap();
-        assert_eq!(
-            cam(&s),
-            Some(crate::model::ViewCamera { eye: [3500.0, 1700.0, 1600.0], target: [7000.0, -3500.0, 1200.0] }),
-            "a mirror image flips it in plan, keeping its heights"
-        );
-        // The default `{3D}`, with no camera of its own, still has nothing to move.
-        s.execute("perspective", &json!({})).unwrap();
-        let flat = s.model.default_3d().unwrap_or_default();
-        let e = s.execute("move", &json!({"ids": [flat], "by": [100.0, 0.0]})).unwrap_err();
-        assert!(e.contains("has no place in plan"), "{e}");
-    }
-
-    #[test]
-    fn a_perspective_picture_shows_and_picks_what_it_sees_and_cuts_away_what_is_behind_the_eye() {
-        let s = house();
-        let scene = Scene::new(&s.model);
-        let cam = scene.fit_from(Camera { lens: Some(LENS), ..scene.fit(AZIMUTH, ELEVATION, 400, 300) }, &Look::default());
-        let img = scene.render(&cam, &[]);
-        // The wall along the south, at its middle, picks as a wall.
-        let (x, y) = at(&cam, [4000.0, 0.0, 1500.0]);
-        let wall = img.pick(x, y).and_then(|id| s.model.elements.get(id)).map(|e| e.category());
-        assert_eq!(wall, Some("wall"));
-        // The eye inside the house, at a person's height: the walls all round fill the picture, and the ones behind it
-        // and those it stands across are drawn as far as they are in front of it.
-        let inside = Camera { target: [4000.0, 3000.0, 1600.0], elevation: 0.0, scale: 400.0 * 20.0 / FILM / 1000.0, ..cam };
-        assert!(inside.eye().is_some_and(|e| (0.0..8000.0).contains(&e[0]) && (0.0..6000.0).contains(&e[1])));
-        let img = scene.render(&inside, &[]);
-        let shown = (0..300).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| img.pick(f64::from(x), f64::from(y)).is_some());
-        assert!(shown.count() > 400 * 300 / 2, "the walls are round the eye");
-        // The floor runs on under the eye and behind it: what is in front of it is drawn at the picture's foot.
-        let foot = img.pick(200.5, 299.5).and_then(|id| s.model.elements.get(id)).map(|e| e.category());
-        assert_eq!(foot, Some("floor"));
-    }
-
-    #[test]
     fn the_picture_saves_as_png() {
         let s = house();
         let (_, img) = view(&s);
@@ -6235,58 +2531,6 @@ mod tests {
     fn near_a_line(cam: &Camera, img: &Image, p: P3) -> bool {
         let (x, y) = at(cam, p);
         (-1..=1).any(|dy| (-1..=1).any(|dx| img.color(x + f64::from(dx), y + f64::from(dy)) != PAPER))
-    }
-
-    /// The edges by the whole computation: a map from each side to the triangles on it.
-    fn edges_by_a_map(scene: &Scene) -> Vec<(usize, [P3; 2])> {
-        let corner = |t: &Tri, k: usize| t.p[k % 3];
-        let q = |p: P3| p.map(|x| (x * 1e3).round() as i64);
-        type Corner = [i64; 3];
-        let mut on: HashMap<(Corner, Corner), Vec<(usize, usize)>> = HashMap::new();
-        for (i, t) in scene.tris.iter().enumerate() {
-            for k in 0..3 {
-                let (qa, qb) = (q(corner(&t, k)), q(corner(&t, k + 1)));
-                if qa != qb {
-                    on.entry((qa.min(qb), qa.max(qb))).or_default().push((i, k));
-                }
-            }
-        }
-        let plane = |i: usize| scene.planes.get(i).copied();
-        let mut edges: Vec<(usize, [P3; 2])> = on
-            .into_values()
-            .filter(|on| !matches!(on.as_slice(), [(x, _), (y, _)] if plane(*x) == plane(*y)))
-            .map(|on| {
-                (on[0].0, [corner(&scene.tris.get(on[0].0).unwrap(), on[0].1), corner(&scene.tris.get(on[0].0).unwrap(), on[0].1 + 1)])
-            })
-            .collect();
-        edges.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.partial_cmp(&y.1).unwrap()));
-        edges
-    }
-
-    #[test]
-    fn the_edges_found_are_those_of_a_map_from_each_side_to_its_triangles() {
-        let mut highrise = Session::new();
-        highrise.execute("highrise", &serde_json::json!({})).unwrap();
-        for (name, s) in [("house", house()), ("highrise", highrise)] {
-            let scene = Scene::new(&s.model);
-            let by_map = edges_by_a_map(&scene);
-            assert!(by_map.len() > 100, "{name}: {} edges", by_map.len());
-            assert_eq!(scene.edges(), by_map.as_slice(), "{name}");
-        }
-    }
-
-    #[test]
-    fn edges_asked_for_a_view_already_gone_are_not_kept_and_the_next_to_ask_finds_them() {
-        let scene = Scene::new(&house().model);
-        assert!(scene.edges_cancellable(&|| true).is_none());
-        // Cancelled only after the sides are gathered: still nothing kept.
-        let asked = std::cell::Cell::new(0);
-        let later = || {
-            asked.set(asked.get() + 1);
-            asked.get() > 2
-        };
-        assert!(scene.edges_cancellable(&later).is_none());
-        assert_eq!(scene.edges_cancellable(&|| false).unwrap(), edges_by_a_map(&scene).as_slice());
     }
 
     #[test]
@@ -6337,10 +2581,9 @@ mod tests {
     fn a_section_cuts_a_tube_in_its_ring_an_oblique_one_in_an_ellipse_and_leaves_other_meshes_whole() {
         use crate::runs::Geom;
         // A pipe 200 across along east at 500 up, from x = 0 to 4000, and a section 2000 along it, level and then at 45°.
-        let g =
-            Geom { square_ends: false, roll: 0.0, a: [0.0, 0.0, 500.0], b: [4000.0, 0.0, 500.0], width: 200.0, depth: 200.0, round: true };
+        let g = Geom { a: [0.0, 0.0, 500.0], b: [4000.0, 0.0, 500.0], width: 200.0, depth: 200.0, round: true };
         let (tris, caps) = g.tube();
-        let tube = |cut| Solid::Mesh { owner: 1, color: EDGE, tex: 0, tris: tris.clone(), caps, round: true, cut, vis: 0 };
+        let tube = |cut| Solid::Mesh { owner: 1, color: EDGE, tex: 0, tris: tris.clone(), caps, round: true, cut };
         let extent = |rings: &[Vec<P2>]| {
             let pts: Vec<P2> = rings.iter().flatten().copied().collect();
             let (lo, hi) = pts.iter().fold((P2(f64::MAX, f64::MAX), P2(f64::MIN, f64::MIN)), |(lo, hi), q| {
@@ -6390,7 +2633,7 @@ mod tests {
             [d, a, e],
             [d, e, h],
         ];
-        let cube = Solid::Mesh { owner: 1, color: EDGE, tex: 0, tris, caps: 0, round: false, cut: true, vis: 0 };
+        let cube = Solid::Mesh { owner: 1, color: EDGE, tex: 0, tris, caps: 0, round: false, cut: true };
         let (w, h, ..) = extent(&cube.cuts(P2(0.0, 100.0), P2(1.0, 0.0), 1000.0));
         assert!((w - 200.0).abs() < 1e-6 && (h - 200.0).abs() < 1e-6, "{w} {h}");
         // A section along the pipe cuts it lengthwise: a strip as long as the pipe is and as high as it is round.
@@ -6447,146 +2690,5 @@ mod tests {
         assert!((exact - 43.31e9).abs() < 0.01e9, "{exact}");
         assert!(volume < exact && volume > exact * 0.98, "{volume} of {exact}");
         assert!(tris.len() > 12 * 4, "its sides are strips: {}", tris.len());
-    }
-
-    /// The house's default 3D view with its Graphic Display Options set to `options`, 800 x 600, and its levels hidden so
-    /// their lines draw over nothing; in perspective with `lens`.
-    fn displayed(s: &mut Session, options: serde_json::Value, lens: Option<f64>) -> (Camera, Image) {
-        s.execute("graphic_display_options", &options).unwrap();
-        s.execute("graphics", &serde_json::json!({"view": "{3D}", "hide": ["levels"]})).unwrap();
-        let (scene, look) = (Scene::new(&s.model), Look::of_3d(&s.model));
-        let cam = scene.fit_in(AZIMUTH, ELEVATION, 800, 600, &look);
-        let cam = if lens.is_some() { scene.fit_from(Camera { lens, ..cam }, &look) } else { cam };
-        (cam, scene.render_in(&cam, &[], &look))
-    }
-
-    /// How many of `img`'s pixels are drawn in the edge colour.
-    fn edged(img: &Image) -> usize {
-        img.rgba.chunks(4).filter(|c| c[..3] == [EDGE.0, EDGE.1, EDGE.2]).count()
-    }
-
-    #[test]
-    fn ambient_shadows_darken_where_the_floor_meets_a_wall_and_leave_flat_faces_and_outer_edges_as_they_were() {
-        for lens in [None, Some(LENS)] {
-            let mut s = house();
-            let (cam, plain) = displayed(&mut s, serde_json::json!({}), lens);
-            let (_, shadowed) = displayed(&mut s, serde_json::json!({"ambient_shadows": true}), lens);
-            let colour = |img: &Image, p: P3| {
-                let (x, y) = at(&cam, p);
-                img.color(x, y)
-            };
-            let darker = |p: P3| {
-                let (a, b) = (colour(&plain, p), colour(&shadowed, p));
-                [(a.0, b.0), (a.1, b.1), (a.2, b.2)].iter().map(|(a, b)| i32::from(*a) - i32::from(*b)).min().unwrap_or(0)
-            };
-            // Inside, the floor along the foot of the north wall (5) and the wall over it (seen over the south one), a few
-            // pixels off the edge where they meet: in the corner they make.
-            for (p, owner) in [([3000.0, 5840.0, 0.0], 100008), ([3000.0, 5900.0, 60.0], 100004)] {
-                let (x, y) = at(&cam, p);
-                assert_eq!(plain.pick(x, y), Some(owner), "{p:?}, {lens:?}");
-                assert!(darker(p) >= 12, "{p:?}, {lens:?}: {}", darker(p));
-            }
-            // The middle of the floor, the south wall's outer face, and that face just under its top edge, which stands out.
-            for p in [[2000.0, 4000.0, 0.0], [5000.0, -100.0, 1500.0], [5000.0, -100.0, 2950.0]] {
-                assert_eq!(colour(&plain, p), colour(&shadowed, p), "{p:?}, {lens:?}");
-            }
-            // Turned off again, the picture is as it was.
-            let (_, again) = displayed(&mut s, serde_json::json!({"ambient_shadows": false}), lens);
-            assert_eq!(again.rgba, plain.rgba);
-        }
-    }
-
-    #[test]
-    fn edges_turned_off_leave_out_only_the_lines_and_a_silhouette_outlines_what_stands_against_what_is_behind_as_wide_as_set() {
-        let mut s = house();
-        let (cam, plain) = displayed(&mut s, serde_json::json!({}), None);
-        assert!(edged(&plain) > 500, "{}", edged(&plain));
-        let (_, bare) = displayed(&mut s, serde_json::json!({"edges": false}), None);
-        assert_eq!(edged(&bare), 0, "no edges");
-        // What changed was an edge, or one seen through the window's glass (100007), which is blended over it.
-        let w = plain.width as usize;
-        let changed: Vec<usize> =
-            (0..plain.hit.len()).filter(|k| plain.rgba.get(4 * k..4 * k + 3) != bare.rgba.get(4 * k..4 * k + 3)).collect();
-        let at_k = |k: usize| ((k % w) as f64, (k / w) as f64);
-        let other: Vec<(Rgb, Option<Id>)> = changed
-            .iter()
-            .map(|&k| (plain.color(at_k(k).0, at_k(k).1), plain.pick(at_k(k).0, at_k(k).1)))
-            .filter(|(c, id)| *c != EDGE && *id != Some(100007))
-            .collect();
-        assert!(
-            changed.len() > 500 && other.is_empty(),
-            "{} changed, of them not edges: {:?}",
-            changed.len(),
-            &other[..other.len().min(8)]
-        );
-        // Hidden Line draws its edges whatever the view says.
-        s.execute("visual_style", &serde_json::json!({"style": "hidden_line"})).unwrap();
-        let (_, hidden) = displayed(&mut s, serde_json::json!({}), None);
-        assert!(edged(&hidden) > 500);
-        s.execute("visual_style", &serde_json::json!({"style": "shaded"})).unwrap();
-        // The south west corner, the house's left end, stands against nothing: across it, as many outline pixels as the width.
-        let (x, y) = at(&cam, [-100.0, -100.0, 1500.0]);
-        let across = |img: &Image| (-12..=12).filter(|dx| img.color(x + f64::from(*dx), y) == EDGE).count();
-        let mut counts = Vec::new();
-        for width in [1, 3, 6] {
-            let (_, outlined) = displayed(&mut s, serde_json::json!({"silhouette": width}), None);
-            assert_eq!(across(&outlined), width as usize, "{width} px");
-            counts.push(edged(&outlined));
-        }
-        assert!(counts[0] > 300 && counts[1] > 2 * counts[0] && counts[2] > counts[1] + counts[0], "{counts:?}");
-        // The south wall's face is no outline: the faces of one thing meet with no gap between them.
-        let (fx, fy) = at(&cam, [5000.0, -100.0, 1500.0]);
-        let (_, outlined) = displayed(&mut s, serde_json::json!({"silhouette": 6}), None);
-        assert_ne!(outlined.color(fx, fy), EDGE);
-        // The edges back on, and the silhouette drawn over them.
-        let (_, both) = displayed(&mut s, serde_json::json!({"edges": true}), None);
-        assert!(edged(&both) > edged(&outlined), "{} {}", edged(&both), edged(&outlined));
-    }
-
-    #[test]
-    fn graphic_display_options_are_set_read_kept_in_the_file_undone_and_refused_when_wrong() {
-        use serde_json::json;
-        let mut s = house();
-        let none = json!({"view": null, "edges": true, "silhouette": 0, "ambient_shadows": false});
-        assert_eq!(s.execute("graphic_display_options", &json!({})).unwrap(), none);
-        assert!(s.model.default_3d().is_none(), "reading makes no view");
-        let r = s.execute("graphic_display_options", &json!({"silhouette": 3, "ambient_shadows": true})).unwrap();
-        let v = s.model.default_3d().unwrap();
-        assert_eq!(r, json!({"view": v, "edges": true, "silhouette": 3, "ambient_shadows": true}));
-        // What is left out stays; by GD, as Revit's shortcut, and by the view's name.
-        let r = s.execute("GD", &json!({"view": "{3D}", "edges": false})).unwrap();
-        assert_eq!(r, json!({"view": v, "edges": false, "silhouette": 3, "ambient_shadows": true}));
-        let shown = Look::of_3d(&s.model).display();
-        assert_eq!(shown, DisplayOptions { edges: false, silhouette: 3, ambient_shadows: true });
-        // Kept in the file, and read back.
-        let (m, left_out) = Model::read(&s.model.to_json().unwrap()).unwrap();
-        assert!(left_out.is_empty(), "{left_out:?}");
-        assert_eq!(Look::of_3d(&m).display(), shown);
-        // Refused: what no outline is, what isn't on or off, a view that isn't 3D. Nothing changes.
-        for p in [
-            json!({"silhouette": 11}),
-            json!({"silhouette": -1}),
-            json!({"silhouette": 2.5}),
-            json!({"silhouette": "wide"}),
-            json!({"silhouette": 1e300}),
-            json!({"edges": "no"}),
-            json!({"ambient_shadows": 1}),
-            json!({"view": "Level 1", "edges": true}),
-        ] {
-            assert!(s.execute("graphic_display_options", &p).is_err(), "{p}");
-            assert_eq!(Look::of_3d(&s.model).display(), shown, "{p}");
-        }
-        // A file that says a wider one is refused as the model's check says.
-        let mut file: serde_json::Value = serde_json::from_str(&s.model.to_json().unwrap()).unwrap();
-        let text = file.to_string().replace("\"silhouette\":3", "\"silhouette\":40");
-        assert_ne!(text, file.to_string());
-        file = serde_json::from_str(&text).unwrap();
-        let (wide, _) = Model::read(&file.to_string()).unwrap();
-        assert!(wide.check().unwrap_err().contains("silhouette 40 px wide"));
-        // Undone, a step at a time.
-        s.execute("undo", &json!({})).unwrap();
-        assert_eq!(Look::of_3d(&s.model).display(), DisplayOptions { edges: true, silhouette: 3, ambient_shadows: true });
-        s.execute("undo", &json!({})).unwrap();
-        assert_eq!(Look::of_3d(&s.model).display(), DisplayOptions::default());
     }
 }

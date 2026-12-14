@@ -2,9 +2,7 @@
 //! a test of the whole command set.
 
 mod highrise;
-pub mod tower;
 pub use highrise::highrise;
-pub use tower::tower;
 
 pub const SAMPLE: &str = r#"# Sample house: 10 x 7 m, four rooms under a hipped roof and their ceilings, furnished, dimensioned and tagged, with elevations, a section, and three sheets.
 new {"name": "Sample House"}
@@ -48,7 +46,7 @@ sheet {"name": "Ground Floor"}
 place {"sheet": "A101", "view": "Level 1"}
 sheet {"name": "Section and Elevations"}
 place {"sheet": "A102", "view": "Section 1", "at": [120, 215]}
-place {"sheet": "A102", "view": "South", "at": [120, 85]}
+place {"sheet": "A102", "view": "South", "at": [120, 110]}
 place {"sheet": "A102", "view": "East", "at": [300, 160]}
 # A note and a spot elevation on the ground floor, the room schedule beside its plan, and the 3D view on a sheet of its own.
 text {"text": "Oak floor", "at": [6300, 900]}
@@ -106,33 +104,5 @@ mod tests {
             assert!(s.execute("highrise", &json!({"storeys": size})).is_err());
             assert!(std::sync::Arc::ptr_eq(&before, &s.model));
         }
-    }
-
-    #[test]
-    fn tower_rejects_unbounded_sizes_without_replacing_the_project() {
-        let mut s = Session::new();
-        let before = s.model.clone();
-        for size in [json!(0), json!(101), json!(-1), json!(1.5), json!("20")] {
-            assert!(s.execute("tower", &json!({"storeys": size})).is_err(), "{size}");
-            assert!(std::sync::Arc::ptr_eq(&before, &s.model));
-        }
-        let e = s.execute("tower", &json!({"floors": 2})).unwrap_err();
-        assert!(e.contains("floors"), "{e}");
-        let e = s.execute("tower", &json!({"storeys": 1, "plate": "huge"})).unwrap_err();
-        assert!(e.contains("`plate` must be `reference` or `small`"), "{e}");
-        assert!(std::sync::Arc::ptr_eq(&before, &s.model));
-        // The small plate: the tower the cross-check with Revit is of.
-        let small = s.execute("tower", &json!({"storeys": 1, "plate": "small"})).unwrap();
-        let built = super::tower::tower_on(super::tower::Plate::SMALL, 1).unwrap();
-        assert_eq!(small["elements"].as_u64(), Some(built.elements.len() as u64));
-        assert_eq!(s.model.elements.keys().collect::<Vec<_>>(), built.elements.keys().collect::<Vec<_>>(), "the same ids");
-        // Annotated: its plans detailed, 2D in thousands.
-        let annotated = s.execute("tower", &json!({"storeys": 1, "plate": "small", "annotation": true})).unwrap();
-        let built = super::tower::annotated(super::tower::Plate::SMALL, 1).unwrap();
-        assert_eq!(annotated["elements"].as_u64(), Some(built.elements.len() as u64));
-        assert!(built.elements.len() > small["elements"].as_u64().unwrap_or(0) as usize + 300);
-        let e = s.execute("tower", &json!({"storeys": 1, "annotation": "yes"})).unwrap_err();
-        assert!(e.contains("annotation"), "{e}");
-        assert!(crate::bridge::REFUSED.contains(&"tower"), "a window's project isn't replaced from outside");
     }
 }

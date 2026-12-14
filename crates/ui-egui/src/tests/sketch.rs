@@ -3,7 +3,6 @@
 
 use super::*;
 use bimcraft_core::sketch::SketchLine;
-use egui_kittest::kittest::NodeT;
 
 /// The plan with the box of walls floored, the floor selected.
 fn floored() -> (Harness<'static, BimApp>, Id) {
@@ -17,101 +16,6 @@ fn floored() -> (Harness<'static, BimApp>, Id) {
 
 fn sketched(h: &Harness<BimApp>) -> usize {
     h.state().sketch.as_ref().map_or(0, |s| s.lines.len())
-}
-
-#[test]
-fn low_voltage_ribbon_sketches_a_fire_zone() {
-    let mut h = app(BOX);
-    press(&mut h, "Low Voltage");
-    press(&mut h, "Detection Zone");
-    press(&mut h, "Rectangle");
-    click(&mut h, P2(2000.0, 1000.0));
-    click(&mut h, P2(6000.0, 4000.0));
-    assert_eq!(sketched(&h), 4);
-    assert!(ids(&h, "fire_zone").is_empty());
-    press(&mut h, "Finish Edit Mode");
-    assert!(h.state().sketch.is_none(), "{}", h.state().status.text);
-    let zones = ids(&h, "fire_zone");
-    assert_eq!(zones.len(), 1);
-    assert_eq!(h.state().selection, zones);
-    let Some(Element::FireZone(zone)) = h.state().session.model.elements.get(zones[0]) else { panic!("missing zone") };
-    assert_eq!(zone.kind, bimcraft_core::model::FireZoneKind::Detection);
-    assert_eq!(zone.boundary.len(), 4);
-}
-
-#[test]
-fn focus_fire_zone_applies_one_draft_and_rejects_an_open_boundary() {
-    let mut h = bimcraft(&format!(
-        r#"{BOX}
-room {{"point":[3000,3000],"name":"Office","number":"01"}}
-level {{"name":"Upper","elevation":4000}}"#
-    ));
-    h.state_mut().interface = crate::settings::Interface::Engineer;
-    h.run();
-    let level = h.state().plan_level().unwrap();
-    let guid = h.state().session.model.guid(level);
-    let room = ids(&h, "room")[0];
-    let room_guid = h.state().session.model.guid(room);
-    let steps = h.state().session.history().len();
-    press(&mut h, "Detection Zone");
-    press(&mut h, "Apply");
-    assert!(h.state().status.error);
-    press(&mut h, "Rectangle");
-    click(&mut h, P2(1000.0, 1000.0));
-    click(&mut h, P2(5500.0, 4500.0));
-    assert_eq!(sketched(&h), 4);
-    h.get_by_value("Main Space").click();
-    h.run();
-    press(&mut h, "Above Suspended Ceiling");
-    type_into(&mut h, "Base Offset", "2700");
-    type_into(&mut h, "Height", "-600");
-    press(&mut h, "Apply");
-    assert!(h.state().status.error && h.state().status.text.contains("positive height"));
-    assert!(ids(&h, "fire_zone").is_empty());
-    type_into(&mut h, "Height", "600");
-    h.get_by_value("By Boundary").click();
-    h.run();
-    press(&mut h, "Include");
-    assert_eq!(h.state().session.history().len(), steps);
-    assert!(ids(&h, "fire_zone").is_empty());
-    press(&mut h, "Apply");
-    assert!(h.state().sketch.is_none(), "{}", h.state().status.text);
-    let id = ids(&h, "fire_zone")[0];
-    let get = |h: &Harness<BimApp>| match h.state().session.model.elements.get(id) {
-        Some(Element::FireZone(zone)) => zone.clone(),
-        _ => panic!("zone missing"),
-    };
-    let before = get(&h);
-    assert_eq!(before.level, guid);
-    assert_eq!((before.base_offset, before.height), (2700., 600.));
-    assert_eq!(before.space, Some(bimcraft_core::model::DetectorSpace::Plenum));
-    assert_eq!(before.include_rooms, vec![room_guid]);
-    assert_eq!(h.state().session.history().len(), steps + 1);
-
-    press(&mut h, "Edit Boundary");
-    click(&mut h, P2(3000., 1000.));
-    key(&mut h, Key::Delete);
-    press(&mut h, "Apply");
-    assert!(h.state().status.error && h.state().status.text.contains("loop is open"));
-    key(&mut h, Key::Escape);
-    assert!(h.state().sketch.is_none());
-    assert_eq!(get(&h), before);
-
-    press(&mut h, "Edit Boundary");
-    h.get_by_value("Include").click();
-    h.run();
-    press(&mut h, "Exclude");
-    click(&mut h, P2(3000., 1000.));
-    drag(&mut h, P2(1000., 1000.), P2(1200., 1300.));
-    assert_eq!(get(&h), before);
-    press(&mut h, "Apply");
-    let after = get(&h);
-    assert_ne!(after.boundary, before.boundary);
-    assert!(after.include_rooms.is_empty());
-    assert_eq!(after.exclude_rooms, vec![room_guid]);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
-    h.run();
-    assert_eq!(get(&h), before);
 }
 
 #[test]
@@ -165,6 +69,7 @@ fn finish_names_what_is_wrong_on_the_lines_and_cancel_leaves_the_floor_as_it_was
 fn a_floor_is_sketched_line_by_line_closed_on_its_first_point_and_ctrl_z_takes_back_a_line() {
     let mut h = app(BOX);
     press(&mut h, "Floor");
+    press(&mut h, "Boundary Line");
     assert!(h.query_by_label("Modify | Create Floor Boundary").is_some());
     for p in [P2(1000.0, 1000.0), P2(5000.0, 1000.0), P2(5000.0, 4000.0), P2(1000.0, 4000.0), P2(1000.0, 1000.0)] {
         click(&mut h, p);
@@ -204,6 +109,7 @@ fn line_of(h: &Harness<BimApp>, a: P2, b: P2) -> Option<usize> {
 fn a_finished_sketchs_lines_have_ids_that_edit_boundary_brings_back() {
     let mut h = app(BOX);
     press(&mut h, "Floor");
+    press(&mut h, "Boundary Line");
     press(&mut h, "Rectangle");
     click(&mut h, P2(1000.0, 1000.0));
     click(&mut h, P2(5000.0, 4000.0));
@@ -230,6 +136,7 @@ fn a_finished_sketchs_lines_have_ids_that_edit_boundary_brings_back() {
 fn intersecting_lines_say_so_first() {
     let mut h = app(BOX);
     press(&mut h, "Floor");
+    press(&mut h, "Boundary Line");
     // A bow tie.
     for p in [P2(1000.0, 1000.0), P2(5000.0, 4000.0), P2(5000.0, 1000.0), P2(1000.0, 4000.0), P2(1000.0, 1000.0)] {
         click(&mut h, p);
@@ -282,6 +189,7 @@ fn a_picked_lines_end_is_a_grip_that_takes_the_lines_joined_there_with_it() {
 fn arcs_and_picked_walls_close_loops_too() {
     let mut h = app(BOX);
     press(&mut h, "Floor");
+    press(&mut h, "Boundary Line");
     click(&mut h, P2(1000.0, 1000.0));
     click(&mut h, P2(5000.0, 1000.0));
     press(&mut h, "Start-End-Radius Arc");
@@ -298,6 +206,7 @@ fn arcs_and_picked_walls_close_loops_too() {
     // Pick Walls: a line along each wall clicked.
     press(&mut h, "Architecture");
     press(&mut h, "Floor");
+    press(&mut h, "Boundary Line");
     press(&mut h, "Pick Walls");
     for p in [P2(4000.0, 0.0), P2(8000.0, 3000.0), P2(4000.0, 6000.0), P2(0.0, 3000.0)] {
         click(&mut h, p);
@@ -311,6 +220,7 @@ fn arcs_and_picked_walls_close_loops_too() {
 fn a_line_snaps_to_the_middle_of_a_sketch_line() {
     let mut h = app(BOX);
     press(&mut h, "Floor");
+    press(&mut h, "Boundary Line");
     click(&mut h, P2(1000.0, 1000.0));
     click(&mut h, P2(5000.0, 1000.0));
     key(&mut h, Key::Escape);
@@ -416,205 +326,4 @@ fn a_project_put_in_the_sessions_place_under_a_sketch_or_a_dialog_takes_both_wit
     assert!(h.query_by_label("Finish Edit Mode").is_none());
     assert_eq!(h.state().tool, Tool::Modify);
     assert!(ids(&h, "region").is_empty());
-}
-
-#[test]
-fn a_sketch_line_picked_alone_has_a_palette_of_what_can_be_done_to_it() {
-    let (mut h, _) = floored();
-    press(&mut h, "Edit Boundary");
-    key(&mut h, Key::Escape);
-    assert!(h.query_by_label("Add Vertex").is_none(), "nothing picked, no palette");
-    click(&mut h, P2(4000.0, 6000.0));
-    assert_eq!(picked(&h).len(), 1);
-    press(&mut h, "Add Vertex");
-    assert!(matches!(h.state().tool, Tool::Vertex { delete: false }));
-}
-
-/// A roof over the box's footprint, its east and west edges at 45° and the others at the roof's 30°.
-const SLOPED: &str = r#"roof {"boundary": [[0,0],[8000,0],[8000,6000],[0,6000]], "slope": 30, "slopes": [0, 45, 0, 45]}"#;
-
-#[test]
-fn a_picked_line_of_a_roofs_sketch_shows_its_slope_in_properties_and_sets_it_in_both_profiles() {
-    for rev in [false, true] {
-        let script = format!("{BOX}\n{SLOPED}");
-        let mut h = if rev { app(&script) } else { bimcraft(&script) };
-        let roof = ids(&h, "roof")[0];
-        h.state_mut().selection = vec![roof];
-        h.run();
-        h.state_mut().edit_boundary();
-        h.run();
-        key(&mut h, Key::Escape);
-        assert!(h.query_by_role_and_label(Role::TextInput, "Slope").is_none(), "rev {rev}: no line picked, no slope");
-        let slope = |h: &Harness<BimApp>| h.get_by_role_and_label(Role::TextInput, "Slope").value().unwrap_or_default();
-        // The east line, which the roof's edge there rises along at 45°; the south one has the roof's, blank.
-        click(&mut h, P2(8000.0, 3000.0));
-        assert_eq!(slope(&h), "45", "rev {rev}");
-        click(&mut h, P2(4000.0, 0.0));
-        assert_eq!(slope(&h), "", "rev {rev}");
-        // The south line given 20°, which Finish sends with the lines: the roof's south edge, number 0, rises at 20°.
-        type_into(&mut h, "Slope", "20");
-        key(&mut h, Key::Enter);
-        assert_eq!(slope(&h), "20", "rev {rev}");
-        assert_eq!(field(&h, roof, "slopes").as_array().map(Vec::len), Some(4), "nothing is the roof's until Finish");
-        assert_eq!(field(&h, roof, "slopes"), json!([0.0, 45.0, 0.0, 45.0]), "rev {rev}");
-        // Blank is the roof's again, and a number out of range is refused, saying so, the line keeping the slope it had.
-        type_into(&mut h, "Slope", "90");
-        key(&mut h, Key::Enter);
-        assert!(h.state().status.error && h.state().status.text.contains("from 0 to 75"), "rev {rev}: {}", h.state().status.text);
-        assert_eq!(slope(&h), "20", "rev {rev}");
-        press(&mut h, "Finish Edit Mode");
-        assert!(h.state().sketch.is_none(), "rev {rev}: {}", h.state().status.text);
-        assert_eq!(field(&h, roof, "slopes"), json!([20.0, 45.0, 0.0, 45.0]), "rev {rev}");
-        assert_eq!(h.state().session.history().last(), Some(&"Edit Boundary"), "rev {rev}");
-        // Edit Boundary again hands the lines back with the slopes the edges have; one set blank is the roof's, not the edge's old slope.
-        h.state_mut().edit_boundary();
-        h.run();
-        key(&mut h, Key::Escape);
-        click(&mut h, P2(8000.0, 3000.0));
-        assert_eq!(slope(&h), "45", "rev {rev}");
-        type_into(&mut h, "Slope", "");
-        key(&mut h, Key::Backspace);
-        key(&mut h, Key::Enter);
-        assert_eq!(slope(&h), "", "rev {rev}");
-        press(&mut h, "Finish Edit Mode");
-        assert_eq!(field(&h, roof, "slopes"), json!([20.0, 0.0, 0.0, 45.0]), "rev {rev}");
-        // A floor's sketch has no slope to give.
-        let floor = format!("{BOX}\nfloor {{}}");
-        let mut f = if rev { app(&floor) } else { bimcraft(&floor) };
-        let id = ids(&f, "floor")[0];
-        f.state_mut().selection = vec![id];
-        f.run();
-        f.state_mut().edit_boundary();
-        f.run();
-        key(&mut f, Key::Escape);
-        click(&mut f, P2(4000.0, 6000.0));
-        assert!(f.query_by_role_and_label(Role::TextInput, "Slope").is_none(), "rev {rev}");
-    }
-}
-
-#[test]
-fn focus_notification_zone_uses_the_shared_editor_and_shows_its_composition() {
-    let mut h = bimcraft(BOX);
-    h.state_mut().interface = crate::settings::Interface::Engineer;
-    h.run();
-    press(&mut h, "Notification Zone");
-    press(&mut h, "Rectangle");
-    click(&mut h, P2(2000., 1000.));
-    click(&mut h, P2(6000., 4000.));
-    type_into(&mut h, "Height", "2700");
-    press(&mut h, "Apply");
-    let id = ids(&h, "fire_zone")[0];
-    let Some(Element::FireZone(zone)) = h.state().session.model.elements.get(id) else { panic!("missing zone") };
-    assert_eq!(zone.kind, bimcraft_core::model::FireZoneKind::Notification);
-    assert_eq!(zone.height, 2700.);
-    assert!(zone.notify.is_empty() && zone.space.is_none());
-    press(&mut h, "Edit Boundary");
-    type_into(&mut h, "Height", "1800");
-    press(&mut h, "Apply");
-    h.state_mut().run("undo", serde_json::json!({}));
-    h.run();
-    let Some(Element::FireZone(zone)) = h.state().session.model.elements.get(id) else { panic!("missing zone") };
-    assert_eq!(zone.height, 2700.);
-    h.state_mut().selection = vec![id];
-    h.run();
-    h.get_all_by_label("Zone composition").min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click_accesskit();
-    h.run();
-    h.get_by_label("No notification devices in this zone.");
-}
-
-#[test]
-fn focus_notification_matrix_edits_existing_links_and_undo_restores_them() {
-    let mut h = bimcraft(BOX);
-    h.state_mut().interface = crate::settings::Interface::Engineer;
-    let level = h.state().session.model.levels()[0].0;
-    for (name, kind) in [("S", "notification"), ("D", "detection")] {
-        let notify = ids(&h, "fire_zone");
-        h.state_mut().run(
-            "fire_zone",
-            serde_json::json!({"zone":{"name":name,"kind":kind,"level":level,"height":3000,
-            "boundary":[[0,0],[3000,0],[3000,3000],[0,3000]],"notify":notify}}),
-        );
-    }
-    h.run();
-    let zones = ids(&h, "fire_zone");
-    let (target, source) = (zones[0], zones[1]);
-    let links = |app: &BimApp| {
-        let Some(Element::FireZone(z)) = app.session.model.elements.get(source) else { panic!("missing source") };
-        z.notify.clone()
-    };
-    let original = vec![h.state().session.model.guid(target)];
-    assert_eq!(links(h.state()), original);
-    press(&mut h, "Notification matrix");
-    let cell = format!("D ({source}) → S ({target})");
-    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
-    h.run();
-    assert!(links(h.state()).is_empty());
-    h.state_mut().run("undo", serde_json::json!({}));
-    h.run();
-    assert_eq!(links(h.state()), original);
-    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
-    h.run();
-    assert!(links(h.state()).is_empty());
-    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
-    h.run();
-    assert_eq!(links(h.state()), original);
-}
-
-#[test]
-fn focus_soue_acoustics_opens_empty_zone() {
-    let mut h = bimcraft(BOX);
-    h.state_mut().interface = crate::settings::Interface::Engineer;
-    let level = h.state().session.model.levels()[0].0;
-    h.state_mut().run(
-        "fire_zone",
-        serde_json::json!({"zone":{"name":"S","kind":"notification","level":level,"height":3000,
-        "boundary":[[0,0],[3000,0],[3000,3000],[0,3000]]}}),
-    );
-    h.run();
-    press(&mut h, "Sound coverage");
-    h.get_by_label("No sound sources in this zone.");
-    h.state_mut().run("component", serde_json::json!({"family":"Sounder","at":[1200,1100]}));
-    h.run();
-    h.get_by_label("Background noise");
-    let id = *ids(&h, "component").last().unwrap();
-    h.state_mut().run("move", serde_json::json!({"ids":[id],"by":[4000,0]}));
-    h.run();
-    h.get_by_label("No sound sources in this zone.");
-    h.state_mut().run("undo", serde_json::json!({}));
-    h.run();
-    h.get_by_label("Background noise");
-}
-
-#[test]
-fn focus_fire_report_tracks_matrix_and_empty_zone_after_undo() {
-    let mut h = bimcraft(BOX);
-    h.state_mut().interface = crate::settings::Interface::Engineer;
-    h.set_size(egui::vec2(1390., 910.));
-    let level = h.state().session.model.levels()[0].0;
-    for (name, kind) in [("S", "notification"), ("D", "detection")] {
-        h.state_mut().run(
-            "fire_zone",
-            serde_json::json!({"zone":{"name":name,"kind":kind,"level":level,"height":3000,
-            "boundary":[[0,0],[3000,0],[3000,3000],[0,3000]]}}),
-        );
-    }
-    h.run();
-    let zones = ids(&h, "fire_zone");
-    let (target, source) = (zones[0], zones[1]);
-    press(&mut h, "Systems");
-    press(&mut h, "Network issues");
-    let missing = "No notification target · D";
-    assert_eq!(h.query_all_by_label(missing).count(), 1);
-    assert_eq!(h.query_all_by_label("No sound sources in this zone. · S").count(), 1);
-    assert!(h.query_by_label("Uncovered points: 144 of 144 · D").is_some());
-    h.query_all_by_label("Notification matrix").find(|n| n.accesskit_node().role() == Role::Button).unwrap().click_accesskit();
-    h.run();
-    assert!(h.state().notification_matrix);
-    let cell = format!("D ({source}) → S ({target})");
-    h.get_by_role_and_label(Role::CheckBox, &cell).click_accesskit();
-    h.run();
-    assert!(h.query_by_label(missing).is_none());
-    h.state_mut().run("undo", serde_json::json!({}));
-    h.run();
-    assert_eq!(h.query_all_by_label(missing).count(), 1);
 }

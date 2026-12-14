@@ -73,10 +73,6 @@ const CAPTIONS_AT: &str = "caption-buttons";
 
 /// Minimize, Maximize (Restore Down when maximized) and Close at the right end of `bar`, its full height.
 pub(crate) fn caption_buttons(ui: &mut Ui, bar: Rect) {
-    caption_buttons_on(ui, bar, pal().app_bar_text);
-}
-
-pub(crate) fn caption_buttons_on(ui: &mut Ui, bar: Rect, ink: Color32) {
     let ctx = ui.ctx().clone();
     let max = maximized(&ctx);
     let cluster = Rect::from_min_max(pos2(bar.right() - 3.0 * BUTTON_WIDTH, bar.top()), bar.right_bottom());
@@ -95,7 +91,7 @@ pub(crate) fn caption_buttons_on(ui: &mut Ui, bar: Rect, ink: Color32) {
         let (fill, ink) = match (c, hot) {
             (Caption::Close, true) => (CLOSE_HOVER, Color32::WHITE),
             (_, true) => (pal().app_bar_hover, pal().app_bar_text),
-            _ => (Color32::TRANSPARENT, ink),
+            _ => (Color32::TRANSPARENT, pal().app_bar_text),
         };
         let p = ui.painter();
         p.rect_filled(rect, 0.0, fill);

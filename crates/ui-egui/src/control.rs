@@ -1,34 +1,26 @@
-//! The control port (issue 41): a window started with `--control PORT`, or whose user opened it in File > Settings > Agents, listens
-//! on its own machine's address, and an agent that `bimcraft-cli mcp --connect` works on the project the window has open, as the
-//! user does, rather than on a headless copy of its own. The protocol, what an agent may ask and may not, and the file that has the
-//! port and the token are `bimcraft_core::bridge`; this is the threads that listen, the frame that answers, what Settings keeps of
-//! it ([`Agents`]: whether the window opens it, on which port, and whether agents may edit or only read), and the state the view
-//! control bar shows (off, listening, how many agents, read-only).
+//! The control port (issue 41): a window started with `--control PORT` listens on its own machine's address, and an agent that
+//! `bimcraft-cli mcp --connect` works on the project the window has open, as the user does, rather than on a headless
+//! copy of its own. The protocol, what an agent may ask and may not, and the file that has the port and the token are
+//! `bimcraft_core::bridge`; this is the threads that listen and the frame that answers.
 //!
 //! The requests come from outside, so they are hostile: only this machine's address is bound, a connection that does not say the
 //! token in its first line is dropped, a line is read to a limit, only a few connections are held, and a request that
 //! is no request is an error reply. A request runs on the window's own thread, in the frame, as a command from a button does
-//! (`BimApp::answer_agents`), so what the agent makes is the user's to see, to undo and to save; while the user lets agents only
-//! read, the engine runs it read-only (`bridge::Access::Read`). A port dropped is closed: it stops listening and hangs up on its
-//! agents, so it may be opened again.
+//! (`BimApp::answer_agents`), so what the agent makes is the user's to see, to undo and to save.
 
 use std::io::{self, BufRead, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use bimcraft_core::bridge::{self, Access, Entry, Error, MAX_LINE, Request};
+use bimcraft_core::bridge::{self, Entry, Error, MAX_LINE, Request};
 use bimcraft_core::ids::Guid;
-use bimcraft_i18n::msg;
-use egui::{Context, RichText, Ui, vec2};
-use serde_json::{Value, json};
+use egui::Context;
 
 use crate::BimApp;
-use crate::lang::{t, tf};
-use crate::style::pal;
 
 /// The most agents connected at once.
 const MAX_CONNECTIONS: usize = 8;
@@ -39,71 +31,12 @@ const ANSWER: Duration = Duration::from_secs(600);
 /// How many requests a frame answers.
 const PER_FRAME: usize = 16;
 
-/// File > Settings > Agents: the control port as the user keeps it (in `settings.json`), and whether agents may edit.
-#[derive(Clone, Debug)]
-pub(crate) struct Agents {
-    /// The window opens the port when it starts, and opened it when the box was ticked.
-    pub(crate) listen: bool,
-    /// The port it opens on: 0 for any that is free.
-    pub(crate) port: u16,
-    /// Agents may change the project, as the user does; else they only read it, and what they ask that would change it is refused.
-    pub(crate) edit: bool,
-    /// Where the window writes the bridge file when it opens the port itself: beside the favorites (`main` says), none in a test.
-    file: Option<PathBuf>,
-    /// Why the port could not be opened, the last time it was asked to: said in Settings.
-    pub(crate) failed: Option<String>,
-}
-
-impl Default for Agents {
-    fn default() -> Self {
-        Agents { listen: false, port: 0, edit: true, file: None, failed: None }
-    }
-}
-
 /// A request on its way to the window, and where its reply goes. An agent that has given up waiting says so, and the window does not
 /// do a request nobody is waiting for any more.
 pub(crate) struct Asked {
     pub(crate) request: Request,
     pub(crate) reply: Sender<String>,
     pub(crate) abandoned: Arc<AtomicBool>,
-}
-
-pub(crate) struct Capture {
-    revision: String,
-    reply: Sender<String>,
-    tag: Option<egui::UserData>,
-    deadline: Instant,
-}
-
-/// What the threads of a port share with it: whether it is closing, and the agents connected.
-#[derive(Default)]
-struct Shared {
-    stop: AtomicBool,
-    /// The connections that have said a request with the token, by a number of their own: hung up on when the port closes.
-    agents: Mutex<Vec<(u64, TcpStream)>>,
-    next: AtomicU64,
-}
-
-impl Shared {
-    /// An agent that has said its first request, and the number to forget it by.
-    fn arrived(&self, stream: &TcpStream) -> io::Result<u64> {
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let held = stream.try_clone()?;
-        if let Ok(mut agents) = self.agents.lock() {
-            agents.push((id, held));
-        }
-        Ok(id)
-    }
-
-    fn left(&self, id: u64) {
-        if let Ok(mut agents) = self.agents.lock() {
-            agents.retain(|(n, _)| *n != id);
-        }
-    }
-
-    fn connected(&self) -> usize {
-        self.agents.lock().map_or(0, |a| a.len())
-    }
 }
 
 /// The listening port and what it has taken.
@@ -115,9 +48,6 @@ pub struct Control {
     wake: Arc<OnceLock<Context>>,
     /// The bridge file written for it, taken away when the window goes.
     file: Option<PathBuf>,
-    shared: Arc<Shared>,
-    /// Whether a thread listens: a test's detached control has none.
-    listening: bool,
 }
 
 impl Control {
@@ -136,14 +66,9 @@ impl Control {
         }
         let (tx, asked) = channel();
         let wake = Arc::new(OnceLock::new());
-        let shared = Arc::new(Shared::default());
-        let (token, woken, live, held) = (entry.token.clone(), Arc::clone(&wake), Arc::new(AtomicUsize::new(0)), Arc::clone(&shared));
+        let (token, woken, live) = (entry.token.clone(), Arc::clone(&wake), Arc::new(AtomicUsize::new(0)));
         std::thread::Builder::new().name("control-accept".into()).spawn(move || {
             for stream in listener.incoming() {
-                // The port is closing: the listener goes with this thread.
-                if held.stop.load(Ordering::SeqCst) {
-                    break;
-                }
                 let Ok(stream) = stream else {
                     // A failing accept (no file descriptors left, say) is waited out, not spun on.
                     std::thread::sleep(Duration::from_millis(50));
@@ -154,17 +79,9 @@ impl Control {
                     live.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
-                let (token, tx, woken, live, held) = (token.clone(), tx.clone(), Arc::clone(&woken), Arc::clone(&live), Arc::clone(&held));
+                let (token, tx, woken, live) = (token.clone(), tx.clone(), Arc::clone(&woken), Arc::clone(&live));
                 let spawned = std::thread::Builder::new().name("control-agent".into()).spawn(move || {
-                    let mut id = None;
-                    let _ = serve(stream, &token, &tx, &woken, first_line, &held, &mut id);
-                    if let Some(id) = id {
-                        held.left(id);
-                        // The bar counts the agents.
-                        if let Some(ctx) = woken.get() {
-                            ctx.request_repaint();
-                        }
-                    }
+                    let _ = serve(stream, &token, &tx, &woken, first_line);
                     live.fetch_sub(1, Ordering::SeqCst);
                 });
                 if spawned.is_err() {
@@ -172,12 +89,7 @@ impl Control {
                 }
             }
         })?;
-        Ok(Control { entry, asked, wake, file, shared, listening: true })
-    }
-
-    /// How many agents are connected: those that have said a request with the token and not hung up.
-    pub fn agents(&self) -> usize {
-        self.shared.connected()
+        Ok(Control { entry, asked, wake, file })
     }
 }
 
@@ -187,24 +99,12 @@ impl Control {
     pub(crate) fn detached() -> (Control, Sender<Asked>) {
         let (tx, asked) = channel();
         let entry = Entry { port: 0, token: String::new() };
-        let shared = Arc::new(Shared::default());
-        (Control { entry, asked, wake: Arc::new(OnceLock::new()), file: None, shared, listening: false }, tx)
+        (Control { entry, asked, wake: Arc::new(OnceLock::new()), file: None }, tx)
     }
 }
 
 impl Drop for Control {
-    /// Closes the port: the agents are hung up on, and the thread that listens is woken by a connection of its own to see that it
-    /// is to stop, which lets the port go.
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        if let Ok(agents) = self.shared.agents.lock() {
-            for (_, stream) in agents.iter() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
-        if self.listening {
-            let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.entry.port)), Duration::from_millis(500));
-        }
         if let Some(file) = &self.file {
             bridge::remove_entry(file, &self.entry);
         }
@@ -254,16 +154,8 @@ fn read_first_line(reader: &mut io::BufReader<TcpStream>, within: Duration) -> i
 
 /// An agent's connection: a line in, the window's answer back, until it hangs up or says a wrong token. Until a request has come
 /// with the token nothing is allowed that costs anything: the first line comes whole and soon, and what is not a request closes
-/// the connection (a web page's HTTP, say), after its reply. Once one has, the agent counts as connected (`id`, in `shared`).
-fn serve(
-    stream: TcpStream,
-    token: &str,
-    tx: &Sender<Asked>,
-    wake: &OnceLock<Context>,
-    first_line: Duration,
-    shared: &Shared,
-    id: &mut Option<u64>,
-) -> io::Result<()> {
+/// the connection (a web page's HTTP, say), after its reply.
+fn serve(stream: TcpStream, token: &str, tx: &Sender<Asked>, wake: &OnceLock<Context>, first_line: Duration) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut reader = io::BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -285,7 +177,6 @@ fn serve(
                 if !std::mem::replace(&mut known, true) {
                     // Once it is known, an agent may take as long as it likes between requests.
                     reader.get_ref().set_read_timeout(None)?;
-                    *id = Some(shared.arrived(&writer)?);
                 }
                 let (reply, answer) = channel();
                 let abandoned = Arc::new(AtomicBool::new(false));
@@ -316,143 +207,6 @@ impl BimApp {
             error: false,
         };
         self.control = Some(control);
-        self.agents.failed = None;
-    }
-
-    /// Where the window writes the bridge file when it opens the port itself (Settings > Agents): beside the favorites.
-    pub fn use_bridge_file(&mut self, file: Option<PathBuf>) {
-        self.agents.file = file;
-    }
-
-    /// Opens the port Settings keeps, when they keep it open and none is: at the start, after `--control` had its say. The error
-    /// says why it could not.
-    pub fn listen_as_kept(&mut self) -> Result<(), String> {
-        if !self.agents.listen || self.control.is_some() {
-            return Ok(());
-        }
-        self.open_control();
-        self.agents.failed.clone().map_or(Ok(()), Err)
-    }
-
-    /// Lets agents work on this project, or stops them: Settings' checkbox and the app bar's AI button, kept in the settings.
-    pub(crate) fn set_agents(&mut self, on: bool) {
-        self.agents.listen = on;
-        if on {
-            self.open_control();
-        } else {
-            self.close_control();
-        }
-    }
-
-    /// The app bar's AI button, beside Settings: a click turns Let agents work on this project on or off. What stops it is
-    /// said in the status bar, as Settings is shut.
-    pub(crate) fn agents_toggle(&mut self, ui: &mut egui::Ui) {
-        let on = self.control.is_some();
-        let tip = crate::lang::t(if on {
-            bimcraft_i18n::msg!("Let agents work on this project: on. Click to stop them")
-        } else {
-            bimcraft_i18n::msg!("Let agents work on this project: off. Click to let them")
-        });
-        if crate::toggle_button(ui, crate::icons::Icon::Ai, crate::lang::t("AI agents"), on, tip).clicked() {
-            self.set_agents(!on);
-            if let Some(why) = self.agents.failed.clone() {
-                self.status = crate::Status { text: why, error: true };
-            }
-        }
-    }
-
-    /// Opens the port on the one Settings says, in place of one that is open; what stops it is kept in `agents.failed`.
-    pub(crate) fn open_control(&mut self) {
-        let port = self.agents.port;
-        match Control::start(port, self.agents.file.clone()) {
-            Ok(control) => {
-                // Settings says where agents come in: the status would lie over its buttons.
-                (self.control, self.agents.failed) = (Some(control), None);
-            }
-            Err(e) => self.agents.failed = Some(tf("Couldn't listen on port {} for agents: {}", &[&port.to_string(), &e.to_string()])),
-        }
-    }
-
-    /// Closes the port: no agent reaches the project, and those connected are hung up on.
-    pub(crate) fn close_control(&mut self) {
-        (self.control, self.agents.failed) = (None, None);
-    }
-
-    /// After the port's number changed in Settings: an open port moves to it, unless it is 0 (any port, which the open one is).
-    pub(crate) fn control_port_changed(&mut self) {
-        if self.control.as_ref().is_some_and(|c| self.agents.port != 0 && c.entry.port != self.agents.port) {
-            self.open_control();
-        }
-    }
-
-    /// What the port is doing, as the view control bar and Settings say it: off, listening on its port, or how many agents are
-    /// connected, and read-only when agents may not edit.
-    pub(crate) fn agents_state(&self) -> String {
-        let Some(control) = &self.control else { return t("Agents: off").to_string() };
-        let (n, port) = (control.agents(), control.entry.port.to_string());
-        match (n, self.agents.edit) {
-            (0, true) => tf("Agents: port {}", &[&port]),
-            (0, false) => tf("Agents: port {}, read-only", &[&port]),
-            (n, true) => tf("Agents: {} connected", &[&n.to_string()]),
-            (n, false) => tf("Agents: {} connected, read-only", &[&n.to_string()]),
-        }
-    }
-
-    /// The port's state on the view control bar, in both profiles: a click opens Settings at Agents.
-    pub(crate) fn agents_indicator(&mut self, ui: &mut Ui) {
-        let state = self.agents_state();
-        let ink = match &self.control {
-            Some(c) if c.agents() > 0 => pal().accent,
-            Some(_) => pal().text,
-            None => pal().muted,
-        };
-        let tip = msg!(
-            "The control port, through which an agent works on this project (bimcraft-cli mcp --connect): whether it is open, how many \
-             agents are connected, and whether they may only read. Click for File > Settings > Agents"
-        );
-        let button = egui::Button::new(RichText::new(&state).size(12.0).color(ink)).frame(false).min_size(vec2(0.0, 25.0));
-        if ui.add(button).on_hover_text(t(tip)).clicked() {
-            self.settings_page = Some(crate::settings::Page::Agents);
-        }
-    }
-
-    /// A fresh desktop snapshot, read on the UI thread rather than cached in the bridge or the model.
-    fn desktop_context(&self) -> Result<Value, String> {
-        let m = &self.session.model;
-        if m.uid != self.project {
-            return Err("desktop context is not ready: the window is switching projects; retry the request".into());
-        }
-        if self.home.shown {
-            return Ok(json!({"project": m.name, "selection": [], "active_view": null}));
-        }
-        let selection: Vec<Value> = self
-            .selection
-            .iter()
-            .filter_map(|id| m.elements.get(id).map(|e| json!({"id": id, "guid": m.guid(*id), "category": e.category()})))
-            .collect();
-        let (kind, id, exists) = match self.sheet {
-            crate::Sheet::Plan(id) => ("plan", Some(id), m.plan_level(id).is_some()),
-            crate::Sheet::Ceiling(id) => ("ceiling", Some(id), m.plan_level(id).is_some()),
-            crate::Sheet::View3D => ("3d", self.active_3d(), true),
-            crate::Sheet::Section(id) => (
-                if matches!(m.elements.get(id), Some(bimcraft_core::model::Element::Elevation(_))) { "elevation" } else { "section" },
-                Some(id),
-                m.section(id).is_some(),
-            ),
-            crate::Sheet::Paper(id) => ("sheet", Some(id), m.sheet(id).is_some()),
-            crate::Sheet::Schedule(category) => ("schedule", bimcraft_core::schedule::standard(m, category).0, true),
-            crate::Sheet::Table(id) => {
-                ("schedule", Some(id), matches!(m.elements.get(id), Some(bimcraft_core::model::Element::Schedule(_))))
-            }
-            // A family document's view: not the project's, so it has no id here.
-            crate::Sheet::Family(..) => ("family", None, true),
-        };
-        let active_view = if exists {
-            json!({"kind": kind, "name": self.view_name(self.sheet), "id": id, "guid": id.map(|id| m.guid(id))})
-        } else {
-            Value::Null
-        };
-        Ok(json!({"project": m.name, "selection": selection, "active_view": active_view}))
     }
 
     /// Once a frame: what agents asked of the project since the last one is done, each as a command from a button is, and
@@ -469,24 +223,10 @@ impl BimApp {
             if abandoned.load(Ordering::SeqCst) {
                 continue;
             }
-            if let Request::Capture { revision } = request {
-                if self.capture.is_some() {
-                    let _ = reply.send(bridge::reply(Err("another capture is pending".into())));
-                } else {
-                    self.capture = Some(Capture { revision, reply, tag: None, deadline: Instant::now() + Duration::from_secs(10) });
-                }
-                continue;
-            }
-            let result = if matches!(request, Request::Context) {
-                self.desktop_context()
-            } else {
-                self.made_in();
-                let access = if self.agents.edit { Access::Edit } else { Access::Read };
-                let result = bridge::run(&mut self.session, &request, access);
-                // The core renames and drops the option with its set.
-                self.active_option = self.session.option.clone();
-                result
-            };
+            self.made_in();
+            let result = bridge::run(&mut self.session, &request);
+            // The core renames and drops the option with its set.
+            self.active_option = self.session.option.clone();
             let _ = reply.send(bridge::reply(result));
             ctx.request_repaint();
         }
@@ -494,75 +234,4 @@ impl BimApp {
             ctx.request_repaint();
         }
     }
-}
-
-impl BimApp {
-    pub(crate) fn capture_frame(&mut self, ctx: &Context) {
-        let Some(mut capture) = self.capture.take() else { return };
-        let result = if self.session.revision().to_string() != capture.revision {
-            Err("stale revision; inspect the current project before capturing".into())
-        } else if Instant::now() >= capture.deadline {
-            Err("the desktop did not return a frame in time".into())
-        } else {
-            if let Some(tag) = &capture.tag {
-                let image = ctx.input(|input| {
-                    input.events.iter().find_map(|event| match event {
-                        egui::Event::Screenshot { viewport_id, user_data, image }
-                            if *viewport_id == egui::ViewportId::ROOT && user_data == tag =>
-                        {
-                            Some(image.clone())
-                        }
-                        _ => None,
-                    })
-                });
-                if let Some(image) = image {
-                    let _ = capture.reply.send(bridge::reply(capture_png(&capture.revision, &image)));
-                    return;
-                }
-            } else {
-                let tag = egui::UserData::new(());
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Screenshot(tag.clone()));
-                capture.tag = Some(tag);
-            }
-            ctx.request_repaint_after(capture.deadline.saturating_duration_since(Instant::now()));
-            self.capture = Some(capture);
-            return;
-        };
-        let _ = capture.reply.send(bridge::reply(result));
-    }
-}
-
-fn capture_png(revision: &str, image: &egui::ColorImage) -> Result<serde_json::Value, String> {
-    use image::ImageEncoder as _;
-    let [width, height] = image.size;
-    if width == 0 || height == 0 || width.checked_mul(height) != Some(image.pixels.len()) || image.pixels.len() > 16_777_216 {
-        return Err("screenshot size is out of range".into());
-    }
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|color| color.to_srgba_unmultiplied()).collect();
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(&rgba, width as u32, height as u32, image::ExtendedColorType::Rgba8)
-        .map_err(|error| error.to_string())?;
-    if png.len() > (MAX_LINE - 1024) * 3 / 4 {
-        return Err("screenshot PNG exceeds the bridge reply limit".into());
-    }
-    let digest = bimcraft_update::sha256_of(&mut png.as_slice()).map_err(|error| error.to_string())?;
-    let sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(serde_json::json!({
-        "revision": revision, "width": width, "height": height, "bytes": png.len(),
-        "sha256": sha256, "pngBase64": bimcraft_core::base64(&png)
-    }))
-}
-
-#[cfg(test)]
-#[test]
-fn capture_png_reports_the_encoded_frame() {
-    let frame = egui::ColorImage::filled([2, 3], egui::Color32::RED);
-    let result = capture_png("current", &frame).unwrap();
-    assert_eq!(result["revision"], "current");
-    assert_eq!(result["width"], 2);
-    assert_eq!(result["height"], 3);
-    assert!(result["bytes"].as_u64().is_some_and(|bytes| bytes > 8));
-    assert_eq!(result["sha256"].as_str().unwrap().len(), 64);
-    assert!(result["pngBase64"].as_str().unwrap().starts_with("iVBORw0KGgo"));
 }

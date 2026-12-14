@@ -6,7 +6,6 @@ use std::cell::{Cell, RefCell};
 use egui::{Align2, FontId, Id, Popup, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2};
 
 use crate::lang::t;
-use crate::presets::Scale;
 use crate::style::pal;
 
 /// How wide a folded panel is.
@@ -24,33 +23,18 @@ pub(crate) enum Fit {
 }
 
 /// A panel as the last frame drew it: its name, how wide it is with every tool shown and as it was drawn, how many tools it
-/// has, whether it is kept whole ([`kept`]), the others making room before it, and whether it makes room first
-/// ([`yielding`]).
+/// has.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Seen {
     name: String,
     natural: f32,
     drawn: f32,
     tools: usize,
-    kept: bool,
-    yields: bool,
 }
 
 thread_local! {
-    static FOCUS_PANELS: Cell<bool> = const { Cell::new(false) };
     /// Whether the tools drawn now are a panel's list: rows of an icon and its name, not the ribbon's buttons.
     static LISTING: Cell<bool> = const { Cell::new(false) };
-    /// Whether the rows drawn now are BIMCraft's Tools palette, each panel's under its name ([`rows`]).
-    static IN_PALETTE: Cell<bool> = const { Cell::new(false) };
-    /// Whether the tabs' Select panel is left out: the Tools palette draws it once, over the tabs it shows.
-    static SKIP_SELECT: Cell<bool> = const { Cell::new(false) };
-    /// What the ribbon and the Tools palette leave out this frame, and whether Edit Tools is on (`presets.rs`).
-    static TOOL_RULES: RefCell<(std::collections::BTreeSet<String>, Scale, bool)> = RefCell::new(Default::default());
-    /// Whether a tab's tools are being drawn, on the ribbon or in the Tools palette: the rules apply there alone, not to the view
-    /// control bar's buttons, which are drawn the same way.
-    static IN_TOOLS: Cell<bool> = const { Cell::new(false) };
-    /// The tools whose box was ticked or cleared in Edit Tools this frame, by name.
-    static TOGGLED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// How the panels of the tab being drawn fit, by name; one not named shows all its tools.
     static FITS: RefCell<Vec<(String, Fit)>> = const { RefCell::new(Vec::new()) };
     /// The panels of the tab being drawn, as they're drawn.
@@ -63,10 +47,6 @@ thread_local! {
     static LAID: Cell<(f32, f32, f32)> = const { Cell::new((0.0, 0.0, 0.0)) };
     /// A tool's choices were asked for (a shortcut's) while it has no button, being handed over or folded: its panel opens its list.
     static OPEN_LIST: Cell<bool> = const { Cell::new(false) };
-    /// Whether the panel drawn next is kept whole while others make room ([`kept`]).
-    static KEEP: Cell<bool> = const { Cell::new(false) };
-    /// Whether the panel drawn next makes room before the others ([`yielding`]).
-    static YIELD: Cell<bool> = const { Cell::new(false) };
     /// Whether the tab being drawn has been drawn before, so its panels' fit (which tools show) is known: its first frame lays out
     /// every tool, whatever the room.
     static FITTED: Cell<bool> = const { Cell::new(true) };
@@ -75,104 +55,6 @@ thread_local! {
 /// Whether the tools drawn now go in a panel's list.
 pub(crate) fn listing() -> bool {
     LISTING.with(Cell::get)
-}
-
-/// Whether the rows drawn now are the Tools palette's (not a panel's list, which is narrower and in a popup).
-pub(crate) fn in_palette() -> bool {
-    IN_PALETTE.with(Cell::get)
-}
-
-/// Draws a tab's panels, `add` drawing them, as rows down `ui`, each panel's under its name: BIMCraft's Tools palette, which
-/// shows as rows what the ribbon lays out as buttons. (After PR 194's tool palette, by PolyglotOpenstreetmap.)
-pub(crate) fn rows(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    IN_PALETTE.with(|p| p.set(true));
-    menu_rows(ui, add);
-    IN_PALETTE.with(|p| p.set(false));
-}
-
-/// Draw tools as rows in a menu, where a tool's choices open as a submenu.
-pub(crate) fn menu_rows(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    LISTING.with(|l| l.set(true));
-    IN_TOOLS.with(|i| i.set(true));
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        add(ui);
-    });
-    IN_TOOLS.with(|i| i.set(false));
-    LISTING.with(|l| l.set(false));
-}
-
-/// What the tools drawn this frame leave out (the user's hidden tools, the project's scale), and whether Edit Tools is on.
-pub(crate) fn tool_rules(hidden: std::collections::BTreeSet<String>, scale: Scale, editing: bool) {
-    TOOL_RULES.with(|r| *r.borrow_mut() = (hidden, scale, editing));
-}
-
-pub(crate) fn in_focus_panels(draw: impl FnOnce()) {
-    FOCUS_PANELS.with(|focus| {
-        let saved = focus.replace(true);
-        draw();
-        focus.set(saved);
-    });
-}
-
-/// Render command groups in place in Focus, using the same actions as the ribbon menus.
-pub(crate) fn command_group<R>(ui: &mut Ui, title: impl AsRef<str>, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let title = title.as_ref();
-    if FOCUS_PANELS.with(Cell::get) && !egui::containers::menu::is_in_menu(ui) {
-        let group = ui.collapsing(title, contents);
-        egui::InnerResponse::new(group.body_returned, group.header_response)
-    } else {
-        ui.menu_button(title, contents)
-    }
-}
-
-/// The complete Focus palette also lists tools omitted by the user's compact palette.
-pub(crate) fn with_all_tools(draw: impl FnOnce()) {
-    TOOL_RULES.with(|rules| {
-        let saved = rules.replace((Default::default(), Scale::Team, false));
-        draw();
-        rules.replace(saved);
-    });
-}
-
-/// Whether Edit Tools is on, for a tool of a tab being drawn: every one is a box to tick, what it shows.
-pub(crate) fn editing_tools() -> bool {
-    IN_TOOLS.with(Cell::get) && TOOL_RULES.with(|r| r.borrow().2)
-}
-
-/// Whether the user took the tool named `name` (its English name) out.
-pub(crate) fn tool_hidden(name: &str) -> bool {
-    TOOL_RULES.with(|r| r.borrow().0.contains(name))
-}
-
-/// Whether the project's scale leaves out the panel or the tool named `name`.
-pub(crate) fn scale_hides(name: &str) -> bool {
-    TOOL_RULES.with(|r| r.borrow().1.hides(name))
-}
-
-/// Whether the tool named `name` is left out of what is drawn: the scale's, or the user's but in Edit Tools, where it shows unticked.
-pub(crate) fn left_out(name: &str) -> bool {
-    IN_TOOLS.with(Cell::get) && (scale_hides(name) || (tool_hidden(name) && !editing_tools()))
-}
-
-/// Ticks or clears the tool named `name` in Edit Tools.
-pub(crate) fn toggle(name: &str) {
-    TOGGLED.with(|t| t.borrow_mut().push(name.to_string()));
-}
-
-/// The tools ticked or cleared since the last call.
-pub(crate) fn take_toggled() -> Vec<String> {
-    TOGGLED.with(|t| std::mem::take(&mut *t.borrow_mut()))
-}
-
-/// Leaves the tabs' Select panel out of what is drawn next, or puts it back.
-pub(crate) fn skip_select(skip: bool) {
-    SKIP_SELECT.with(|s| s.set(skip));
-}
-
-/// Whether the Select panel is being left out.
-pub(crate) fn skipping_select() -> bool {
-    SKIP_SELECT.with(Cell::get)
 }
 
 /// Counts a ribbon tool, and says whether its panel has handed it over to its list: then it isn't drawn on the ribbon. A
@@ -189,35 +71,19 @@ pub(crate) fn handed_over(ui: &mut Ui) -> Option<Response> {
 /// Draw a tab's panels, `add` drawing them, in `room`: those it can't hold make room from the right, as the last frame's
 /// widths say they must.
 pub(crate) fn tab(ui: &mut Ui, key: Id, room: f32, add: impl FnOnce(&mut Ui)) {
-    // The last frame's panels, how wide the whole tab would have been with every tool shown, and what the tools' average widths
-    // missed at the room it had then: asked of the panels again, so a tab they misjudged still ends up fitting.
-    let (seen, whole, missed, then): (Vec<Seen>, f32, f32, f32) = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
-    let missed = if (then - room).abs() < 0.5 { missed } else { 0.0 };
-    let fitted = !seen.is_empty();
-    FITTED.with(|f| f.set(fitted));
-    FITS.with(|f| *f.borrow_mut() = fits(&seen, whole + missed, room - SLACK));
+    // The last frame's panels, and how wide the whole tab would have been with every tool shown.
+    let (seen, whole): (Vec<Seen>, f32) = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
+    FITTED.with(|f| f.set(!seen.is_empty()));
+    FITS.with(|f| *f.borrow_mut() = fits(&seen, whole, room - SLACK));
     SEEN.with(|s| s.borrow_mut().clear());
     let left = ui.cursor().left();
     END.with(|e| e.set(left));
     LAID.with(|l| l.set((room - SLACK, left, 0.0)));
-    IN_TOOLS.with(|i| i.set(true));
     add(ui);
-    IN_TOOLS.with(|i| i.set(false));
     let drawn = END.with(Cell::get) - left - LAID.with(Cell::get).2;
     let seen = SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
     let whole = drawn + seen.iter().map(|p| (p.natural - p.drawn).max(0.0)).sum::<f32>();
-    // Still over though fitted (a first frame lays out every tool): another frame, asking more of the panels, until it fits or all
-    // there is to ask is asked.
-    let over = if fitted { (drawn - (room - SLACK)).max(0.0) } else { 0.0 };
-    // Nothing more to ask once the panels make all the room they can (a kept panel folded last, a yielding one keeping its
-    // first tool): what is still over then scrolls, and no frame more changes it.
-    let asked = FITS.with(|f| f.borrow().clone());
-    let exhausted = asked == fits(&seen, whole.max(1.0) * 4.0 + room, room - SLACK);
-    let missed = (missed + over).min(whole);
-    if over > 0.0 && missed < whole && !exhausted {
-        ui.ctx().request_repaint();
-    }
-    ui.ctx().data_mut(|d| d.insert_temp(key, (seen, whole, missed, room)));
+    ui.ctx().data_mut(|d| d.insert_temp(key, (seen, whole)));
     FITS.with(|f| f.borrow_mut().clear());
     FITTED.with(|f| f.set(true));
 }
@@ -232,35 +98,15 @@ pub(crate) fn push_right(ui: &mut Ui, width: f32) {
 }
 
 /// How the panels `seen` fit, for a tab `whole` wide with every tool shown, in `room`: from the last panel back, each hands
-/// over as few tools as make it fit, or, with one left not enough, folds and the next is asked. Yielding panels are asked
-/// first, and hand over all but their first tool at most; kept panels last, once every other has folded.
+/// over as few tools as make it fit, or, with one left not enough, folds and the next is asked.
 pub(crate) fn fits(seen: &[Seen], whole: f32, room: f32) -> Vec<(String, Fit)> {
     let mut over = whole - room;
     let mut fits = Vec::new();
-    let rank = |p: &Seen| {
-        if p.yields {
-            0
-        } else if p.kept {
-            2
-        } else {
-            1
-        }
-    };
-    let order = (0..3).flat_map(|k| seen.iter().rev().filter(move |p| rank(p) == k));
-    for p in order {
+    for p in seen.iter().rev() {
         if over <= 0.0 {
             break;
         }
         let each = if p.tools > 0 { p.natural / p.tools as f32 } else { 0.0 };
-        // A yielding panel hands over what it can and keeps its first tool: it never folds, and the rest is the others'.
-        if p.yields {
-            let k = (1..p.tools).rev().find(|k| (p.tools - k) as f32 * each >= over).unwrap_or(1);
-            if k < p.tools {
-                over -= (p.tools - k) as f32 * each;
-                fits.push((p.name.clone(), Fit::Show(k)));
-            }
-            continue;
-        }
         if let Some(k) = (1..p.tools).rev().find(|k| (p.tools - k) as f32 * each >= over) {
             fits.push((p.name.clone(), Fit::Show(k)));
             break;
@@ -273,38 +119,10 @@ pub(crate) fn fits(seen: &[Seen], whole: f32, room: f32) -> Vec<(String, Fit)> {
     fits
 }
 
-/// A ribbon panel kept whole while the tab makes room: every other panel hands its tools over or folds first, whatever its
-/// place, as the Family Editor panel (Load into Project) stays in sight in a family's narrow window. It gives way only when
-/// the others, all folded, still leave it no room.
-pub(crate) fn kept(ui: &mut Ui, title: &str, add: impl FnMut(&mut Ui)) {
-    KEEP.with(|k| k.set(true));
-    panel(ui, title, add);
-    KEEP.with(|k| k.set(false));
-}
-
-/// A ribbon panel that makes room before the others when the tab is too wide, whatever its place: one whose last tools are
-/// greyed, not in BIMCraft yet (the family's Model Text and Level), which cost nothing to hand over to its list.
-pub(crate) fn yielding(ui: &mut Ui, title: &str, add: impl FnMut(&mut Ui)) {
-    YIELD.with(|k| k.set(true));
-    panel(ui, title, add);
-    YIELD.with(|k| k.set(false));
-}
-
 /// A ribbon panel: its tools over its name, which lists them; or, folded, one button that does.
 pub(crate) fn panel(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {
-    let (kept, yields) = (KEEP.with(Cell::take), YIELD.with(Cell::take));
-    // A panel the project's scale leaves out: not drawn, on the ribbon or in the Tools palette.
-    if scale_hides(title) {
-        return;
-    }
     if listing() {
-        // Inside another panel's list (a folded panel's): the tools as rows; in the Tools palette, under the panel's name.
-        if in_palette() {
-            // Painted: a panel may be named as a tab is (the Structure tab's Structure panel), and its tools say the rest.
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            let at = r.left_bottom() - vec2(0.0, 6.0);
-            ui.painter().text(at, Align2::LEFT_BOTTOM, t(title), FontId::proportional(11.5), pal().muted);
-        }
+        // Inside another panel's list (a folded panel's): the tools as rows.
         add(ui);
         return;
     }
@@ -322,8 +140,6 @@ pub(crate) fn panel(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {
         TOOLS.with(|t| t.set((0, 0)));
         ui.scope(|ui| {
             ui.set_invisible();
-            // Counted at no size and no spacing either: else each handed-over tool would widen the folded button's room.
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
             add(ui);
         });
         open_if_asked(ui, &r);
@@ -360,7 +176,7 @@ pub(crate) fn panel(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {
         }
         Some(_) => ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(drawn),
     };
-    SEEN.with(|s| s.borrow_mut().push(Seen { name: title.to_string(), natural, drawn, tools, kept, yields }));
+    SEEN.with(|s| s.borrow_mut().push(Seen { name: title.to_string(), natural, drawn, tools }));
     // A hairline between panels, short of the card's edges.
     let (rule, _) = ui.allocate_exact_size(vec2(RULE, ui.available_height().max(70.0)), Sense::hover());
     ui.painter().vline(rule.center().x, rule.y_range().shrink(4.0), Stroke::new(1.0, pal().border));
@@ -379,22 +195,8 @@ fn open_if_asked(ui: &Ui, r: &Response) {
 /// is not known until the next). egui keeps one popup open: a popup of the row's own would close the list that holds the row, and
 /// with it itself, so in a list the choices are a submenu of it. A tool the panel has handed over or folded has no button on the
 /// ribbon to hang them from: a request to open them opens the panel's list, where its row is.
-pub(crate) fn choices(ui: &mut Ui, r: &Response, open: bool, content: impl FnOnce(&mut Ui)) -> bool {
-    if FOCUS_PANELS.with(Cell::get) && in_palette() {
-        let id = r.id.with("focus-choices");
-        let expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-        let expanded = r.enabled() && (open || if r.clicked() { !expanded } else { expanded });
-        ui.data_mut(|d| d.insert_temp(id, expanded));
-        if expanded {
-            let body = ui.scope_builder(egui::UiBuilder::new().id_salt(id).closable(), |ui| ui.vertical(content));
-            if body.response.should_close() {
-                ui.data_mut(|d| d.remove::<bool>(id));
-            }
-        }
-        return open && expanded;
-    }
-    // The Tools palette is in no popup: there a row's choices are a menu of its own, as a ribbon button's are.
-    if listing() && !in_palette() {
+pub(crate) fn choices(ui: &Ui, r: &Response, open: bool, content: impl FnOnce(&mut Ui)) -> bool {
+    if listing() {
         egui::containers::menu::SubMenu::new().show(ui, r, content);
         return false;
     }
@@ -427,12 +229,11 @@ fn folded_button(ui: &mut Ui, name: &str) -> Response {
     let label = format!("{name} ▾");
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&r));
-    let corner = 6.0;
     if r.hovered() || open {
-        ui.painter().rect(rect.shrink2(vec2(0.0, 2.0)), corner, pal().hover_fill, Stroke::NONE, StrokeKind::Inside);
+        ui.painter().rect(rect.shrink2(vec2(0.0, 2.0)), 6.0, pal().hover_fill, Stroke::NONE, StrokeKind::Inside);
     }
     if r.has_focus() {
-        ui.painter().rect_stroke(rect, corner, crate::style::focus_ring(), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 6.0, crate::style::focus_ring(), StrokeKind::Inside);
     }
     let font = FontId::proportional(12.0);
     let galley = ui.painter().layout(name.to_string(), font, pal().text, FOLDED - 8.0);
@@ -452,10 +253,7 @@ mod tests {
     use super::*;
 
     fn panels(list: &[(f32, usize)]) -> Vec<Seen> {
-        list.iter()
-            .enumerate()
-            .map(|(i, &(w, n))| Seen { name: format!("p{i}"), natural: w, drawn: w, tools: n, kept: false, yields: false })
-            .collect()
+        list.iter().enumerate().map(|(i, &(w, n))| Seen { name: format!("p{i}"), natural: w, drawn: w, tools: n }).collect()
     }
 
     fn fit(list: &[(f32, usize)], room: f32) -> Vec<(String, Fit)> {
@@ -477,31 +275,5 @@ mod tests {
         assert_eq!(fit(&[(200.0, 4), (150.0, 3)], 250.0), [("p1".into(), Fit::Fold), ("p0".into(), Fit::Show(3))]);
         // A panel of one tool, no wider than a folded one, is passed over.
         assert_eq!(fit(&[(200.0, 4), (60.0, 1)], 200.0), [("p0".into(), Fit::Show(2))]);
-    }
-
-    #[test]
-    fn a_kept_panel_last_on_its_tab_stays_whole_while_the_ones_before_it_make_room() {
-        let list = [(200.0, 4), (150.0, 3), (160.0, 2)];
-        let whole = list.iter().map(|(w, _)| w + RULE).sum();
-        let mut seen = panels(&list);
-        seen[2].kept = true;
-        // 537 wide in 480: the middle one hands two tools over (50 each), the kept last one is whole.
-        assert_eq!(fits(&seen, whole, 480.0), [("p1".into(), Fit::Show(1))]);
-        // In 330: the middle one folds and the first hands over the rest it must; the kept one still whole.
-        assert_eq!(fits(&seen, whole, 330.0), [("p1".into(), Fit::Fold), ("p0".into(), Fit::Show(1))]);
-        // With no room even then, it gives way last.
-        assert!(fits(&seen, whole, 150.0).iter().any(|(n, _)| n == "p2"));
-    }
-
-    #[test]
-    fn a_yielding_panel_hands_its_tools_over_before_the_ones_after_it() {
-        let list = [(200.0, 4), (150.0, 3), (160.0, 2)];
-        let whole = list.iter().map(|(w, _)| w + RULE).sum();
-        let mut seen = panels(&list);
-        seen[0].yields = true;
-        // 537 wide in 480: the first one, yielding, hands one tool over (50 each); the others are left alone.
-        assert_eq!(fits(&seen, whole, 480.0), [("p0".into(), Fit::Show(2))]);
-        // In 330 (207 over): it keeps its first tool (150 made), and the last panel makes the rest.
-        assert_eq!(fits(&seen, whole, 330.0), [("p0".into(), Fit::Show(1)), ("p2".into(), Fit::Show(1))]);
     }
 }

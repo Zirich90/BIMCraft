@@ -19,8 +19,8 @@ const SHARE: Vec2 = vec2(0.96, 0.9);
 const STILL: f64 = 0.5;
 
 /// `size` made to fit `monitor`, and not below the least a window can be, or none when it fits already.
-pub(crate) fn fitted(size: Vec2, monitor: Vec2, minimum: Vec2) -> Option<Vec2> {
-    let room = (monitor * SHARE).max(minimum);
+pub(crate) fn fitted(size: Vec2, monitor: Vec2) -> Option<Vec2> {
+    let room = (monitor * SHARE).max(vec2(MIN_SIZE[0], MIN_SIZE[1]));
     let to = size.min(room);
     (to != size).then_some(to)
 }
@@ -34,8 +34,8 @@ pub(crate) struct Tracker {
     seen: Option<(Window, f64)>,
     /// How it was in the first frame, until it is kept once: a window left as it started is not written down.
     start: Option<Window>,
-    /// Last usable monitor and native window minimum in logical points.
-    screen: Option<(Vec2, Vec2)>,
+    /// Whether the screen has been looked at yet: its size is not known in the first frame.
+    looked: bool,
     /// The size asked of a window too big for its screen, and the frames waited for it: once it is that size it is centred.
     fitting: Option<(Vec2, u32)>,
 }
@@ -50,23 +50,14 @@ impl BimApp {
         });
         let size = ctx.content_rect().size();
         let w = &mut self.window;
-        let standard = vec2(MIN_SIZE[0], MIN_SIZE[1]);
-        if maximized || away {
-            w.fitting = None;
-        } else if let Some(monitor) = monitor.filter(|m| m.is_finite() && m.min_elem() > 0.) {
-            // Only Focus has a floating palette for screens below the desktop minimum.
-            let focus = self.interface == crate::settings::Interface::Engineer;
-            let minimum = if focus { standard.min(monitor) } else { standard };
-            if w.screen.map_or(standard, |(_, last)| last) != minimum {
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum));
+        if !w.looked
+            && let Some(monitor) = monitor
+        {
+            w.looked = true;
+            if !maximized && let Some(to) = fitted(size, monitor) {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(to));
+                w.fitting = Some((to, 0));
             }
-            if w.screen.is_none() || (focus && w.screen != Some((monitor, minimum))) {
-                w.fitting = fitted(size, monitor, minimum).map(|to| {
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(to));
-                    (to, 0)
-                });
-            }
-            w.screen = Some((monitor, minimum));
         }
         if let Some((to, waited)) = w.fitting {
             if (size - to).abs().max_elem() < 2.0 || waited > 60 {

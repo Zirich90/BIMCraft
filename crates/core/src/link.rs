@@ -7,12 +7,12 @@
 //! view and snapping all find a link's elements the way they find the project's own. Each link's level at an elevation this
 //! project has a level at stands on that level; the others come in as levels of their own, named after the link.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::commands::{Motion, transformed};
 use crate::geom::P2;
-use crate::ids::{Guid, Id, LINKED};
+use crate::ids::{Id, LINKED};
 use crate::model::{Element, Model};
 
 /// How close two levels' elevations must be, mm, for a link's level to stand on this project's.
@@ -34,7 +34,6 @@ fn built(e: &Element) -> bool {
         e,
         Element::Grid(_)
             | Element::Room(_)
-            | Element::FireZone(_)
             | Element::Dimension(_)
             | Element::Tag(_)
             | Element::Section(_)
@@ -42,7 +41,6 @@ fn built(e: &Element) -> bool {
             | Element::Sheet(_)
             | Element::Viewport(_)
             | Element::Text(_)
-            | Element::Annotation(_)
             | Element::DetailLine(_)
             | Element::FilledRegion(_)
             | Element::DetailGroup(_)
@@ -52,70 +50,17 @@ fn built(e: &Element) -> bool {
             | Element::View3D(_)
             | Element::PlanView(_)
             | Element::Link(_)
-            | Element::Circuit(_)
     )
-}
-
-/// How a link is placed, as Revit's positioning: by hand, its Project Base Point on this project's, or by shared
-/// coordinates, its active location's (or a named one's) map coordinates where this project's active location puts them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum By {
-    #[default]
-    Manual,
-    Base,
-    Shared,
-}
-
-impl By {
-    pub const NAMES: &str =
-        "manual (at `at`, turned `angle`), base (its Project Base Point on this project's) or shared (by shared coordinates)";
-
-    pub fn parse(s: &str) -> Option<By> {
-        Some(match s {
-            "manual" | "origin" => By::Manual,
-            "base" => By::Base,
-            "shared" => By::Shared,
-            _ => return None,
-        })
-    }
-
-    pub fn is_default(&self) -> bool {
-        *self == By::Manual
-    }
-}
-
-/// Where link `l` of project `to`, reading `from`, stands: its origin in plan, its turn about it (degrees, counter-clockwise)
-/// and how far it is raised. By hand, as it says; base point on base point, turned `angle` about it; by shared coordinates,
-/// the link's location carried to this project's active one (a link has no scale: the two locations' scales are taken as one).
-pub fn placement(to: &Model, l: &crate::model::Link, from: &Model) -> (P2, f64, f64) {
-    match l.by {
-        By::Manual => (l.at, l.angle, l.raised),
-        By::Base => {
-            let (hb, lb) = (to.coordinates.base, from.coordinates.base);
-            let (sin, cos) = l.angle.to_radians().sin_cos();
-            let turned = P2(lb[0] * cos - lb[1] * sin, lb[0] * sin + lb[1] * cos);
-            (P2(hb[0] - turned.0, hb[1] - turned.1), l.angle, hb[2] - lb[2])
-        }
-        By::Shared => {
-            let theirs = l.location.as_deref().and_then(|n| from.site_named(n)).unwrap_or(from.site());
-            let here = to.site().to_internal(theirs.to_shared([0.0; 3]));
-            (P2(here[0], here[1]), theirs.rotation - to.site().rotation, here[2])
-        }
-    }
 }
 
 /// The model the views draw: `m`, with what each of its loaded links builds. The model itself where it links nothing.
 /// A link that can't be brought in is left out.
 pub fn seen(m: &Arc<Model>) -> Arc<Model> {
-    if m.loaded.is_empty() {
-        return Arc::clone(m);
-    }
-    let links: Vec<_> = m
-        .rare("link")
-        .into_iter()
-        .filter_map(|id| match m.elements.get(id) {
-            Some(Element::Link(l)) => m.loaded.get(&l.path).map(|other| (l, other)),
+    let links: Vec<(&crate::model::Link, &Arc<Model>)> = m
+        .elements
+        .values()
+        .filter_map(|e| match e {
+            Element::Link(l) => m.loaded.get(&l.path).map(|other| (l, other)),
             _ => None,
         })
         .collect();
@@ -131,190 +76,14 @@ pub fn seen(m: &Arc<Model>) -> Arc<Model> {
     Arc::new(out)
 }
 
-/// Overlay one selected architecture link for engineering calculations.
-pub(crate) fn with_architecture(m: &Model, id: Id) -> Result<Model, String> {
-    let Some(Element::Link(link)) = m.elements.get(id) else { return Err(format!("{id} isn't an architecture link")) };
-    let source = m.loaded.get(&link.path).ok_or_else(|| format!("architecture link {} is unloaded; reload it first", link.name))?;
-    let mut out = m.clone();
-    let inserted = bring(&mut out, link, source)?;
-    for id in inserted.copies {
-        if matches!(
-            out.elements.get(id),
-            Some(
-                Element::Wall(_)
-                    | Element::Floor(_)
-                    | Element::Ceiling(_)
-                    | Element::Shaft(_)
-                    | Element::Column(_)
-                    | Element::StructuralColumn(_)
-                    | Element::Beam(_)
-            )
-        ) {
-            return Err(format!("architecture link {} duplicates a local geometry GUID; resolve the overlapping models", link.name));
-        }
-    }
-    for (source_id, id) in inserted.ids {
-        let Some((from, to)) = source.elements.get(source_id).zip(out.elements.get_mut(id)) else { continue };
-        match (from, to) {
-            (Element::Wall(a), Element::Wall(b)) => {
-                architecture_type(&source.types.wall, &mut out.types.wall, &a.type_name, &mut b.type_name)
-            }
-            (Element::Floor(a), Element::Floor(b)) => {
-                architecture_type(&source.types.floor, &mut out.types.floor, &a.type_name, &mut b.type_name)
-            }
-            (Element::Ceiling(a), Element::Ceiling(b)) => {
-                architecture_type(&source.types.ceiling, &mut out.types.ceiling, &a.type_name, &mut b.type_name);
-            }
-            (Element::Column(a), Element::Column(b)) => {
-                architecture_type(&source.types.column, &mut out.types.column, &a.type_name, &mut b.type_name);
-            }
-            (Element::StructuralColumn(a), Element::StructuralColumn(b)) => {
-                architecture_type(&source.types.structural_column, &mut out.types.structural_column, &a.type_name, &mut b.type_name);
-            }
-            (Element::Beam(a), Element::Beam(b)) => {
-                if let Some((from, to)) = source.types.runs.get("beam").zip(out.types.runs.get_mut("beam")) {
-                    architecture_type(from, to, &a.type_name, &mut b.type_name);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-#[derive(serde::Serialize)]
-pub(crate) struct RouteClash {
-    wire: Id,
-    segment: Id,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    carrier: bool,
-    obstacle: Guid,
-    point: crate::view3d::P3,
-}
-
-/// Check connected cables and their carriers against solids in the selected architecture link.
-pub(crate) fn route_clashes(architecture: &Model, id: Id, m: &Model, devices: &BTreeSet<Guid>) -> Result<Vec<RouteClash>, String> {
-    let Some(Element::Link(link)) = architecture.elements.get(id) else { return Err(format!("{id} isn't an architecture link")) };
-    let source = architecture.loaded.get(&link.path).ok_or_else(|| format!("architecture link {} is unloaded", link.name))?;
-    let mut mains = BTreeSet::new();
-    for (&id, element) in m.elements.iter() {
-        match element {
-            Element::Wire(run)
-                if run.feeder.is_none()
-                    && (run.connections.iter().any(|c| devices.contains(&c.device)) || run.devices.iter().any(|d| devices.contains(d))) =>
-            {
-                mains.insert(m.guid(id));
-            }
-            Element::ElectricalLine(line)
-                if line.devices.iter().chain(line.branches.iter().flat_map(|branch| &branch.devices)).any(|d| devices.contains(d)) =>
-            {
-                mains.extend(line.segments.iter().copied());
-            }
-            _ => {}
-        }
-    }
-    if mains.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut routes = BTreeMap::new();
-    let mut carriers = BTreeMap::new();
-    for (&segment, element) in m.elements.iter() {
-        let Element::Wire(run) = element else { continue };
-        let main = run.feeder.as_ref().map_or_else(|| m.guid(segment), |f| f.wire);
-        if !mains.contains(&main) {
-            continue;
-        }
-        let Some(wire) = m.elements.id(main) else { continue };
-        routes.insert(segment, (wire, element, false));
-        for host in run.carrier.into_iter().chain(run.connections.iter().filter_map(|connection| connection.carrier)) {
-            let Some((id, carrier @ Element::CableCarrier(_))) = m.elements.id(host).zip(m.elements.get(host)) else { continue };
-            // A shared carrier is checked once. Report the lowest connected wire ID for stable previews.
-            let entry = carriers.entry(id).or_insert((wire, carrier, true));
-            entry.0 = entry.0.min(wire);
-        }
-    }
-    routes.extend(carriers);
-    if routes.len().saturating_mul(source.elements.len()) > 10_000_000 {
-        return Err("route clash check exceeds its work limit; select fewer connected lines".into());
-    }
-    let scene = crate::view3d::Scene::new(source);
-    let solid = |id| {
-        matches!(
-            source.elements.get(id),
-            Some(
-                Element::Wall(_)
-                    | Element::Floor(_)
-                    | Element::Roof(_)
-                    | Element::Ceiling(_)
-                    | Element::Column(_)
-                    | Element::StructuralColumn(_)
-                    | Element::Beam(_)
-            )
-        )
-    };
-    let (sin, cos) = link.angle.to_radians().sin_cos();
-    let local = |[x, y, z]: crate::view3d::P3| {
-        let P2(x, y) = P2(x, y) - link.at;
-        [x * cos + y * sin, -x * sin + y * cos, z]
-    };
-    let world = |[x, y, z]: crate::view3d::P3| [x * cos - y * sin + link.at.0, x * sin + y * cos + link.at.1, z];
-    let local_direction = |[x, y, z]: crate::view3d::P3| [x * cos + y * sin, -x * sin + y * cos, z];
-    let mut clashes = Vec::new();
-    for (segment, (wire, element, carrier)) in routes {
-        let Some(geom) = m.run_geom(element) else { continue };
-        let (_, x, y) = geom.frame();
-        let in_link = crate::runs::Geom { a: local(geom.a), b: local(geom.b), ..geom };
-        for (obstacle, point) in scene.run_clashes(in_link, local_direction(x), local_direction(y), solid) {
-            clashes.push(RouteClash { wire, segment, carrier, obstacle: source.guid(obstacle), point: world(point) });
-            if clashes.len() > 1000 {
-                return Err("route clash check found over 1000 crossings; select fewer connected lines".into());
-            }
-        }
-    }
-    Ok(clashes)
-}
-
-// The ordinary overlay merges same-name types. Engineering geometry must use the linked
-// thickness or section even when the local project has a type with that name.
-fn architecture_type<T: Clone + PartialEq>(source: &BTreeMap<String, T>, out: &mut BTreeMap<String, T>, name: &str, linked: &mut String) {
-    let Some(definition) = source.get(name) else { return };
-    if out.get(linked.as_str()) == Some(definition) {
-        return;
-    }
-    let mut alias = format!("Architecture: {name}");
-    while out.get(&alias).is_some_and(|local| local != definition) {
-        alias.push('_');
-    }
-    out.entry(alias.clone()).or_insert_with(|| definition.clone());
-    *linked = alias;
-}
-
-/// The link (this project's element) element `id` of the views' [`seen`] model comes from; none for one of the project's own.
-pub fn link_of(m: &Arc<Model>, id: Id) -> Option<Id> {
-    if !is_linked(id) {
-        return None;
-    }
-    let mut out = (**m).clone();
-    for (lid, e) in &m.elements {
-        let Element::Link(l) = e else { continue };
-        let Some(other) = m.loaded.get(&l.path) else { continue };
-        let before: BTreeSet<Id> = out.elements.keys().copied().collect();
-        if bring(&mut out, l, other).is_ok() && !before.contains(&id) && out.elements.contains_key(id) {
-            return Some(*lid);
-        }
-    }
-    None
-}
-
 /// What link `l` builds, in `to`: turned and moved as the link says, on `to`'s levels where they stand at the same height.
-fn bring(to: &mut Model, l: &crate::model::Link, from: &Model) -> Result<crate::insert::Inserted, String> {
+fn bring(to: &mut Model, l: &crate::model::Link, from: &Model) -> Result<(), String> {
     let mut other = from.clone();
     other.elements.retain(|_, e| matches!(e, Element::Level(_)) || built(e));
     let all: BTreeSet<Id> = other.elements.keys().copied().collect();
-    // Turned about its origin, then moved to where it stands, and raised.
-    let (at, angle, dz) = placement(to, l, from);
-    let (sin, cos) = angle.to_radians().sin_cos();
-    let map = |p: P2| P2(p.0 * cos - p.1 * sin + at.0, p.0 * sin + p.1 * cos + at.1);
+    // Turned about its origin, then moved to where it stands.
+    let (sin, cos) = l.angle.to_radians().sin_cos();
+    let map = |p: P2| P2(p.0 * cos - p.1 * sin + l.at.0, p.0 * sin + p.1 * cos + l.at.1);
     let motion = Motion { map: &map, slide: None, mirror: false };
     for id in &all {
         if matches!(other.elements.get(*id), Some(Element::Level(_))) {
@@ -327,7 +96,6 @@ fn bring(to: &mut Model, l: &crate::model::Link, from: &Model) -> Result<crate::
     let mut matched = BTreeSet::new();
     for id in &all {
         let Some(Element::Level(lv)) = other.elements.get_mut(*id) else { continue };
-        lv.elevation += dz;
         let here = to.levels().into_iter().find(|(_, t)| (t.elevation - lv.elevation).abs() < SAME_LEVEL);
         match here {
             Some((_, t)) => {
@@ -339,9 +107,9 @@ fn bring(to: &mut Model, l: &crate::model::Link, from: &Model) -> Result<crate::
     }
     let ask: Vec<Id> = all.difference(&matched).copied().collect();
     if ask.is_empty() {
-        return Ok(crate::insert::Inserted::default());
+        return Ok(());
     }
-    crate::insert::insert_as(to, &other, &ask, true, &BTreeSet::new())
+    crate::insert::insert_as(to, &other, &ask, true).map(|_| ())
 }
 
 #[cfg(test)]
@@ -384,8 +152,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(walls(&s.model).is_empty(), "the project has no wall of its own");
         let seen = seen(&s.model);
-        let _lookup = s.model.lookup();
-        assert_eq!(*seen, *super::seen(&s.model));
         let linked = walls(&seen);
         assert_eq!(linked.len(), 4);
         assert!(linked.iter().all(|(id, _)| is_linked(*id)), "{linked:?}");
@@ -398,21 +164,6 @@ mod tests {
         // What the project would count, check or write doesn't have it.
         assert_eq!(s.model.check(), Ok(()));
         assert!(!crate::ifc::export(&s.model).contains("IFCWALL"));
-    }
-
-    #[test]
-    fn a_linked_element_names_its_link() {
-        let path = architect("owner");
-        let mut s = Session::new();
-        let a = run(&mut s, "link", json!({"path": path, "name": "A"}))["id"].as_u64().unwrap();
-        let b = run(&mut s, "link", json!({"path": path, "name": "B", "at": [20_000, 0]}))["id"].as_u64().unwrap();
-        let _ = std::fs::remove_file(&path);
-        let seen = seen(&s.model);
-        for (id, w) in walls(&seen) {
-            let want = if w.start.0 >= 19_000.0 { b } else { a };
-            assert_eq!(link_of(&s.model, id), Some(want));
-        }
-        assert_eq!(link_of(&s.model, a), None, "the link itself is the project's own");
     }
 
     #[test]
@@ -460,7 +211,7 @@ mod tests {
         let mut s = Session::new();
         run(&mut s, "link", json!({"path": path}));
         let _ = std::fs::remove_file(&path);
-        let view = View { angle: 0.0, scale: 0.08, cx: 4000.0, cy: 3000.0, width: 800, height: 600 };
+        let view = View { scale: 0.08, cx: 4000.0, cy: 3000.0, width: 800, height: 600 };
         let level = s.model.levels()[0].0;
         let own = render::draw(&direct.model, level, view);
         let linked = render::draw(&seen(&s.model), level, view);
@@ -683,7 +434,7 @@ mod tests {
         run(&mut s, "wall", json!({"points": [[1000, 1000], [7000, 1000]]}));
         run(&mut s, "link", json!({"path": path}));
         let _ = std::fs::remove_file(&path);
-        let view = View { angle: 0.0, scale: 0.08, cx: 4000.0, cy: 3000.0, width: 800, height: 600 };
+        let view = View { scale: 0.08, cx: 4000.0, cy: 3000.0, width: 800, height: 600 };
         let level = s.model.levels()[0].0;
         let d = render::draw(&seen(&s.model), level, view);
         let first_own = d.owners.iter().position(|o| o.is_some_and(|id| !is_linked(id)));
@@ -696,7 +447,7 @@ mod tests {
     fn a_line_keeps_its_pen_when_a_link_goes_under_the_projects() {
         use crate::pen::Pen;
         use crate::render::{Drawing, Rgb, View};
-        let mut d = Drawing::new(View { angle: 0.0, scale: 1.0, cx: 0.0, cy: 0.0, width: 10, height: 10 });
+        let mut d = Drawing::new(View { scale: 1.0, cx: 0.0, cy: 0.0, width: 10, height: 10 });
         d.own(Some(7));
         d.stroke(vec![(0.0, 0.0), (1.0, 1.0)], Pen::CUT, Rgb(0, 0, 0), None, false);
         d.own(Some(LINKED));
@@ -730,7 +481,7 @@ mod tests {
         assert!(!kinds.contains(&"line") && !kinds.contains(&"region"), "its annotation stays in it: {kinds:?}");
         // A masking region of the link's would hide this project's wall.
         run(&mut s, "wall", json!({"points": [[500, 1500], [2500, 1500]]}));
-        let view = View { angle: 0.0, scale: 0.08, cx: 3000.0, cy: 1500.0, width: 600, height: 400 };
+        let view = View { scale: 0.08, cx: 3000.0, cy: 1500.0, width: 600, height: 400 };
         let level = s.model.levels()[0].0;
         let d = render::draw(&seen, level, view);
         let linked_fills = d
